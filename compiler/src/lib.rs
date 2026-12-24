@@ -95,6 +95,51 @@ pub fn find_runtime_lib() -> PathBuf {
     candidates[0].clone()
 }
 
+/// Render a tool failure with a short IR excerpt around the reported line
+/// instead of dumping the whole module (full IR via `CUNE_DUMP_IR=1`).
+fn format_opt_error(tool: &str, stderr: &[u8], ir: &str) -> String {
+    let err = String::from_utf8_lossy(stderr);
+    let mut out = format!("{tool} failed:\n{}", err.trim_end());
+    if let Some(snippet) = ir_error_snippet(ir, &err) {
+        out.push_str("\n--- IR near the error ---\n");
+        out.push_str(&snippet);
+    }
+    if std::env::var_os("CUNE_DUMP_IR").is_some() {
+        out.push_str("\n--- full IR ---\n");
+        out.push_str(ir);
+    } else {
+        out.push_str("\n(hint: set CUNE_DUMP_IR=1 to print the full generated IR)");
+    }
+    out
+}
+
+/// Extract `<file>.ll:<line>:<col>` from tool stderr and show that line with context.
+fn ir_error_snippet(ir: &str, stderr: &str) -> Option<String> {
+    let mut line_no = None;
+    for l in stderr.lines() {
+        if let Some(pos) = l.find(".ll:") {
+            let digits: String = l[pos + 4..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<usize>() {
+                line_no = Some(n);
+                break;
+            }
+        }
+    }
+    let n = line_no?;
+    let lines: Vec<&str> = ir.lines().collect();
+    if n == 0 || n > lines.len() {
+        return None;
+    }
+    let start = n.saturating_sub(4).max(1);
+    let end = (n + 3).min(lines.len());
+    let mut out = String::new();
+    for i in start..=end {
+        let marker = if i == n { ">" } else { " " };
+        out.push_str(&format!("{marker}{i:>5} | {}\n", lines[i - 1]));
+    }
+    Some(out)
+}
+
 /// Compile LLVM 21 IR -> `opt-21 -O2` -> `llc-21 -O2 -filetype=obj` -> `clang-21 -fuse-ld=lld` + `libcune_rt.a`.
 pub fn build_native_from_ir(ir: &str, out_bin: &Path, opt_level: &str) -> Result<(), String> {
     let ll_path = out_bin.with_extension("ll");
@@ -110,10 +155,7 @@ pub fn build_native_from_ir(ir: &str, out_bin: &Path, opt_level: &str) -> Result
         .output()
         .map_err(|e| format!("failed to invoke opt-21: {e}"))?;
     if !opt.status.success() {
-        return Err(format!(
-            "opt-21 failed:\n{}\n--- IR ---\n{ir}",
-            String::from_utf8_lossy(&opt.stderr)
-        ));
+        return Err(format_opt_error("opt-21", &opt.stderr, ir));
     }
 
     let llc = Command::new("llc-21")
@@ -244,9 +286,10 @@ pub fn build_native_from_ir_sanitized(
         .output()
         .map_err(|e| format!("failed to invoke opt-21: {e}"))?;
     if !opt.status.success() {
-        return Err(format!(
-            "opt-21 ({opt_pass}) failed:\n{}\n--- IR ---\n{instrumented}",
-            String::from_utf8_lossy(&opt.stderr)
+        return Err(format_opt_error(
+            &format!("opt-21 ({opt_pass})"),
+            &opt.stderr,
+            &instrumented,
         ));
     }
 
@@ -493,5 +536,30 @@ fn rw_expr_mod(e: &mut ast::Expr, mods: &HashSet<String>) {
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod ir_error_tests {
+    use super::*;
+
+    #[test]
+    fn ir_snippet_points_at_reported_line() {
+        let ir = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\n";
+        let stderr = "/tmp/prog.ll:5:1: error: expected instruction opcode\n";
+        let s = ir_error_snippet(ir, stderr).expect("snippet");
+        assert!(s.contains(">    5 | l5"), "{s}");
+        assert!(s.contains("     2 | l2"), "{s}");
+        assert!(s.contains("     8 | l8"), "{s}");
+        assert!(!s.contains("l9"), "{s}");
+
+        assert!(ir_error_snippet(ir, "no line here").is_none());
+        assert!(ir_error_snippet(ir, "/tmp/prog.ll:99:1: error").is_none());
+
+        let msg = format_opt_error("opt-21", stderr.as_bytes(), ir);
+        assert!(msg.contains("opt-21 failed"), "{msg}");
+        assert!(msg.contains("IR near the error"), "{msg}");
+        assert!(msg.contains("CUNE_DUMP_IR=1"), "{msg}");
+        assert!(!msg.contains("l9"), "full IR must not be dumped by default:\n{msg}");
     }
 }

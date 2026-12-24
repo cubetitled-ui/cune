@@ -2813,15 +2813,20 @@ impl LlvmCodegen {
                 if let Some((brk, _, depth)) = self.loop_stack.last().cloned() {
                     self.emit_scope_releases_down_to(depth);
                     let _ = writeln!(self.body, "  br label %{brk}");
-                    self.terminated = true;
+                } else {
+                    // Defensive: sema rejects this, but the IR block must still be terminated.
+                    let _ = writeln!(self.body, "  unreachable");
                 }
+                self.terminated = true;
             }
             OrRhs::Continue => {
                 if let Some((_, cont, depth)) = self.loop_stack.last().cloned() {
                     self.emit_scope_releases_down_to(depth);
                     let _ = writeln!(self.body, "  br label %{cont}");
-                    self.terminated = true;
+                } else {
+                    let _ = writeln!(self.body, "  unreachable");
                 }
+                self.terminated = true;
             }
             OrRhs::Block(stmts) => {
                 self.push_env();

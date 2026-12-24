@@ -110,6 +110,8 @@ pub struct Checker {
     current_ret_ty: Ty,
     /// Names of collections currently being iterated in enclosing `for x in col` loops.
     iterated_collections: Vec<String>,
+    /// Nesting depth of loops in the current function (for `break`/`continue` checks).
+    loop_depth: usize,
     inferred_lambda_ret: Option<Ty>,
 }
 
@@ -132,6 +134,7 @@ impl Checker {
             current_ret_fallible: false,
             current_ret_ty: Ty::Unit,
             iterated_collections: Vec::new(),
+            loop_depth: 0,
             inferred_lambda_ret: None,
         }
     }
@@ -639,7 +642,11 @@ impl Checker {
                 }
                 self.check_expr(expr);
             }
-            Stmt::Break(_) | Stmt::Continue(_) => {}
+            Stmt::Break(span) | Stmt::Continue(span) => {
+                if self.loop_depth == 0 {
+                    self.err(*span, "'break'/'continue' is only allowed inside a loop");
+                }
+            }
             Stmt::Defer(e, _) => {
                 self.check_expr(e);
             }
@@ -661,9 +668,11 @@ impl Checker {
             Stmt::ForWhile { cond, body, .. } => {
                 self.check_expr(cond);
                 self.push_scope();
+                self.loop_depth += 1;
                 for s in body {
                     self.check_stmt(s);
                 }
+                self.loop_depth -= 1;
                 self.pop_scope();
             }
             Stmt::ForIn { var_name, iter, body, .. } => {
@@ -682,9 +691,11 @@ impl Checker {
                 };
                 self.push_scope();
                 self.define(var_name.clone(), elem_ty, false);
+                self.loop_depth += 1;
                 for s in body {
                     self.check_stmt(s);
                 }
+                self.loop_depth -= 1;
                 self.pop_scope();
                 if pushed_col {
                     self.iterated_collections.pop();
@@ -1628,7 +1639,11 @@ impl Checker {
                         }
                         self.check_expr(e);
                     }
-                    OrRhs::Break | OrRhs::Continue => {}
+                    OrRhs::Break | OrRhs::Continue => {
+                        if self.loop_depth == 0 {
+                            self.err(*span, "'or break'/'or continue' is only allowed inside a loop");
+                        }
+                    }
                     OrRhs::Block(stmts) => {
                         self.push_scope();
                         for s in stmts {

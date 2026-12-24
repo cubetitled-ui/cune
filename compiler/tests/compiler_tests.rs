@@ -3040,3 +3040,45 @@ fn main() {
     assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert_eq!(stdout.trim(), "[1] alpha\n[2] beta gamma\n[3] \n[4] last\ndone:4");
 }
+
+#[test]
+fn sema_rejects_break_outside_loop() {
+    let src = r#"
+fn main() {
+    break;
+}
+"#;
+    let err = compile_to_c(src).unwrap_err();
+    assert!(err.contains("only allowed inside a loop"), "got:\n{err}");
+
+    let src2 = r#"
+fn main() {
+    let o: int? = null;
+    let v = o or break;
+}
+"#;
+    let err2 = compile_to_c(src2).unwrap_err();
+    assert!(err2.contains("only allowed inside a loop"), "got:\n{err2}");
+}
+
+#[test]
+fn e2e_or_continue_and_break_in_loop_asan() {
+    let src = r#"
+fn maybe(x: int) -> int? {
+    if x % 2 == 0 { return null; }
+    return x;
+}
+fn main() {
+    var sum = 0;
+    for i in 0..10 {
+        let v = maybe(i) or continue;
+        sum += v;
+        if sum > 10 { break; }
+    }
+    print(sum);
+}
+"#;
+    let (code, stdout, stderr) = run_c_program_asan("e2e_or_loop", src);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(stdout.trim(), "16");
+}
