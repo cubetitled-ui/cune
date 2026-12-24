@@ -367,6 +367,7 @@ enum SweepPhase {
 
 struct Heap {
     slots: Vec<(*mut CuneObjHeader, *const CuneTypeDesc)>,
+    slot_of: HashMap<usize, usize>,
     descs: HashMap<usize, *const CuneTypeDesc>,
     slab: SlabAlloc,
     live_count: usize,
@@ -374,12 +375,14 @@ struct Heap {
     phase: SweepPhase,
     mark_stack: Vec<*mut CuneObjHeader>,
     allocs_since_sweep: usize,
+    pending_drops: Vec<(*mut CuneObjHeader, *const CuneTypeDesc)>,
 }
 
 impl Heap {
     fn new() -> Self {
         Self {
             slots: Vec::new(),
+            slot_of: HashMap::new(),
             descs: HashMap::new(),
             slab: SlabAlloc::new(),
             live_count: 0,
@@ -387,7 +390,31 @@ impl Heap {
             phase: SweepPhase::Idle,
             mark_stack: Vec::new(),
             allocs_since_sweep: 0,
+            pending_drops: Vec::new(),
         }
+    }
+
+    fn insert_slot(&mut self, obj: *mut CuneObjHeader, desc: *const CuneTypeDesc) {
+        let idx = self.slots.len();
+        self.slots.push((obj, desc));
+        self.slot_of.insert(obj as usize, idx);
+        self.descs.insert(obj as usize, desc);
+        self.live_count += 1;
+    }
+
+    /// O(1) removal: move the last slot into the hole and fix its index.
+    fn remove_slot(&mut self, obj: *mut CuneObjHeader) -> Option<(*mut CuneObjHeader, *const CuneTypeDesc)> {
+        let key = obj as usize;
+        let idx = self.slot_of.remove(&key)?;
+        let last_idx = self.slots.len() - 1;
+        let removed = self.slots.swap_remove(idx);
+        if idx != last_idx {
+            let moved = self.slots[idx].0 as usize;
+            self.slot_of.insert(moved, idx);
+        }
+        self.descs.remove(&key);
+        self.live_count = self.live_count.saturating_sub(1);
+        Some(removed)
     }
 }
 
@@ -459,29 +486,32 @@ pub extern "C" fn cune_alloc_obj(size: usize, desc: *const CuneTypeDesc) -> *mut
         return raw.cast();
     }
 
-    HEAP.with(|cell| {
-        let mut heap = cell.borrow_mut();
-        if heap.phase != SweepPhase::Idle {
-            heap_step_inner(&mut heap, 256);
-        } else if heap.allocs_since_sweep >= heap.live_count / 2 + 16384 {
-            heap_start_sweep_inner(&mut heap);
-            heap_step_inner(&mut heap, 256);
-        }
-        let raw = heap.slab.alloc(size.max(8)) as *mut CuneObjHeader;
-        unsafe {
-            (*raw).rc = 1;
-            (*raw).icnt_flags = if heap.phase != SweepPhase::Idle {
-                FLAG_MARKED
-            } else {
-                0
+        let raw = HEAP.with(|cell| {
+            let raw = {
+                let mut heap = cell.borrow_mut();
+                if heap.phase != SweepPhase::Idle {
+                    heap_step_inner(&mut heap, 256);
+                } else if heap.allocs_since_sweep >= heap.live_count / 2 + 16384 {
+                    heap_start_sweep_inner(&mut heap);
+                    heap_step_inner(&mut heap, 256);
+                }
+                let raw = heap.slab.alloc(size.max(8)) as *mut CuneObjHeader;
+                unsafe {
+                    (*raw).rc = 1;
+                    (*raw).icnt_flags = if heap.phase != SweepPhase::Idle {
+                        FLAG_MARKED
+                    } else {
+                        0
+                    };
+                }
+                heap.insert_slot(raw, desc);
+                heap.allocs_since_sweep += 1;
+                raw
             };
-        }
-        heap.slots.push((raw, desc));
-        heap.descs.insert(raw as usize, desc);
-        heap.live_count += 1;
-        heap.allocs_since_sweep += 1;
+            raw
+        });
+        run_pending_drops();
         raw.cast()
-    })
 }
 
 fn shared_free(h: *mut CuneObjHeader) {
@@ -515,6 +545,14 @@ pub extern "C" fn cune_retain(ptr: *mut c_void) {
             (*rc).fetch_add(1, Ordering::Relaxed);
         } else {
             (*h).rc += 1;
+            // Write barrier: a reference pulled into a local/argument while an
+            // incremental sweep is active must stay reachable from the mark stack.
+            HEAP.with(|cell| {
+                let mut heap = cell.borrow_mut();
+                if heap.phase != SweepPhase::Idle && heap.slot_of.contains_key(&(h as usize)) {
+                    mark_push(&mut heap, h);
+                }
+            });
         }
     }
 }
@@ -592,13 +630,12 @@ unsafe fn release_header(ptr: *mut c_void, dec_icnt: bool) {
                 (*h).icnt_flags |= FLAG_FREED;
                 HEAP.with(|cell| {
                     let mut heap = cell.borrow_mut();
-                    heap.descs.remove(&(h as usize));
-                    if let Some(pos) = heap.slots.iter().position(|(p, _)| *p == h) {
-                        heap.slots.swap_remove(pos);
+                    let removed = heap.remove_slot(h);
+                    if let Some((_, slot_desc)) = removed {
+                        let d = if !slot_desc.is_null() { slot_desc } else { desc };
+                        let sz = if d.is_null() { 8 } else { (*d).obj_size };
+                        heap.slab.free(h.cast(), sz);
                     }
-                    let sz = if desc.is_null() { 8 } else { (*desc).obj_size };
-                    heap.slab.free(h.cast(), sz);
-                    heap.live_count = heap.live_count.saturating_sub(1);
                 });
             }
         }
@@ -695,10 +732,12 @@ fn heap_step_inner(heap: &mut Heap, budget: usize) -> bool {
             for (obj, desc) in old {
                 unsafe {
                     if ((*obj).icnt_flags & FLAG_FREED) != 0 {
+                        // Unreachable objects must run their generated drop hook while their
+                        // memory is still valid: this releases owned collection buffers and
+                        // decrements icnt/rc of still-live children. The actual drop runs
+                        // outside the Heap borrow (see `run_pending_drops`).
                         heap.descs.remove(&(obj as usize));
-                        let sz = if desc.is_null() { 8 } else { (*desc).obj_size };
-                        heap.slab.free(obj.cast(), sz);
-                        heap.live_count = heap.live_count.saturating_sub(1);
+                        heap.pending_drops.push((obj, desc));
                     } else {
                         (*obj).icnt_flags &= !FLAG_MARKED;
                         keep.push((obj, desc));
@@ -706,6 +745,11 @@ fn heap_step_inner(heap: &mut Heap, budget: usize) -> bool {
                 }
             }
             heap.slots = keep;
+            heap.slot_of.clear();
+            for (i, (obj, _)) in heap.slots.iter().enumerate() {
+                heap.slot_of.insert(*obj as usize, i);
+            }
+            heap.sweep_cursor = 0;
             heap.phase = SweepPhase::Idle;
             heap.allocs_since_sweep = 0;
             return true;
@@ -722,6 +766,33 @@ fn heap_step_inner(heap: &mut Heap, budget: usize) -> bool {
     heap.phase == SweepPhase::Idle
 }
 
+fn run_pending_drops() {
+    loop {
+        let batch = HEAP.with(|cell| {
+            let mut heap = cell.borrow_mut();
+            std::mem::take(&mut heap.pending_drops)
+        });
+        if batch.is_empty() {
+            break;
+        }
+        for (obj, desc) in batch {
+            if !desc.is_null() {
+                unsafe {
+                    if let Some(drop_fn) = (*desc).drop {
+                        drop_fn(obj);
+                    }
+                }
+            }
+            HEAP.with(|cell| {
+                let mut heap = cell.borrow_mut();
+                let sz = if desc.is_null() { 8 } else { unsafe { (*desc).obj_size } };
+                heap.slab.free(obj.cast(), sz);
+                heap.live_count = heap.live_count.saturating_sub(1);
+            });
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn cune_heap_sweep_all() {
     HEAP.with(|cell| {
@@ -729,6 +800,7 @@ pub extern "C" fn cune_heap_sweep_all() {
         heap_start_sweep_inner(&mut heap);
         while !heap_step_inner(&mut heap, 256) {}
     });
+    run_pending_drops();
 }
 
 #[unsafe(no_mangle)]
@@ -741,8 +813,10 @@ pub extern "C" fn cune_heap_shutdown() {
     HEAP.with(|cell| {
         let mut heap = cell.borrow_mut();
         heap.slots.clear();
+        heap.slot_of.clear();
         heap.descs.clear();
         heap.mark_stack.clear();
+        heap.pending_drops.clear();
         heap.live_count = 0;
         heap.phase = SweepPhase::Idle;
         heap.slab.clear();
@@ -832,7 +906,10 @@ pub extern "C" fn cune_arr_free(a: *mut CuneArr) {
                             (&mut p as *mut *mut c_void).cast(),
                             buf.elem_size,
                         );
-                        cune_release(p);
+                        // Array elements are graph edges: decrement icnt as well as
+                        // the owned reference so class cycles through arrays are
+                        // collectible.
+                        release_header(p, true);
                     }
                 }
             }
@@ -916,6 +993,13 @@ pub extern "C" fn cune_arr_push_raw(a: *mut CuneArr, elem: *const u8) {
         let slice = std::slice::from_raw_parts(elem, buf.elem_size);
         buf.data.extend_from_slice(slice);
         buf.len += 1;
+        if buf.is_obj {
+            let mut p: *mut CuneObjHeader = ptr::null_mut();
+            ptr::copy_nonoverlapping(elem, (&mut p as *mut *mut CuneObjHeader).cast(), buf.elem_size);
+            if !p.is_null() && ((*p).icnt_flags & FLAG_SHARED) == 0 {
+                icnt_inc(p);
+            }
+        }
     }
 }
 
@@ -929,7 +1013,45 @@ pub extern "C" fn cune_arr_set_raw(a: *mut CuneArr, idx: i64, elem: *const u8) {
             cune_panic(c"cannot mutate collection while iterating".as_ptr());
         }
         let off = i * buf.elem_size;
+        let mut old: *mut CuneObjHeader = ptr::null_mut();
+        if buf.is_obj {
+            ptr::copy_nonoverlapping(buf.data.as_ptr().add(off), (&mut old as *mut *mut CuneObjHeader).cast(), buf.elem_size);
+        }
         ptr::copy_nonoverlapping(elem, buf.data.as_mut_ptr().add(off), buf.elem_size);
+        if buf.is_obj {
+            let mut newp: *mut CuneObjHeader = ptr::null_mut();
+            ptr::copy_nonoverlapping(elem, (&mut newp as *mut *mut CuneObjHeader).cast(), buf.elem_size);
+            if old != newp {
+                if !old.is_null() {
+                    release_header(old.cast(), true);
+                }
+                if !newp.is_null() && ((*newp).icnt_flags & FLAG_SHARED) == 0 {
+                    icnt_inc(newp);
+                }
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cune_arr_visit(a: *mut CuneArr, cb: extern "C" fn(*mut CuneObjHeader, *mut c_void), ctx: *mut c_void) {
+    if a.is_null() {
+        return;
+    }
+    unsafe {
+        let arr = &*a;
+        if !arr.is_obj || arr.buf.is_null() {
+            return;
+        }
+        let buf = &*arr.buf;
+        for i in 0..buf.len {
+            let off = i * buf.elem_size;
+            let mut p: *mut CuneObjHeader = ptr::null_mut();
+            ptr::copy_nonoverlapping(buf.data.as_ptr().add(off), (&mut p as *mut *mut CuneObjHeader).cast(), buf.elem_size);
+            if !p.is_null() {
+                cb(p, ctx);
+            }
+        }
     }
 }
 
@@ -1144,6 +1266,11 @@ pub extern "C" fn cune_arr_slice(a: *mut CuneArr, mut start: i64, mut end: i64) 
                 );
             }
             cune_retain(p);
+            unsafe {
+                if ((*(p as *mut CuneObjHeader)).icnt_flags & FLAG_SHARED) == 0 {
+                    icnt_inc(p as *mut CuneObjHeader);
+                }
+            }
         }
     }
     let buf = Box::into_raw(Box::new(ArrBuf {

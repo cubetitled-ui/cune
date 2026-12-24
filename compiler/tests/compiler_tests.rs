@@ -2889,3 +2889,104 @@ fn main() {}
     let err3 = compile_to_c(src3).unwrap_err();
     assert!(err3.contains("unknown trait 'NoSuchTrait'"), "got:\n{err3}");
 }
+
+#[test]
+fn e2e_cycle_owning_array_released_on_sweep_asan() {
+    let src = r#"
+class Node(pub let id: int) {
+    pub var children: [Node] = [];
+}
+fn makeCycle() {
+    var a = new Node(1);
+    var b = new Node(2);
+    a.children = [b];
+    b.children = [a];
+}
+fn main() {
+    let before = gc.live();
+    makeCycle();
+    gc.sweep();
+    print(gc.live() - before);
+}
+"#;
+    let (code, stdout, stderr) = run_c_program_asan("e2e_cycle_array", src);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(stdout.trim(), "0", "stdout:\n{stdout}\nstderr:\n{stderr}");
+}
+
+#[test]
+fn e2e_cycle_external_child_not_leaked_asan() {
+    let src = r#"
+class Child(pub let id: int);
+class Node(pub let id: int, pub var child: Child?) {
+    pub var peer: Node? = null;
+}
+fn main() {
+    let before = gc.live();
+    if true {
+        var keep = new Child(7);
+        var a = new Node(1, keep);
+        var b = new Node(2, null);
+        a.peer = b;
+        b.peer = a;
+        print(keep.id);
+    }
+    gc.sweep();
+    print(gc.live() - before);
+}
+"#;
+    let (code, stdout, stderr) = run_c_program_asan("e2e_cycle_ext_child", src);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(stdout.trim(), "7\n0", "stdout:\n{stdout}\nstderr:\n{stderr}");
+}
+
+#[test]
+fn e2e_heap_slot_churn_and_live_count_asan() {
+    let src = r#"
+class Item(pub let id: int);
+fn main() {
+    let before = gc.live();
+    var i = 0;
+    for i in 0..20000 {
+        let x = new Item(i);
+        if x.id % 2 == 0 {
+            continue;
+        }
+    }
+    gc.sweep();
+    print(gc.live() - before);
+}
+"#;
+    let (code, stdout, stderr) = run_c_program_asan("e2e_heap_churn", src);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(stdout.trim(), "0", "stdout:\n{stdout}\nstderr:\n{stderr}");
+}
+
+#[test]
+fn sema_rejects_unsupported_map_types() {
+    let src = r#"
+class A(pub let v: int);
+fn main() {
+    var m: Map<str, A> = Map.new();
+}
+"#;
+    let err = compile_to_c(src).unwrap_err();
+    assert!(err.contains("unsupported Map value type"), "got:\n{err}");
+
+    let src2 = r#"
+fn main() {
+    var m: Map<bool, int> = Map.new();
+}
+"#;
+    let err2 = compile_to_c(src2).unwrap_err();
+    assert!(err2.contains("unsupported Map key type"), "got:\n{err2}");
+
+    let src3 = r#"
+class A(pub let v: int);
+fn main() {
+    let m = ["k": new A(1)];
+}
+"#;
+    let err3 = compile_to_c(src3).unwrap_err();
+    assert!(err3.contains("unsupported Map value type"), "got:\n{err3}");
+}

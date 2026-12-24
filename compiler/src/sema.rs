@@ -450,6 +450,23 @@ impl Checker {
             Ty::Map(k, v) => {
                 self.validate_ty(k, span);
                 self.validate_ty(v, span);
+                if !matches!(k.as_ref(), Ty::Int | Ty::Str | Ty::Unknown) {
+                    self.err(
+                        span,
+                        format!("unsupported Map key type: {k:?} (allowed: int, str)"),
+                    );
+                }
+                if !matches!(
+                    v.as_ref(),
+                    Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Enum(_) | Ty::Path | Ty::Unknown
+                ) {
+                    self.err(
+                        span,
+                        format!(
+                            "unsupported Map value type: {v:?} (allowed: int, float, bool, str, enum)"
+                        ),
+                    );
+                }
             }
             _ => {}
         }
@@ -889,6 +906,10 @@ impl Checker {
                     } else if vt != Ty::Unknown && !self.ty_compatible(&val_ty, &vt) {
                         self.err(*span, format!("map value type mismatch: {val_ty:?} and {vt:?}"));
                     }
+                }
+                if !matches!(val_ty, Ty::Unknown) {
+                    let map_ty = Ty::Map(Box::new(key_ty.clone()), Box::new(val_ty.clone()));
+                    self.validate_ty(&map_ty, *span);
                 }
                 Ty::Map(Box::new(key_ty), Box::new(val_ty))
             }

@@ -110,12 +110,24 @@
       - Smoke-run release `cunec`: `hello.cn` (exit 0), `planner.cn` (exit 0), `task_cli.cn -- ../examples/tasks.csv` (`tasks=3 done=2 total_minutes=195`, exit 0).
   - Обновлены `README.md` и `NOTES.md`.
 
+  - **Обновление 2026-12-24 (память, `Set<float/Class>`, `[K: V]`, trait bounds, `cune`)**:
+    - `runtime`: O(1) удаление слота из heap (`slot_of`), write-barrier в `cune_retain` во время sweep, drop-хуки при reclaim (освобождение буферов коллекций и unlink детей), icnt-учёт элементов объектных массивов + `cune_arr_visit` (цикл через `[Class]` теперь собирается), shutdown чистит `pending_drops`.
+    - `compiler`: исправлено освобождение локальных переменных на `break`/`continue` из вложенных блоков (release всех scope до тела цикла), корректная инициализация дефолтов `[]`/`{}` (раньше был невалидный IR `store ptr 0`), клонирование коллекций при записи в поля и передаче в конструктор, retain для `arr[i] = class`, sema-ограничения для `Map` (ключи `int/str`, значения value-типов) и `Set`.
+    - Новые тесты: `e2e_float_set_operations_and_ref_semantics_asan`, `e2e_class_set_identity_and_gc_asan`, `e2e_class_set_gc_clears_after_scope_asan`, `e2e_cycle_owning_array_released_on_sweep_asan`, `e2e_cycle_external_child_not_leaked_asan`, `e2e_heap_slot_churn_and_live_count_asan`, `sema_rejects_unsupported_set_element_types`, `sema_rejects_unsupported_map_types`, `e2e_trait_bounds_on_generics_asan`, `generic_trait_bounds_are_enforced`.
+    - Свежий прогон:
+      - `runtime` `cargo build --release` → exit 0, 0 warnings.
+      - `compiler` `cargo test` → **82 passed; 0 failed**.
+      - `compiler` `cargo build --release` → exit 0.
+      - `cune` `cargo test` → 5 unit + 4 CLI passed.
+      - Smoke release `cunec`: `hello.cn`, `planner.cn`, `task_cli.cn -- tasks.csv` (exit 0).
+
 ## Остающиеся честные пробелы
 - `STR_POOL` пока сбрасывается mark/reset только вокруг чистых `print(...)` statement-выражений (`is_pure_str_pool_expr`); остальные временные строки очищаются при завершении потока/процесса.
-- `Map` использует `Map<K, V>` / `Map.new()`, а не литерал `[K: V]`.
-- Для `Set` поддерживаются `{int}` и `{str}` (не `Set<float>` / `Set<Class>`).
+- `Map` значения ограничены value-типами (`int/float/bool/str/enum`): рантайм хранит сырые байты без retain/release, поэтому `Map<str, Class>` и вложенные коллекции в значениях запрещены компилятором.
+- Для `Set` поддерживаются `{int}`, `{float}`, `{str}`, `{Class}` (идентичность указателя); `Set<trait>`, `Set<optional>`, `Set<[T]>` запрещены.
+- `Set<Class>`/`Map`-элементы не участвуют в графе циклов (в отличие от `[Class]`-массивов): цикл через Set может не собраться (утечка, не UAF).
 - Замыкания поддерживаются инлайн в `.filter`/`.map`/`.forEach`; escaping/first-class замыкания (сохранение в переменные/поля, возврат из функций) не реализованы.
-- Не реализованы: `par for`, async-планировщик, trait bounds на generic-параметрах.
+- Не реализованы: `par for`, async-планировщик.
 - `libcune_rt.a` собран стабильным `rustc` без `-Zsanitizer=thread`, поэтому в TSan-тестах нужен минимальный `tsan.supp` для `cune_chan_{send,recv}_{raw,str}` + `__tsan_release`/`__tsan_acquire` вокруг send/recv.
 - `libcune_rt.a` весит `22M` (unstripped Rust `std`).
 
