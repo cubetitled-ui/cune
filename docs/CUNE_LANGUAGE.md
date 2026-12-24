@@ -266,7 +266,11 @@ fn main() {
 ## 15. Встроенное и модули
 
 - `print(x)`, `gc.live()`, `gc.sweep()`, `sys.args() -> [str]`, `sys.env(key) -> str?`, `sys.exit(code)`.
-- `parseInt(text) -> int!`, `parseFloat(text) -> float!` — аналог `int(...)`/`float(...)` в Python.
+- Python-подобные преобразования:
+  - `int(text) -> int!` — разбор строки (ошибка на нечисле); алиас `parseInt(text)`.
+  - `int(n)` для `int` — как есть; `int(f)` для `float` — отбрасывание дробной части (к нулю).
+  - `float(text) -> float!` — разбор строки; алиас `parseFloat(text)`. `float(4)` → `4.0`.
+  - `str(x)` — в строку для `int`, `float`, `bool`, `str`, `enum`, `class`, `[T]`.
 - `import core.fs;` / `core.io;` / `core.json;` / `core.toml;` / `core.csv;` / `core.sys;`.
 - `Path("...")` для путей.
 - JSON/TOML/CSV: парсинг в классы и сериализация (`json.read<T>(text)`, `json.write(obj)` и т.п. — см. `examples/planner.cn`).
@@ -296,7 +300,7 @@ fn main() {
     var sum = 0;
     for true {
         let line = io.readLine() or break;
-        let n = parseInt(line) or err e {   // int!: ошибка на нечисле
+        let n = int(line) or err e {        // int!: ошибка на нечисле
             print("skip '{line}': {e.message}");
             continue;
         };

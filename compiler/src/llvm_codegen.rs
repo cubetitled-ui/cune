@@ -2913,7 +2913,34 @@ impl LlvmCodegen {
                 }
                 return "0".into();
             }
-            if name == "parseInt" && args.len() == 1 {
+            if name == "str" && args.len() == 1 {
+                let a = &args[0].value;
+                let ty = self.infer_lty(a);
+                let av = self.emit_expr(a, None);
+                if ty == LTy::Str {
+                    return av;
+                }
+                let mut tmp = String::new();
+                let r = self.fmt_value_into(&mut tmp, &av, &ty, false);
+                self.body.push_str(&tmp);
+                // A fresh temporary array/slice passed to str(...) is not bound to
+                // any variable, so release it right after formatting.
+                if Self::is_fresh_arr_expr(a) {
+                    let _ = writeln!(self.body, "  call void @cune_arr_free(ptr {av})");
+                }
+                return r;
+            }
+            if (name == "parseInt" || name == "int") && args.len() == 1 {
+                let at = self.infer_lty(&args[0].value);
+                if name == "int" && at == LTy::Int {
+                    return self.emit_expr(&args[0].value, Some(&LTy::Int));
+                }
+                if name == "int" && at == LTy::Float {
+                    let f = self.emit_expr(&args[0].value, Some(&LTy::Float));
+                    let r = self.reg();
+                    let _ = writeln!(self.body, "  {r} = fptosi double {f} to i64");
+                    return r;
+                }
                 let s = self.emit_expr(&args[0].value, Some(&LTy::Str));
                 let okp = self.reg();
                 let v = self.reg();
@@ -2932,7 +2959,17 @@ impl LlvmCodegen {
                 let _ = writeln!(self.body, "  {r3} = insertvalue %CuneRes_i64 {r2}, %CuneError {e}, 2");
                 return r3;
             }
-            if name == "parseFloat" && args.len() == 1 {
+            if (name == "parseFloat" || name == "float") && args.len() == 1 {
+                let at = self.infer_lty(&args[0].value);
+                if name == "float" && at == LTy::Float {
+                    return self.emit_expr(&args[0].value, Some(&LTy::Float));
+                }
+                if name == "float" && at == LTy::Int {
+                    let i = self.emit_expr(&args[0].value, Some(&LTy::Int));
+                    let r = self.reg();
+                    let _ = writeln!(self.body, "  {r} = sitofp i64 {i} to double");
+                    return r;
+                }
                 let s = self.emit_expr(&args[0].value, Some(&LTy::Str));
                 let okp = self.reg();
                 let v = self.reg();
@@ -5027,6 +5064,23 @@ impl LlvmCodegen {
         } else if let Expr::Ident(n, _) = callee.as_ref() {
             if n == "parseInt" { return LTy::Res(Box::new(LTy::Int)); }
             if n == "parseFloat" { return LTy::Res(Box::new(LTy::Float)); }
+            if n == "int" {
+                let at = args.first().map(|a| self.infer_lty(&a.value)).unwrap_or(LTy::Str);
+                return if matches!(at, LTy::Int | LTy::Float) {
+                    LTy::Int
+                } else {
+                    LTy::Res(Box::new(LTy::Int))
+                };
+            }
+            if n == "float" {
+                let at = args.first().map(|a| self.infer_lty(&a.value)).unwrap_or(LTy::Str);
+                return if matches!(at, LTy::Int | LTy::Float) {
+                    LTy::Float
+                } else {
+                    LTy::Res(Box::new(LTy::Float))
+                };
+            }
+            if n == "str" { return LTy::Str; }
             if n == "openFile" { return LTy::Res(Box::new(LTy::File)); }
             if n == "spawn" { return LTy::Task; }
             if n == "join" || n == "print" { return LTy::Void; }

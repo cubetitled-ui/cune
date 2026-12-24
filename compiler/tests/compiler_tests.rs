@@ -3108,3 +3108,49 @@ fn main() {
     assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert_eq!(stdout.trim(), "skip 'nope': invalid integer\ncount=3 sum=35 f=2.5");
 }
+
+#[test]
+fn e2e_python_like_conversions_asan() {
+    let src = r#"
+import core.io;
+
+fn main() {
+    let line = io.readLine() or "";
+    let n = int(line) or err e {
+        print("bad: {e.message}");
+        return;
+    };
+    let f = float("2.5") or 0.0;
+    let t = int(3.7);
+    let w = float(4);
+    print("n={n} f={f} t={t} w={w}");
+    print(str(42) + "|" + str(true) + "|" + str([1, 2]));
+}
+"#;
+    let (code, stdout, stderr) = run_c_program_asan_stdin("e2e_py_conv", src, " 41 \n");
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(stdout.trim(), "n=41 f=2.5 t=3 w=4\n42|true|[1, 2]");
+
+    let (code2, stdout2, stderr2) = run_c_program_asan_stdin("e2e_py_conv_bad", src, "abc\n");
+    assert_eq!(code2, 0, "stdout:\n{stdout2}\nstderr:\n{stderr2}");
+    assert_eq!(stdout2.trim(), "bad: invalid integer");
+}
+
+#[test]
+fn sema_rejects_bad_conversion_arguments() {
+    let src = r#"
+fn main() {
+    let n = parseInt(42) or 0;
+}
+"#;
+    let err = compile_to_c(src).unwrap_err();
+    assert!(err.contains("parseInt expects a str"), "got:\n{err}");
+
+    let src2 = r#"
+fn main() {
+    let b = int(true) or 0;
+}
+"#;
+    let err2 = compile_to_c(src2).unwrap_err();
+    assert!(err2.contains("int expects str, int or float"), "got:\n{err2}");
+}

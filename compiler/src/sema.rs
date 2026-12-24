@@ -841,6 +841,9 @@ impl Checker {
                             | "println"
                             | "parseInt"
                             | "parseFloat"
+                            | "int"
+                            | "float"
+                            | "str"
                             | "openFile"
                             | "Path"
                             | "File"
@@ -1422,10 +1425,73 @@ impl Checker {
                 }
                 if let Expr::Ident(name, _) = callee.as_ref() {
                     if name == "parseInt" {
+                        if let Some(a) = args.first() {
+                            let at = self.check_expr(&a.value);
+                            if !matches!(at, Ty::Str | Ty::Unknown) {
+                                self.err(*span, format!("parseInt expects a str argument, got {at:?}"));
+                            }
+                        }
                         return Ty::Fallible(Box::new(Ty::Int));
                     }
                     if name == "parseFloat" {
+                        if let Some(a) = args.first() {
+                            let at = self.check_expr(&a.value);
+                            if !matches!(at, Ty::Str | Ty::Unknown) {
+                                self.err(*span, format!("parseFloat expects a str argument, got {at:?}"));
+                            }
+                        }
                         return Ty::Fallible(Box::new(Ty::Float));
+                    }
+                    // Python-like conversions: `int(x)` / `float(x)` / `str(x)`.
+                    // `int(str)` and `float(str)` are fallible (parse); numeric
+                    // conversions are infallible (identity / truncation / widening).
+                    if name == "int" {
+                        let at = args
+                            .first()
+                            .map(|a| self.check_expr(&a.value))
+                            .unwrap_or(Ty::Str);
+                        return match at {
+                            Ty::Int | Ty::Float => Ty::Int,
+                            Ty::Str | Ty::Unknown => Ty::Fallible(Box::new(Ty::Int)),
+                            other => {
+                                self.err(*span, format!("int expects str, int or float, got {other:?}"));
+                                Ty::Fallible(Box::new(Ty::Int))
+                            }
+                        };
+                    }
+                    if name == "float" {
+                        let at = args
+                            .first()
+                            .map(|a| self.check_expr(&a.value))
+                            .unwrap_or(Ty::Str);
+                        return match at {
+                            Ty::Int | Ty::Float => Ty::Float,
+                            Ty::Str | Ty::Unknown => Ty::Fallible(Box::new(Ty::Float)),
+                            other => {
+                                self.err(*span, format!("float expects str, int or float, got {other:?}"));
+                                Ty::Fallible(Box::new(Ty::Float))
+                            }
+                        };
+                    }
+                    if name == "str" {
+                        if let Some(a) = args.first() {
+                            let at = self.check_expr(&a.value);
+                            if !matches!(
+                                at,
+                                Ty::Int
+                                    | Ty::Float
+                                    | Ty::Bool
+                                    | Ty::Str
+                                    | Ty::Path
+                                    | Ty::Enum(_)
+                                    | Ty::Class(_)
+                                    | Ty::Array(_)
+                                    | Ty::Unknown
+                            ) {
+                                self.err(*span, format!("str does not support {at:?} yet"));
+                            }
+                        }
+                        return Ty::Str;
                     }
                     if name == "openFile" {
                         if args.len() != 1 {
