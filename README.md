@@ -31,11 +31,15 @@ cargo build --release
 ./target/release/cunec run ../examples/task_cli.cn -- ../examples/tasks.csv
 ./target/release/cunec emit-ll ../examples/hello.cn
 
-# 4. Project tool `cune` (cargo-like): new/init/build/run/check/emit-ll/test/clean/info/doctor
+# 4. Project tool `cune` (cargo-like): new/init/build/run/check/emit-ll/test/clean/info/doctor/doc
 cd /home/cune/lang-research/cune
 cargo build --release
-./target/release/cune --help
+install -m 755 target/release/cune ~/.local/bin/cune   # once, so `cune` is on PATH
+cune new demo && cd demo && cune run
+cune doc
 ```
+
+Language reference: `docs/CUNE_LANGUAGE.md`.
 
 Requires `rustc`/`cargo` (tested `1.96.1`) and LLVM 21 (`opt-21`, `llc-21`, `clang-21`, `lld-21`; tested `21.1.8`).
 

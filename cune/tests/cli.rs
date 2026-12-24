@@ -266,3 +266,21 @@ fn check_emit_ll_info_doctor() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn doc_and_help_cover_commands() {
+    let tmp = fresh_dir("doc");
+    let d = run_in(&tmp, &["doc"]);
+    assert_ok(&d, "cune doc");
+    let out = String::from_utf8_lossy(&d.stdout);
+    assert!(out.contains("MANIFEST REFERENCE"), "{out}");
+    assert!(out.contains("TROUBLESHOOTING"), "{out}");
+    assert!(out.contains("cune doctor"), "{out}");
+
+    let h = run_in(&tmp, &["help"]);
+    assert_ok(&h, "cune help");
+    let hout = String::from_utf8_lossy(&h.stdout);
+    assert!(hout.contains("doc"), "{hout}");
+
+    let _ = fs::remove_dir_all(&tmp);
+}

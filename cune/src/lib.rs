@@ -35,6 +35,7 @@ COMMANDS:
     clean               Remove the target directory
     info                Show the resolved project manifest
     doctor              Verify the toolchain (opt-21, llc-21, clang-21, runtime lib)
+    doc                 Show the full manual (commands, manifest, troubleshooting)
     help                Show this help
     version             Show version
 
@@ -65,6 +66,90 @@ MANIFEST (cune.toml):
 
     [test]
     dir = \"tests\"
+";
+
+pub const DOC: &str = "\
+cune manual
+===========
+
+cune is the project tool for the cune language: manifest handling, incremental
+builds, running, testing and diagnostics. It is self-contained (no external
+crates) and ships with the compiler as one binary.
+
+QUICK START
+-----------
+    cune new hello        # creates hello/cune.toml, hello/src/main.cn
+    cd hello
+    cune run              # compiles and executes
+    cune test             # runs every tests/*.cn (files starting with _ are helpers)
+    cune build --release  # optimized binary in target/release/
+    cune clean            # removes target/
+
+PROJECT LAYOUT
+--------------
+    myapp/
+      cune.toml          manifest (the only required file)
+      src/main.cn        default entry point
+      tests/*.cn         integration tests (each file is a program; exit 0 = pass)
+      target/            build cache and binaries (safe to delete)
+
+MANIFEST REFERENCE (cune.toml)
+-----------------------------
+    [package]
+    name = \"myapp\"              # default: directory name
+    version = \"0.1.0\"
+    entry = \"src/main.cn\"       # program compiled by build/run
+
+    [build]
+    debug_opt_level = \"O0\"      # O0..O3, passed to opt-21/llc-21
+    release_opt_level = \"O2\"
+
+    [run]
+    args = [\"--verbose\"]        # used when `cune run` gets nothing after `--`
+
+    [run.env]
+    MODE = \"dev\"               # extra environment variables for `cune run`
+
+    [test]
+    dir = \"tests\"
+
+Unknown sections/keys and malformed values are rejected with line numbers.
+
+COMMANDS
+--------
+    new <name>            Create a project directory (refuses to overwrite cune.toml)
+    init [--name <n>]     Create a project in the current directory
+    build [--release]     Compile the entry file into target/<profile>/<name>
+    run [--release] [-- args...]   Build, then run with args/env from the manifest
+    check [file.cn]       Compile to IR without linking (fast feedback)
+    emit-ll [file.cn]     Print the generated LLVM IR
+    test [filter] [--release]      Run tests/*.cn; a name filter selects a subset
+    clean                 Delete target/
+    info                  Show the resolved manifest and paths
+    doctor                Check the toolchain: opt-21, llc-21, clang-21, runtime lib
+    doc                   Show this manual
+    help / version
+
+OPTIONS
+-------
+    --release              Use the release profile
+    -q, --quiet            Suppress progress output
+    -f, --force            Ignore the build cache
+    --manifest-path <p>    Use a specific cune.toml (default: search upward)
+    --name <n>             Package name for `init`
+
+BUILD CACHE
+-----------
+A build is skipped when the fingerprint of the manifest, every .cn file in the
+project (except target/) and the optimization level is unchanged. Use
+`cune build --force` to rebuild anyway.
+
+TROUBLESHOOTING
+---------------
+    cune: command not found   Add the directory containing the binary to PATH
+                             (for a local build: export PATH=\"$PWD/target/release:$PATH\").
+    cune doctor               Verifies opt-21, llc-21, clang-21 and libcune_rt.a;
+                              build the runtime first: cd runtime && cargo build --release
 ";
 
 #[derive(Debug, Default)]
@@ -662,6 +747,10 @@ pub fn run_cli(args: &[String], cwd: &Path) -> Result<i32, String> {
         }
         "version" => {
             println!("cune {VERSION}");
+            Ok(0)
+        }
+        "doc" | "docs" => {
+            print!("{DOC}");
             Ok(0)
         }
         "new" => cmd_new(&parsed.opts, cwd),
