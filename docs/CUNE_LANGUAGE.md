@@ -266,6 +266,7 @@ fn main() {
 ## 15. Встроенное и модули
 
 - `print(x)`, `gc.live()`, `gc.sweep()`, `sys.args() -> [str]`, `sys.env(key) -> str?`, `sys.exit(code)`.
+- `parseInt(text) -> int!`, `parseFloat(text) -> float!` — аналог `int(...)`/`float(...)` в Python.
 - `import core.fs;` / `core.io;` / `core.json;` / `core.toml;` / `core.csv;` / `core.sys;`.
 - `Path("...")` для путей.
 - JSON/TOML/CSV: парсинг в классы и сериализация (`json.read<T>(text)`, `json.write(obj)` и т.п. — см. `examples/planner.cn`).
@@ -285,6 +286,25 @@ fn main() {
 
 `io.readLine()` читает одну строку из stdin (без завершающего `\n`), возвращает `str?`:
 `null` при EOF. Работает и с терминалом, и с пайпом: `echo hi | cune run`.
+
+Числа из ввода:
+
+```cune
+import core.io;
+
+fn main() {
+    var sum = 0;
+    for true {
+        let line = io.readLine() or break;
+        let n = parseInt(line) or err e {   // int!: ошибка на нечисле
+            print("skip '{line}': {e.message}");
+            continue;
+        };
+        sum += n;
+    }
+    print("sum={sum}");
+}
+```
 
 ## 16. Память (кратко)
 

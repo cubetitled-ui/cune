@@ -3082,3 +3082,29 @@ fn main() {
     assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert_eq!(stdout.trim(), "16");
 }
+
+#[test]
+fn e2e_read_line_with_number_conversions_asan() {
+    let src = r#"
+import core.io;
+
+fn main() {
+    var sum = 0;
+    var count = 0;
+    for true {
+        let line = io.readLine() or break;
+        let n = parseInt(line) or err e {
+            print("skip '{line}': {e.message}");
+            continue;
+        };
+        sum += n;
+        count += 1;
+    }
+    let f = parseFloat("2.5") or 0.0;
+    print("count={count} sum={sum} f={f}");
+}
+"#;
+    let (code, stdout, stderr) = run_c_program_asan_stdin("e2e_read_line_convert", src, "10\n20\nnope\n5\n");
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(stdout.trim(), "skip 'nope': invalid integer\ncount=3 sum=35 f=2.5");
+}
