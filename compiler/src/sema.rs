@@ -839,6 +839,7 @@ impl Checker {
                             | "toml"
                             | "csv"
                             | "fs"
+                            | "io"
                             | "sys"
                             | "gc"
                             | "Map"
@@ -1175,6 +1176,9 @@ impl Checker {
                         }
                         if mod_name == "sys" && field == "exit" {
                             return Ty::Unit;
+                        }
+                        if mod_name == "io" && field == "readLine" {
+                            return Ty::Optional(Box::new(Ty::Str));
                         }
                     }
                     let obj_ty = self.check_expr(object);

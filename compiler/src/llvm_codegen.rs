@@ -313,6 +313,7 @@ declare void @cune_oset_iter_exit(ptr)
 declare void @cune_sys_init(i32, ptr)
 declare ptr @cune_sys_args()
 declare ptr @cune_sys_env_raw(ptr, ptr)
+declare ptr @cune_io_read_line(ptr)
 declare void @cune_sys_exit(i64)
 declare i1 @cune_fs_exists(ptr)
 declare ptr @cune_fs_read_raw(ptr, ptr, ptr)
@@ -3135,6 +3136,20 @@ impl LlvmCodegen {
                         let _ = writeln!(self.body, "  {r} = call ptr @cune_sys_args()");
                         return r;
                     }
+                    ("io", "readLine") => {
+                        let okp = self.reg();
+                        let s = self.reg();
+                        let ok = self.reg();
+                        let r1 = self.reg();
+                        let r2 = self.reg();
+                        let _ = writeln!(self.body, "  {okp} = alloca i1");
+                        let _ = writeln!(self.body, "  store i1 false, ptr {okp}");
+                        let _ = writeln!(self.body, "  {s} = call ptr @cune_io_read_line(ptr {okp})");
+                        let _ = writeln!(self.body, "  {ok} = load i1, ptr {okp}");
+                        let _ = writeln!(self.body, "  {r1} = insertvalue %CuneOpt_ptr zeroinitializer, i1 {ok}, 0");
+                        let _ = writeln!(self.body, "  {r2} = insertvalue %CuneOpt_ptr {r1}, ptr {s}, 1");
+                        return r2;
+                    }
                     ("sys", "env") if args.len() == 1 => {
                         let k = self.emit_expr(&args[0].value, Some(&LTy::Str));
                         let hp = self.reg();
@@ -4931,6 +4946,7 @@ impl LlvmCodegen {
                     ("gc", "sweep") | ("sys", "exit") => return LTy::Void,
                     ("fs", "exists") => return LTy::Bool,
                     ("sys", "args") => return LTy::Array(Box::new(LTy::Str)),
+                    ("io", "readLine") => return LTy::Opt(Box::new(LTy::Str)),
                     _ => {}
                 }
             }

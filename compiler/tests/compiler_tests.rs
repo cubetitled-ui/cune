@@ -277,6 +277,36 @@ fn main() -> ! {
     assert_eq!(stderr.trim(), "boom");
 }
 
+
+fn run_c_program_asan_stdin(name: &str, source: &str, input: &str) -> (i32, String, String) {
+    use std::io::Write as _;
+    let ir = compile_to_c(source).unwrap_or_else(|e| panic!("compile failed for {name}:\n{e}"));
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}_asan"));
+    fs::create_dir_all(&dir).unwrap();
+    let bin_path = dir.join("prog");
+    cunec::build_native_from_ir_sanitized(&ir, &bin_path, "asan")
+        .unwrap_or_else(|e| panic!("LLVM ASan build failed for {name}:\n{e}"));
+    let mut child = Command::new(&bin_path)
+        .env("ASAN_OPTIONS", "detect_leaks=1:halt_on_error=1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("failed to spawn ASan binary");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
 fn run_c_program_asan(name: &str, source: &str) -> (i32, String, String) {
     run_c_program_asan_inner(name, source, true)
 }
@@ -2989,4 +3019,24 @@ fn main() {
 "#;
     let err3 = compile_to_c(src3).unwrap_err();
     assert!(err3.contains("unsupported Map value type"), "got:\n{err3}");
+}
+
+#[test]
+fn e2e_io_read_line_from_stdin_asan() {
+    let src = r#"
+import core.io;
+
+fn main() {
+    var lines = 0;
+    for true {
+        let line = io.readLine() or break;
+        lines += 1;
+        print("[{lines}] {line}");
+    }
+    print("done:{lines}");
+}
+"#;
+    let (code, stdout, stderr) = run_c_program_asan_stdin("e2e_io_read_line", src, "alpha\nbeta gamma\n\nlast\n");
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(stdout.trim(), "[1] alpha\n[2] beta gamma\n[3] \n[4] last\ndone:4");
 }

@@ -1986,6 +1986,27 @@ pub extern "C" fn cune_sys_args() -> *mut CuneArr {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn cune_io_read_line(ok: *mut bool) -> *const c_char {
+    let mut line = String::new();
+    match std::io::stdin().read_line(&mut line) {
+        Ok(n) if n > 0 => {
+            if line.ends_with('\n') {
+                line.pop();
+                if line.ends_with('\r') {
+                    line.pop();
+                }
+            }
+            unsafe { *ok = true };
+            track_string(line)
+        }
+        _ => {
+            unsafe { *ok = false };
+            track_string(String::new())
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn cune_sys_env_raw(key: *const c_char, has: *mut bool) -> *const c_char {
     let k = unsafe { cstr_to_str(key) };
     match std::env::var(k) {
