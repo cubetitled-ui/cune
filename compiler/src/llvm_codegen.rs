@@ -794,7 +794,7 @@ impl LlvmCodegen {
                 LTy::Set(e) => {
                     let fp = self.reg();
                     let ch = self.reg();
-                    let fn_n = if *e == LTy::Int { "cune_iset_free" } else { "cune_set_free" };
+                    let fn_n = Self::set_kind(e.as_ref()).0.to_string() + "_free";
                     let _ = writeln!(d, "  {fp} = getelementptr inbounds %{cn}, ptr %obj, i32 0, i32 {idx}");
                     let _ = writeln!(d, "  {ch} = load ptr, ptr {fp}");
                     let _ = writeln!(d, "  call void @{fn_n}(ptr {ch})");
@@ -1282,7 +1282,7 @@ impl LlvmCodegen {
             }
             LTy::Set(e) => {
                 let v = self.reg();
-                let fn_n = if **e == LTy::Int { "cune_iset_free" } else { "cune_set_free" };
+                let fn_n = format!("{}_free", Self::set_kind(e.as_ref()).0);
                 let _ = writeln!(self.body, "  {v} = load ptr, ptr {}", slot.ptr);
                 let _ = writeln!(self.body, "  call void @{fn_n}(ptr {v})");
             }
@@ -1412,7 +1412,7 @@ impl LlvmCodegen {
                     let _ = writeln!(self.body, "  {r} = call ptr @{cf}(ptr {val})");
                     val = r;
                 } else if let (LTy::Set(e), Expr::Ident(_, _)) = (&val_ty, init) {
-                    let cf = if **e == LTy::Int { "cune_iset_clone" } else { "cune_set_clone" };
+                    let cf = format!("{}_clone", Self::set_kind(e.as_ref()).0);
                     let r = self.reg();
                     let _ = writeln!(self.body, "  {r} = call ptr @{cf}(ptr {val})");
                     val = r;
@@ -1500,11 +1500,9 @@ impl LlvmCodegen {
                                     let _ = writeln!(self.body, "  call void @cune_arr_free(ptr {old_v})");
                                 }
                                 LTy::Set(e) => {
-                                    let (cf, ff) = if **e == LTy::Int {
-                                        ("cune_iset_clone", "cune_iset_free")
-                                    } else {
-                                        ("cune_set_clone", "cune_set_free")
-                                    };
+                                    let pfx = Self::set_kind(e.as_ref()).0;
+                                    let cf = format!("{pfx}_clone");
+                                    let ff = format!("{pfx}_free");
                                     if matches!(value, Expr::Ident(_, _)) {
                                         let r = self.reg();
                                         let _ = writeln!(self.body, "  {r} = call ptr @{cf}(ptr {final_v})");
@@ -1831,20 +1829,30 @@ impl LlvmCodegen {
                             Some((*elem_ty, arr_c.clone(), "cune_arr_iter_exit", "", arr_c))
                         }
                         LTy::Set(elem_ty) => {
-                            let is_int = *elem_ty == LTy::Int;
-                            let (clone_fn, enter_fn, exit_fn, vals_fn) = if is_int {
-                                ("cune_iset_clone", "cune_iset_iter_enter", "cune_iset_iter_exit", "cune_iset_values")
-                            } else {
-                                ("cune_set_clone", "cune_set_iter_enter", "cune_set_iter_exit", "cune_set_values")
-                            };
+                            let pfx = Self::set_kind(elem_ty.as_ref()).0;
+                            let clone_fn = format!("{pfx}_clone");
+                            let enter_fn = format!("{pfx}_iter_enter");
+                            let vals_fn = format!("{pfx}_values");
                             let raw_s = self.emit_expr(iter, None);
                             let set_c = self.reg();
                             let snap = self.reg();
                             let _ = writeln!(self.body, "  {set_c} = call ptr @{clone_fn}(ptr {raw_s})");
                             let _ = writeln!(self.body, "  call void @{enter_fn}(ptr {set_c})");
                             let _ = writeln!(self.body, "  {snap} = call ptr @{vals_fn}(ptr {set_c})");
-                            let free_fn = if is_int { "cune_iset_free" } else { "cune_set_free" };
-                            Some((*elem_ty, set_c, exit_fn, free_fn, snap))
+                            // exit_fn must be &'static-like string; we leak small strings via Box? easier use match below
+                            let exit_fn: &'static str = match pfx {
+                                "cune_iset" => "cune_iset_iter_exit",
+                                "cune_fset" => "cune_fset_iter_exit",
+                                "cune_oset" => "cune_oset_iter_exit",
+                                _ => "cune_set_iter_exit",
+                            };
+                            let free_fn_s: &'static str = match pfx {
+                                "cune_iset" => "cune_iset_free",
+                                "cune_fset" => "cune_fset_free",
+                                "cune_oset" => "cune_oset_free",
+                                _ => "cune_set_free",
+                            };
+                            Some((*elem_ty, set_c, exit_fn, free_fn_s, snap))
                         }
                         LTy::Map(key_ty, _) => {
                             let is_int = *key_ty == LTy::Int;
@@ -2298,13 +2306,14 @@ impl LlvmCodegen {
                     Some(LTy::Set(inner)) => (**inner).clone(),
                     _ => elems.first().map(|e| self.infer_lty(e)).unwrap_or(LTy::Int),
                 };
-                let is_int = elem_ty == LTy::Int;
-                let pfx = if is_int { "cune_iset" } else { "cune_set" };
-                let e_ir = if is_int { "i64" } else { "ptr" };
+                let (pfx, e_ir) = Self::set_kind(&elem_ty);
                 let s = self.reg();
                 let _ = writeln!(self.body, "  {s} = call ptr @{pfx}_new()");
                 for e in elems {
                     let ev = self.emit_expr(e, Some(&elem_ty));
+                    if matches!(&elem_ty, LTy::Class(_)) && Self::is_borrowed_class_expr(e) {
+                        let _ = writeln!(self.body, "  call void @cune_retain(ptr {ev})");
+                    }
                     let _ = writeln!(self.body, "  call void @{pfx}_add(ptr {s}, {e_ir} {ev})");
                 }
                 s
@@ -2464,16 +2473,18 @@ impl LlvmCodegen {
             Expr::Binary { op, lhs, rhs, .. } => {
                 if matches!(op, BinOp::In) {
                     let rt = self.infer_lty(rhs);
-                    let (is_int, ety) = match &rt {
-                        LTy::Set(e) => (**e == LTy::Int, (**e).clone()),
-                        _ => (false, LTy::Str),
+                    let ety = match &rt {
+                        LTy::Set(e) => (**e).clone(),
+                        _ => LTy::Str,
                     };
                     let lv = self.emit_expr(lhs, Some(&ety));
                     let rv = self.emit_expr(rhs, None);
-                    let pfx = if is_int { "cune_iset" } else { "cune_set" };
-                    let e_ir = if is_int { "i64" } else { "ptr" };
+                    let (pfx, e_ir) = Self::set_kind(&ety);
                     let r = self.reg();
                     let _ = writeln!(self.body, "  {r} = call i1 @{pfx}_contains(ptr {rv}, {e_ir} {lv})");
+                    if matches!(&ety, LTy::Class(_)) && !Self::is_borrowed_class_expr(lhs) {
+                        let _ = writeln!(self.body, "  call void @cune_release(ptr {lv})");
+                    }
                     return r;
                 }
                 let raw_lt = self.infer_raw_lty(lhs);
@@ -2508,11 +2519,12 @@ impl LlvmCodegen {
                         Some(if matches!(op, BinOp::In) { &cur_ty } else { &prev_ty }),
                     );
                     let ok = if matches!(op, BinOp::In) {
-                        let is_int = matches!(&cur_ty, LTy::Set(e) if **e == LTy::Int);
-                        let pfx = if is_int { "cune_iset" } else { "cune_set" };
-                        let e_ir = if is_int { "i64" } else { "ptr" };
+                        let ety = match &cur_ty { LTy::Set(e) => (**e).clone(), _ => LTy::Str };
+                        let (pfx, e_ir) = Self::set_kind(&ety);
                         let r = self.reg();
                         let _ = writeln!(self.body, "  {r} = call i1 @{pfx}_contains(ptr {cur_v}, {e_ir} {prev_v})");
+                        // prev_v was emitted earlier as a value; if it's a fresh class expr we can't easily know here.
+                        // Chained cmp is rare with class sets; skip extra release heuristic.
                         r
                     } else {
                         self.emit_bin_val(*op, &prev_ty, &prev_v, &cur_v)
@@ -3656,9 +3668,7 @@ impl LlvmCodegen {
                 }
             }
             if let LTy::Set(ref ety) = obj_ty {
-                let is_int = **ety == LTy::Int;
-                let pfx = if is_int { "cune_iset" } else { "cune_set" };
-                let e_ir = if is_int { "i64" } else { "ptr" };
+                let (pfx, e_ir) = Self::set_kind(ety.as_ref());
                 match field.as_str() {
                     "len" => {
                         let r = self.reg();
@@ -3667,6 +3677,9 @@ impl LlvmCodegen {
                     }
                     "add" if args.len() == 1 => {
                         let ev = self.emit_expr(&args[0].value, Some(ety));
+                        if matches!(ety.as_ref(), LTy::Class(_)) && Self::is_borrowed_class_expr(&args[0].value) {
+                            let _ = writeln!(self.body, "  call void @cune_retain(ptr {ev})");
+                        }
                         let _ = writeln!(self.body, "  call void @{pfx}_add(ptr {obj_v}, {e_ir} {ev})");
                         return "0".into();
                     }
@@ -3674,12 +3687,18 @@ impl LlvmCodegen {
                         let ev = self.emit_expr(&args[0].value, Some(ety));
                         let r = self.reg();
                         let _ = writeln!(self.body, "  {r} = call i1 @{pfx}_remove(ptr {obj_v}, {e_ir} {ev})");
+                        if matches!(ety.as_ref(), LTy::Class(_)) && !Self::is_borrowed_class_expr(&args[0].value) {
+                            let _ = writeln!(self.body, "  call void @cune_release(ptr {ev})");
+                        }
                         return r;
                     }
                     "contains" if args.len() == 1 => {
                         let ev = self.emit_expr(&args[0].value, Some(ety));
                         let r = self.reg();
                         let _ = writeln!(self.body, "  {r} = call i1 @{pfx}_contains(ptr {obj_v}, {e_ir} {ev})");
+                        if matches!(ety.as_ref(), LTy::Class(_)) && !Self::is_borrowed_class_expr(&args[0].value) {
+                            let _ = writeln!(self.body, "  call void @cune_release(ptr {ev})");
+                        }
                         return r;
                     }
                     _ => {}

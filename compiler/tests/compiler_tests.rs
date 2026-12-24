@@ -2221,6 +2221,157 @@ fn main() {
 }
 
 #[test]
+fn e2e_float_set_operations_and_ref_semantics_asan() {
+    let src = r#"
+fn main() {
+    var nums: {float} = {1.5, 2.0, 2.0, -0.0};
+    print("len1:{nums.len()}");
+    print("has0:{nums.contains(0.0)}");
+    print("hasm0:{nums.contains(-0.0)}");
+    nums.add(4.25);
+    nums.add(2.0);
+    print("len2:{nums.len()}");
+    print("in4:{4.25 in nums}");
+    print("in9:{9.0 in nums}");
+    let rm1 = nums.remove(2.0);
+    let rm2 = nums.remove(99.0);
+    print("rm:{rm1},{rm2},{nums.len()}");
+
+    let alias = nums;
+    alias.add(42.0);
+    print("alias:{nums.contains(42.0)},{42.0 in nums},{nums.len()},{alias.len()}");
+
+    var sum = 0.0;
+    var count = 0;
+    for x in nums {
+        sum += x;
+        count += 1;
+    }
+    print("iter:{count},{sum > 40.0}");
+
+    var empty: {float} = {};
+    empty.add(7.5);
+    print("empty:{empty.len()},{7.5 in empty}");
+}
+"#;
+    let (code, stdout, stderr) = run_c_program_asan("e2e_float_set_operations_and_ref_semantics_asan", src);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    // nums starts as {1.5, 2.0, -0.0} but -0.0 normalized to 0.0 => len 3
+    // after add 4.25, add 2.0 => {1.5,2.0,0.0,4.25} len 4
+    // remove 2.0 => true, remove 99.0 => false, len 3
+    // alias add 42.0 => len 4
+    // iter sum 0.0+1.5+4.25+42.0 = 47.75 > 40.0
+    assert_eq!(
+        stdout.trim(),
+        "len1:3\nhas0:true\nhasm0:true\nlen2:4\nin4:true\nin9:false\nrm:true,false,3\nalias:true,true,4,4\niter:4,true\nempty:1,true"
+    );
+}
+
+#[test]
+fn e2e_class_set_identity_and_gc_asan() {
+    let src = r#"
+class Tag(pub let id: int) {}
+
+fn main() {
+    let base = gc.live();
+
+    // literal with fresh class objects
+    var tags: {Tag} = {new Tag(1), new Tag(2)};
+    print("len1:{tags.len()}");
+
+    // identity: different object with same id is NOT contained
+    let probe = new Tag(1);
+    print("probe_in:{tags.contains(probe)}");
+
+    // add borrowed ref (ident) and alias semantics
+    let t3 = new Tag(3);
+    tags.add(t3);
+    print("len2:{tags.len()},{tags.contains(t3)}");
+    var alias = tags;
+    let t4 = new Tag(4);
+    alias.add(t4);
+    print("alias:{tags.contains(t4)},{tags.len()},{alias.len()}");
+
+    // remove by identity
+    let rm1 = tags.remove(t3);
+    let rm2 = tags.remove(new Tag(4)); // different object, same id
+    print("rm:{rm1},{rm2},{tags.len()}");
+
+    // iteration
+    var sum = 0;
+    var n = 0;
+    for t in tags {
+        sum += t.id;
+        n += 1;
+    }
+    print("iter:{n},{sum}");
+
+    // cleanup / no leaks: drop refs and let set be collected
+    tags = {};
+    alias = {};
+    print("ok:true");
+}
+"#;
+    let (code, stdout, stderr) = run_c_program_asan("e2e_class_set_identity_and_gc_asan", src);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let lines: Vec<&str> = stdout.trim().lines().collect();
+    assert_eq!(lines[0], "len1:2");
+    assert_eq!(lines[1], "probe_in:false");
+    assert_eq!(lines[2], "len2:3,true");
+    assert_eq!(lines[3], "alias:true,4,4");
+    assert_eq!(lines[4], "rm:true,false,3");
+    assert_eq!(lines[5], "iter:3,7"); // remaining: Tag(1),Tag(2),Tag(4) sum 7
+    assert_eq!(lines[6], "ok:true");
+}
+
+#[test]
+fn e2e_class_set_gc_clears_after_scope_asan() {
+    let src = r#"
+class Tag(pub let id: int) {}
+
+fn makeAndDrop(base: int) -> int {
+    var tags: {Tag} = {new Tag(1), new Tag(2)};
+    let t = new Tag(3);
+    tags.add(t);
+    tags.remove(t);
+    let alias = tags;
+    alias.add(new Tag(4));
+    // all locals (tags, alias, t) released at function end
+    return gc.live();
+}
+
+fn main() {
+    let base = gc.live();
+    let mid = makeAndDrop(base);
+    // after function returns, temp/live objects from makeAndDrop should be released
+    gc.sweep();
+    let after = gc.live();
+    print("base:{base}");
+    print("after_le_mid:{after <= mid}");
+    print("after_eq_base:{after == base}");
+}
+"#;
+    let (code, stdout, stderr) = run_c_program_asan("e2e_class_set_gc_clears_after_scope_asan", src);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let lines: Vec<&str> = stdout.trim().lines().collect();
+    // base is some int; after scope+ sweep should be <= mid and == base
+    assert!(lines[1].ends_with("true"), "stdout:\n{stdout}");
+    assert!(lines[2].ends_with("true"), "stdout:\n{stdout}");
+}
+
+#[test]
+fn sema_rejects_unsupported_set_element_types() {
+    let err1 = compile_to_c("fn main() { let s = {true, false}; }").unwrap_err();
+    assert!(err1.to_lowercase().contains("set element type") || err1.to_lowercase().contains("unsupported"), "unexpected err1:\n{err1}");
+
+    let err2 = compile_to_c("fn main() { let s: {bool} = {}; }").unwrap_err();
+    assert!(err2.to_lowercase().contains("set element type") || err2.to_lowercase().contains("unsupported"), "unexpected err2:\n{err2}");
+
+    let err3 = compile_to_c("fn main() { let s: {[int]} = {}; }").unwrap_err();
+    assert!(err3.to_lowercase().contains("set element type") || err3.to_lowercase().contains("unsupported"), "unexpected err3:\n{err3}");
+}
+
+#[test]
 fn e2e_map_iter_and_alias_panic_asan() {
     let src_ok = r#"
 fn findKey(m: Map<str, int>, target: str) -> bool {
