@@ -1,0 +1,4 @@
+title,minutes,done
+lexer,45,true
+parser,60,true
+codegen,90,false

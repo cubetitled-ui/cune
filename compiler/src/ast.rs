@@ -1,0 +1,346 @@
+use crate::lexer::Span;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Program {
+    pub imports: Vec<ImportDecl>,
+    pub items: Vec<Item>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportDecl {
+    pub path: Vec<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Item {
+    Enum(EnumDecl),
+    Class(ClassDecl),
+    Trait(TraitDecl),
+    Impl(ImplDecl),
+    Fn(FnDecl),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub methods: Vec<TraitMethodSig>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitMethodSig {
+    pub is_var: bool,
+    pub name: String,
+    pub params: Vec<Param>,
+    pub ret: RetType,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImplDecl {
+    pub trait_name: String,
+    pub class_name: String,
+    pub methods: Vec<FnDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub variants: Vec<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub traits: Vec<String>,
+    pub header_fields: Vec<FieldDecl>,
+    pub body_fields: Vec<FieldDecl>,
+    pub methods: Vec<FnDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FieldDecl {
+    pub is_pub: bool,
+    pub is_var: bool,
+    pub name: String,
+    pub ty: TypeExpr,
+    pub default: Option<Expr>,
+    pub alias: Option<String>, // `as "X-API-Key"`
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnDecl {
+    pub is_pub: bool,
+    pub is_var: bool, // `var fn`
+    pub name: String,
+    pub type_params: Vec<TypeParam>,
+    pub params: Vec<Param>,
+    pub ret: RetType,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypeParam {
+    pub name: String,
+    pub bounds: Vec<String>, // `T: Trait1 + Trait2`
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Param {
+    pub is_var: bool,
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RetType {
+    Unit,
+    FallibleUnit, // `-> !`
+    Value(TypeExpr),
+    FallibleValue(TypeExpr), // `-> T!`
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypeExpr {
+    Named(String, Vec<TypeExpr>),
+    Array(Box<TypeExpr>),
+    Set(Box<TypeExpr>), // `{T}`
+    Optional(Box<TypeExpr>), // `T?`
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Stmt {
+    Let {
+        is_var: bool,
+        name: String,
+        ty: Option<TypeExpr>,
+        init: Expr,
+        span: Span,
+    },
+    Assign {
+        target: Expr,
+        op: AssignOp,
+        value: Expr,
+        span: Span,
+    },
+    Return(Option<Expr>, Span),
+    Fail(Expr, Span),
+    Break(Span),
+    Continue(Span),
+    Defer(Expr, Span),
+    If {
+        cond: Expr,
+        then_body: Vec<Stmt>,
+        else_body: Option<Vec<Stmt>>,
+        span: Span,
+    },
+    ForWhile {
+        cond: Expr,
+        body: Vec<Stmt>,
+        span: Span,
+    },
+    ForIn {
+        var_name: String,
+        iter: Expr,
+        body: Vec<Stmt>,
+        span: Span,
+    },
+    Expr(Expr, Span),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignOp {
+    Assign,
+    PlusEq,
+    MinusEq,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    Int(i64, Span),
+    Float(f64, Span),
+    Bool(bool, Span),
+    Null(Span),
+    Str(String, Span),
+    InterpStr(Vec<InterpSegment>, Span),
+    Ident(String, Span),
+    EnumShorthand(String, Span), // `.Ready`
+    Array(Vec<Expr>, Span),
+    Set(Vec<Expr>, Span),
+    Map(Vec<(Expr, Expr)>, Span),
+    New {
+        class_name: String,
+        args: Vec<CallArg>,
+        span: Span,
+    },
+    Call {
+        callee: Box<Expr>,
+        type_args: Vec<TypeExpr>,
+        args: Vec<CallArg>,
+        span: Span,
+    },
+    Field {
+        object: Box<Expr>,
+        field: String,
+        span: Span,
+    },
+    Index {
+        object: Box<Expr>,
+        index: Box<Expr>,
+        span: Span,
+    },
+    Slice {
+        object: Box<Expr>,
+        start: Option<Box<Expr>>,
+        end: Option<Box<Expr>>,
+        span: Span,
+    },
+    Range {
+        start: Box<Expr>,
+        end: Box<Expr>,
+        inclusive: bool,
+        span: Span,
+    },
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+        span: Span,
+    },
+    Binary {
+        op: BinOp,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+        span: Span,
+    },
+    ChainedCmp {
+        first: Box<Expr>,
+        ops: Vec<(BinOp, Expr)>,
+        span: Span,
+    },
+    Or {
+        lhs: Box<Expr>,
+        rhs: OrRhs,
+        span: Span,
+    },
+    Switch {
+        scrutinee: Box<Expr>,
+        arms: Vec<SwitchArm>,
+        span: Span,
+    },
+    Lambda {
+        params: Vec<LambdaParam>,
+        ret: Option<TypeExpr>,
+        body: Vec<Stmt>,
+        is_expr: bool,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LambdaParam {
+    pub name: String,
+    pub ty: Option<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum InterpSegment {
+    Text(String),
+    Expr { expr: Expr, debug: bool }, // `{expr}` vs `{expr=}`
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallArg {
+    pub is_var: bool,
+    pub name: Option<String>,
+    pub value: Expr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+    Eq,
+    NotEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    In,
+    And,
+    Or,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum OrRhs {
+    Value(Box<Expr>),
+    Return(Option<Box<Expr>>),
+    Fail(Box<Expr>),
+    Break,
+    Continue,
+    Block(Vec<Stmt>),
+    ErrBlock { err_name: String, body: Vec<Stmt> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SwitchArm {
+    pub pattern: SwitchPattern,
+    pub body: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SwitchPattern {
+    Variant(String),
+    Default,
+}
+
+impl Expr {
+    pub fn span(&self) -> Span {
+        match self {
+            Expr::Int(_, s)
+            | Expr::Float(_, s)
+            | Expr::Bool(_, s)
+            | Expr::Null(s)
+            | Expr::Str(_, s)
+            | Expr::InterpStr(_, s)
+            | Expr::Ident(_, s)
+            | Expr::EnumShorthand(_, s)
+            | Expr::Array(_, s)
+            | Expr::Set(_, s)
+            | Expr::Map(_, s)
+            | Expr::New { span: s, .. }
+            | Expr::Call { span: s, .. }
+            | Expr::Field { span: s, .. }
+            | Expr::Index { span: s, .. }
+            | Expr::Slice { span: s, .. }
+            | Expr::Range { span: s, .. }
+            | Expr::Unary { span: s, .. }
+            | Expr::Binary { span: s, .. }
+            | Expr::ChainedCmp { span: s, .. }
+            | Expr::Lambda { span: s, .. }
+            | Expr::Or { span: s, .. }
+            | Expr::Switch { span: s, .. } => *s,
+        }
+    }
+}

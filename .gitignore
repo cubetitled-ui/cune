@@ -1,0 +1,35 @@
+# Rust build output
+/target/
+/compiler/target/
+/runtime/target/
+/cune/target/
+
+# Compiled examples
+/examples/*
+!/examples/*.cn
+!/examples/tasks.csv
+
+# Compiled bench binaries (C sources and run_all.sh are tracked)
+/bench/bench_models
+/bench/inc_asan
+/bench/inc_sweep
+/bench/mixed
+/bench/mt_asan
+/bench/mt_o2
+/bench/mt_tsan
+/bench/mt_tsan20
+/bench/perf_micro
+/bench/slab
+/bench/slab_asan
+/bench/slab_big
+/bench/slab_mid
+/bench/slab_small
+/bench/slab_tsan
+/bench/slab_tsan2
+/bench/v2_o2
+/bench/v2_verify
+
+# Editor / OS noise
+*.swp
+*~
+.DS_Store

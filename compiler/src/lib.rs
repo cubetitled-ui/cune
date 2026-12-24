@@ -1,0 +1,497 @@
+pub mod ast;
+pub mod generics;
+pub mod lexer;
+pub mod llvm_codegen;
+pub mod parser;
+pub mod sema;
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub fn format_diagnostic(source: &str, message: &str) -> String {
+    if let Some((loc, _rest)) = message.split_once(": ") {
+        if let Some((line_s, col_s)) = loc.split_once(':') {
+            if let (Ok(line), Ok(col)) = (line_s.parse::<usize>(), col_s.parse::<usize>()) {
+                if let Some(src_line) = source.lines().nth(line.saturating_sub(1)) {
+                    let caret_pad = " ".repeat(col.saturating_sub(1));
+                    return format!("{message}\n  {line} | {src_line}\n    | {caret_pad}^");
+                }
+            }
+        }
+    }
+    message.to_string()
+}
+
+pub fn compile_to_llvm_ir(source: &str) -> Result<String, String> {
+    compile_to_llvm_ir_with_base(source, None)
+}
+
+pub fn compile_to_llvm_ir_with_base(
+    source: &str,
+    base_dir: Option<&Path>,
+) -> Result<String, String> {
+    let mut visited = HashSet::new();
+    let mut imported_mods = HashSet::new();
+    let mut prog = load_program_recursive(source, base_dir, &mut visited, &mut imported_mods)?;
+    if !imported_mods.is_empty() {
+        rewrite_qualified_module_calls(&mut prog, &imported_mods);
+    }
+    generics::monomorphize_program(&mut prog).map_err(|e| format_diagnostic(source, &e))?;
+    let mut checker = sema::Checker::new();
+    checker.check_program(&prog).map_err(|errs| {
+        errs.into_iter()
+            .map(|e| format_diagnostic(source, &e.to_string()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })?;
+    let sendable: HashSet<String> = checker
+        .classes
+        .keys()
+        .filter(|name| checker.class_is_sendable(name))
+        .cloned()
+        .collect();
+    attach_impl_methods(&mut prog);
+    Ok(llvm_codegen::LlvmCodegen::new(sendable).emit_program(&prog))
+}
+
+/// Desugar validated `impl Trait for Class { methods... }` blocks onto `ClassDecl.methods`
+/// so LLVM codegen emits them identically to inherent class methods with zero extra overhead.
+fn attach_impl_methods(prog: &mut ast::Program) {
+    let mut extra: std::collections::HashMap<String, Vec<ast::FnDecl>> =
+        std::collections::HashMap::new();
+    for item in &mut prog.items {
+        if let ast::Item::Impl(imp) = item {
+            extra
+                .entry(imp.class_name.clone())
+                .or_default()
+                .append(&mut imp.methods);
+        }
+    }
+    if extra.is_empty() {
+        return;
+    }
+    for item in &mut prog.items {
+        if let ast::Item::Class(c) = item {
+            if let Some(methods) = extra.remove(&c.name) {
+                c.methods.extend(methods);
+            }
+        }
+    }
+}
+
+/// Locate the compiled pure-Rust `libcune_rt.a` staticlib.
+pub fn find_runtime_lib() -> PathBuf {
+    let candidates = [
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../runtime/target/release/libcune_rt.a"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../runtime/target/debug/libcune_rt.a"),
+    ];
+    for c in &candidates {
+        if c.exists() {
+            return c.clone();
+        }
+    }
+    candidates[0].clone()
+}
+
+/// Compile LLVM 21 IR -> `opt-21 -O2` -> `llc-21 -O2 -filetype=obj` -> `clang-21 -fuse-ld=lld` + `libcune_rt.a`.
+pub fn build_native_from_ir(ir: &str, out_bin: &Path, opt_level: &str) -> Result<(), String> {
+    let ll_path = out_bin.with_extension("ll");
+    let bc_path = out_bin.with_extension("bc");
+    let obj_path = out_bin.with_extension("o");
+    fs::write(&ll_path, ir).map_err(|e| format!("failed to write {}: {e}", ll_path.display()))?;
+
+    let opt = Command::new("opt-21")
+        .arg(format!("-passes=default<{opt_level}>"))
+        .arg(&ll_path)
+        .arg("-o")
+        .arg(&bc_path)
+        .output()
+        .map_err(|e| format!("failed to invoke opt-21: {e}"))?;
+    if !opt.status.success() {
+        return Err(format!(
+            "opt-21 failed:\n{}\n--- IR ---\n{ir}",
+            String::from_utf8_lossy(&opt.stderr)
+        ));
+    }
+
+    let llc = Command::new("llc-21")
+        .args([format!("-{opt_level}"), "-filetype=obj".into(), "-relocation-model=pic".into()])
+        .arg(&bc_path)
+        .arg("-o")
+        .arg(&obj_path)
+        .output()
+        .map_err(|e| format!("failed to invoke llc-21: {e}"))?;
+    if !llc.status.success() {
+        return Err(format!(
+            "llc-21 failed:\n{}",
+            String::from_utf8_lossy(&llc.stderr)
+        ));
+    }
+
+    let rt_lib = find_runtime_lib();
+    let link = Command::new("clang-21")
+        .arg("-fuse-ld=lld")
+        .arg(&obj_path)
+        .arg(&rt_lib)
+        .args(["-lpthread", "-ldl", "-lm", "-lgcc_s", "-lc"])
+        .arg("-o")
+        .arg(out_bin)
+        .output()
+        .map_err(|e| format!("failed to invoke clang-21 linker: {e}"))?;
+    if !link.status.success() {
+        return Err(format!(
+            "clang-21 link failed:\n{}",
+            String::from_utf8_lossy(&link.stderr)
+        ));
+    }
+    Ok(())
+}
+
+/// Inject a function attribute group onto every `define ... {` line in LLVM IR.
+pub fn inject_ir_sanitizer_attr(ir: &str, attr: &str) -> String {
+    let mut out = String::with_capacity(ir.len() + 64);
+    for line in ir.lines() {
+        if line.starts_with("define ") && line.ends_with(" {") {
+            out.push_str(&line[..line.len() - 2]);
+            out.push_str(" #0 {");
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out.push_str(&format!("\nattributes #0 = {{ {attr} }}\n"));
+    out
+}
+
+/// Annotate channel send/recv calls with TSan release/acquire on the shared channel
+/// sync token so TSan observes happens-before edges across uninstrumented Rust `Mutex`.
+pub fn inject_tsan_chan_happens_before(ir: &str) -> String {
+    let mut out = String::with_capacity(ir.len() + 512);
+    let mut counter: usize = 0;
+    for line in ir.lines() {
+        let trimmed = line.trim();
+        let is_send = trimmed.starts_with("call void @cune_chan_send_raw(ptr ")
+            || trimmed.starts_with("call void @cune_chan_send_str(ptr ");
+        let is_recv = trimmed.contains("= call i1 @cune_chan_recv_raw(ptr ")
+            || trimmed.contains("= call i1 @cune_chan_recv_str(ptr ");
+        if is_send {
+            if let Some(after) = trimmed.split("(ptr ").nth(1) {
+                if let Some(ch_arg) = after.split(',').next() {
+                    let tok = format!("%__tsan_tok_{counter}");
+                    counter += 1;
+                    out.push_str(&format!(
+                        "  {tok} = call ptr @cune_chan_sync_token(ptr {ch_arg})\n"
+                    ));
+                    out.push_str(&format!("  call void @__tsan_release(ptr {tok})\n"));
+                }
+            }
+            out.push_str(line);
+            out.push('\n');
+        } else if is_recv {
+            out.push_str(line);
+            out.push('\n');
+            if let Some(after) = trimmed.split("(ptr ").nth(1) {
+                if let Some(ch_arg) = after.split(',').next() {
+                    let tok = format!("%__tsan_tok_{counter}");
+                    counter += 1;
+                    out.push_str(&format!(
+                        "  {tok} = call ptr @cune_chan_sync_token(ptr {ch_arg})\n"
+                    ));
+                    out.push_str(&format!("  call void @__tsan_acquire(ptr {tok})\n"));
+                }
+            }
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str(
+        "\ndeclare ptr @cune_chan_sync_token(ptr)\n\
+         declare void @__tsan_release(ptr)\n\
+         declare void @__tsan_acquire(ptr)\n",
+    );
+    out
+}
+
+/// Compile LLVM 21 IR with real sanitizer instrumentation (`"asan"` or `"tsan"`).
+pub fn build_native_from_ir_sanitized(
+    ir: &str,
+    out_bin: &Path,
+    sanitizer: &str,
+) -> Result<(), String> {
+    let (attr, opt_pass, clang_flag) = match sanitizer {
+        "asan" => ("sanitize_address", "asan", "-fsanitize=address"),
+        "tsan" => ("sanitize_thread", "tsan", "-fsanitize=thread"),
+        other => return Err(format!("unsupported sanitizer: {other}")),
+    };
+    let mut instrumented = inject_ir_sanitizer_attr(ir, attr);
+    if sanitizer == "tsan" {
+        instrumented = inject_tsan_chan_happens_before(&instrumented);
+    }
+    let ll_path = out_bin.with_extension("ll");
+    let bc_path = out_bin.with_extension("bc");
+    let obj_path = out_bin.with_extension("o");
+    fs::write(&ll_path, &instrumented)
+        .map_err(|e| format!("failed to write {}: {e}", ll_path.display()))?;
+
+    let opt = Command::new("opt-21")
+        .arg(format!("-passes={opt_pass}"))
+        .arg(&ll_path)
+        .arg("-o")
+        .arg(&bc_path)
+        .output()
+        .map_err(|e| format!("failed to invoke opt-21: {e}"))?;
+    if !opt.status.success() {
+        return Err(format!(
+            "opt-21 ({opt_pass}) failed:\n{}\n--- IR ---\n{instrumented}",
+            String::from_utf8_lossy(&opt.stderr)
+        ));
+    }
+
+    let llc = Command::new("llc-21")
+        .args(["-O1", "-filetype=obj", "-relocation-model=pic"])
+        .arg(&bc_path)
+        .arg("-o")
+        .arg(&obj_path)
+        .output()
+        .map_err(|e| format!("failed to invoke llc-21: {e}"))?;
+    if !llc.status.success() {
+        return Err(format!(
+            "llc-21 failed:\n{}",
+            String::from_utf8_lossy(&llc.stderr)
+        ));
+    }
+
+    let rt_lib = find_runtime_lib();
+    let link = Command::new("clang-21")
+        .args(["-O1", "-g", clang_flag, "-fuse-ld=lld"])
+        .arg(&obj_path)
+        .arg(&rt_lib)
+        .args(["-lpthread", "-ldl", "-lm", "-lgcc_s", "-lc"])
+        .arg("-o")
+        .arg(out_bin)
+        .output()
+        .map_err(|e| format!("failed to invoke clang-21 linker: {e}"))?;
+    if !link.status.success() {
+        return Err(format!(
+            "clang-21 link ({clang_flag}) failed:\n{}",
+            String::from_utf8_lossy(&link.stderr)
+        ));
+    }
+    Ok(())
+}
+
+fn load_program_recursive(
+    source: &str,
+    base_dir: Option<&Path>,
+    visited: &mut HashSet<String>,
+    imported_mods: &mut HashSet<String>,
+) -> Result<ast::Program, String> {
+    let tokens = lexer::Lexer::new(source)
+        .tokenize()
+        .map_err(|e| format_diagnostic(source, &e.to_string()))?;
+    let mut prog = parser::Parser::new(tokens)
+        .parse_program()
+        .map_err(|e| format_diagnostic(source, &e.to_string()))?;
+
+    let mut merged_items = Vec::new();
+    if let Some(dir) = base_dir {
+        for imp in &prog.imports {
+            if imp.path.first().map(|s| s.as_str()) == Some("core") {
+                continue;
+            }
+            if let Some(mod_name) = imp.path.last() {
+                imported_mods.insert(mod_name.clone());
+            }
+            let rel = imp.path.join("/") + ".cn";
+            let mod_path = dir.join(&rel);
+            if !mod_path.exists() {
+                return Err(format_diagnostic(
+                    source,
+                    &format!(
+                        "{}:{}: error: module not found: {}",
+                        imp.span.line,
+                        imp.span.col,
+                        mod_path.display()
+                    ),
+                ));
+            }
+            let canon = mod_path
+                .canonicalize()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| mod_path.to_string_lossy().into_owned());
+            if visited.insert(canon) {
+                let mod_src = fs::read_to_string(&mod_path)
+                    .map_err(|e| format!("error reading {}: {e}", mod_path.display()))?;
+                let sub = load_program_recursive(&mod_src, mod_path.parent(), visited, imported_mods)?;
+                merged_items.extend(sub.items);
+            }
+        }
+    }
+    merged_items.append(&mut prog.items);
+    let mut seen_names = HashSet::new();
+    for item in &merged_items {
+        let (kind, name, span) = match item {
+            ast::Item::Enum(e) => ("enum", e.name.as_str(), e.span),
+            ast::Item::Class(c) => ("class", c.name.as_str(), c.span),
+            ast::Item::Trait(t) => ("trait", t.name.as_str(), t.span),
+            ast::Item::Impl(imp) => {
+                let key = format!("impl:{}:{}", imp.trait_name, imp.class_name);
+                if !seen_names.insert(key) {
+                    return Err(format_diagnostic(
+                        source,
+                        &format!(
+                            "{}:{}: error: duplicate impl '{}' for '{}'",
+                            imp.span.line, imp.span.col, imp.trait_name, imp.class_name
+                        ),
+                    ));
+                }
+                continue;
+            }
+            ast::Item::Fn(f) => ("fn", f.name.as_str(), f.span),
+        };
+        let key = format!("{kind}:{name}");
+        if !seen_names.insert(key) {
+            return Err(format_diagnostic(
+                source,
+                &format!(
+                    "{}:{}: error: duplicate {kind} declaration '{name}' across imported modules",
+                    span.line, span.col
+                ),
+            ));
+        }
+    }
+    prog.items = merged_items;
+    Ok(prog)
+}
+
+fn rewrite_qualified_module_calls(prog: &mut ast::Program, mods: &HashSet<String>) {
+    for item in &mut prog.items {
+        match item {
+            ast::Item::Fn(f) => rw_stmts_mod(&mut f.body, mods),
+            ast::Item::Class(c) => {
+                for m in &mut c.methods {
+                    rw_stmts_mod(&mut m.body, mods);
+                }
+            }
+            ast::Item::Impl(imp) => {
+                for m in &mut imp.methods {
+                    rw_stmts_mod(&mut m.body, mods);
+                }
+            }
+            ast::Item::Enum(_) | ast::Item::Trait(_) => {}
+        }
+    }
+}
+
+fn rw_stmts_mod(stmts: &mut [ast::Stmt], mods: &HashSet<String>) {
+    for s in stmts {
+        match s {
+            ast::Stmt::Let { init, .. } => rw_expr_mod(init, mods),
+            ast::Stmt::Assign { target, value, .. } => {
+                rw_expr_mod(target, mods);
+                rw_expr_mod(value, mods);
+            }
+            ast::Stmt::Return(Some(e), _)
+            | ast::Stmt::Fail(e, _)
+            | ast::Stmt::Defer(e, _)
+            | ast::Stmt::Expr(e, _) => rw_expr_mod(e, mods),
+            ast::Stmt::If { cond, then_body, else_body, .. } => {
+                rw_expr_mod(cond, mods);
+                rw_stmts_mod(then_body, mods);
+                if let Some(eb) = else_body {
+                    rw_stmts_mod(eb, mods);
+                }
+            }
+            ast::Stmt::ForWhile { cond, body, .. } => {
+                rw_expr_mod(cond, mods);
+                rw_stmts_mod(body, mods);
+            }
+            ast::Stmt::ForIn { iter, body, .. } => {
+                rw_expr_mod(iter, mods);
+                rw_stmts_mod(body, mods);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn rw_expr_mod(e: &mut ast::Expr, mods: &HashSet<String>) {
+    match e {
+        ast::Expr::Call { callee, args, .. } => {
+            for a in args.iter_mut() {
+                rw_expr_mod(&mut a.value, mods);
+            }
+            if let ast::Expr::Field { object, field, span } = callee.as_ref() {
+                if let ast::Expr::Ident(m, _) = object.as_ref() {
+                    if mods.contains(m) {
+                        *callee = Box::new(ast::Expr::Ident(field.clone(), *span));
+                        return;
+                    }
+                }
+            }
+            rw_expr_mod(callee, mods);
+        }
+        ast::Expr::InterpStr(segs, _) => {
+            for seg in segs {
+                if let ast::InterpSegment::Expr { expr, .. } = seg {
+                    rw_expr_mod(expr, mods);
+                }
+            }
+        }
+        ast::Expr::Array(elems, _) | ast::Expr::Set(elems, _) => elems.iter_mut().for_each(|el| rw_expr_mod(el, mods)),
+        ast::Expr::Map(entries, _) => {
+            for (k, v) in entries {
+                rw_expr_mod(k, mods);
+                rw_expr_mod(v, mods);
+            }
+        }
+        ast::Expr::New { args, .. } => args.iter_mut().for_each(|a| rw_expr_mod(&mut a.value, mods)),
+        ast::Expr::Field { object, .. } => rw_expr_mod(object, mods),
+        ast::Expr::Index { object, index, .. } => {
+            rw_expr_mod(object, mods);
+            rw_expr_mod(index, mods);
+        }
+        ast::Expr::Slice { object, start, end, .. } => {
+            rw_expr_mod(object, mods);
+            if let Some(s) = start { rw_expr_mod(s, mods); }
+            if let Some(en) = end { rw_expr_mod(en, mods); }
+        }
+        ast::Expr::Range { start, end, .. } => {
+            rw_expr_mod(start, mods);
+            rw_expr_mod(end, mods);
+        }
+        ast::Expr::Unary { expr, .. } => rw_expr_mod(expr, mods),
+        ast::Expr::Binary { lhs, rhs, .. } => {
+            rw_expr_mod(lhs, mods);
+            rw_expr_mod(rhs, mods);
+        }
+        ast::Expr::ChainedCmp { first, ops, .. } => {
+            rw_expr_mod(first, mods);
+            for (_, rhs) in ops {
+                rw_expr_mod(rhs, mods);
+            }
+        }
+        ast::Expr::Lambda { body, .. } => rw_stmts_mod(body, mods),
+        ast::Expr::Or { lhs, rhs, .. } => {
+            rw_expr_mod(lhs, mods);
+            match rhs {
+                ast::OrRhs::Value(v) | ast::OrRhs::Fail(v) => rw_expr_mod(v, mods),
+                ast::OrRhs::Return(Some(v)) => rw_expr_mod(v, mods),
+                ast::OrRhs::Block(stmts) | ast::OrRhs::ErrBlock { body: stmts, .. } => {
+                    rw_stmts_mod(stmts, mods)
+                }
+                _ => {}
+            }
+        }
+        ast::Expr::Switch { scrutinee, arms, .. } => {
+            rw_expr_mod(scrutinee, mods);
+            for arm in arms {
+                rw_expr_mod(&mut arm.body, mods);
+            }
+        }
+        _ => {}
+    }
+}

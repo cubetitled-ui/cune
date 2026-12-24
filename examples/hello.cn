@@ -1,0 +1,47 @@
+pub enum Status {
+    Ready,
+    Blocked,
+    Done,
+}
+
+class Task(
+    pub let title: str,
+    let secret: str,
+) {
+    pub var status: Status = .Ready;
+    pub var minutes: int = 0;
+
+    pub fn isDone() -> bool {
+        return self.status == .Done;
+    }
+
+    pub var fn spend(m: int) -> int! {
+        if m <= 0 {
+            fail "minutes must be positive";
+        }
+        self.minutes += m;
+        if self.minutes >= 60 {
+            self.status = .Done;
+        }
+        return self.minutes;
+    }
+}
+
+fn main() -> ! {
+    defer print("done!");
+    var t = new Task("build compiler", "internal-note");
+    print("{t=}");
+    for !t.isDone() {
+        let m = t.spend(30) or err e {
+            print(e.message);
+            break;
+        };
+        print("minutes={m}");
+    }
+    let label = switch t.status {
+        .Ready -> "ready",
+        .Blocked -> "blocked",
+        .Done -> "done",
+    };
+    print("status={label}");
+}

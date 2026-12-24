@@ -1,0 +1,84 @@
+import core.fs;
+
+pub enum Status {
+    Ready,
+    Blocked,
+    Done,
+}
+
+class Config(
+    pub let appName: str,
+    pub let apiKey: str as "X-API-Key",
+    pub let maxMinutes: int = 480,
+    let internalSecret: str = "never-serialized",
+);
+
+class RawTask(
+    pub let title: str,
+    pub let minutes: int,
+    pub let done: bool,
+);
+
+class Task(
+    pub let title: str,
+    let note: str,
+) {
+    pub var status: Status = .Ready;
+    pub var minutes: int = 0;
+
+    pub fn isDone() -> bool {
+        return self.status == .Done;
+    }
+
+    pub var fn spend(m: int) -> int! {
+        if m <= 0 {
+            fail "minutes must be positive";
+        }
+        self.minutes += m;
+        if self.minutes >= 60 {
+            self.status = .Done;
+        }
+        return self.minutes;
+    }
+}
+
+fn main() -> ! {
+    defer print("planner exit");
+
+    let cfg_toml = "# app config\napp_name = \"cune-planner\"\n\"X-API-Key\" = \"demo-key\"\n";
+    let cfg = toml.read<Config>(cfg_toml) or fail "invalid config";
+    let cfg_json = json.write(cfg) or fail "json write failed";
+    print("cfg={cfg_json}");
+
+    let csv_data = "title,minutes,done\nlexer,30,true\n\"parser,sema\",60,false\n";
+    let raw_tasks = csv.read<RawTask>(csv_data) or fail "csv read failed";
+    print("loaded={raw_tasks.len()} first={raw_tasks[0].title}");
+
+    var scores: Map<str, int> = Map.new();
+    scores.set("lexer", 30);
+    scores.set("parser", 60);
+    let pscore = scores.get("parser") or 0;
+    print("score(parser)={pscore}");
+
+    var t = new Task("ship compiler", "private-note");
+    print("{t=}");
+    for !t.isDone() {
+        let m = t.spend(30) or err e {
+            print(e.message);
+            break;
+        };
+        print("spent={m}");
+    }
+    let state = switch t.status {
+        .Ready -> "ready",
+        .Blocked -> "blocked",
+        .Done -> "done",
+    };
+    print("state={state}");
+
+    let nums = [10, 20, 30, 40];
+    var alias = nums;
+    alias.append(50);
+    let mid = nums[1..3];
+    print("ref orig={nums.len()} alias={alias.len()} mid0={mid[0]} last={nums[-1]}");
+}

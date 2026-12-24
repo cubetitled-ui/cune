@@ -1,0 +1,9 @@
+[package]
+name = "cune_rt"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "cune_rt"
+crate-type = ["staticlib"]
+path = "src/lib.rs"
