@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-use cunec::compile_to_llvm_ir as compile_to_c;
+use cunec::compile_to_llvm_ir_testing as compile_to_c;
 use cunec::lexer::Lexer;
 use cunec::parser::Parser;
 
@@ -3153,4 +3153,17 @@ fn main() {
 "#;
     let err2 = compile_to_c(src2).unwrap_err();
     assert!(err2.contains("int expects str, int or float"), "got:\n{err2}");
+}
+
+#[test]
+fn gc_builtins_are_test_only() {
+    let src = r#"
+fn main() {
+    print(gc.live());
+    gc.sweep();
+}
+"#;
+    let err = cunec::compile_to_llvm_ir(src).unwrap_err();
+    assert!(err.contains("undefined identifier 'gc'"), "got:\n{err}");
+    assert!(compile_to_c(src).is_ok());
 }

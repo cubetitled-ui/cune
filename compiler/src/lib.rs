@@ -32,6 +32,21 @@ pub fn compile_to_llvm_ir_with_base(
     source: &str,
     base_dir: Option<&Path>,
 ) -> Result<String, String> {
+    compile_to_llvm_ir_inner(source, base_dir, false)
+}
+
+/// Internal compiler-test entry point: enables heap inspection builtins
+/// (`gc.live()`, `gc.sweep()`), which are not part of the user-facing language.
+#[doc(hidden)]
+pub fn compile_to_llvm_ir_testing(source: &str) -> Result<String, String> {
+    compile_to_llvm_ir_inner(source, None, true)
+}
+
+fn compile_to_llvm_ir_inner(
+    source: &str,
+    base_dir: Option<&Path>,
+    allow_internal_builtins: bool,
+) -> Result<String, String> {
     let mut visited = HashSet::new();
     let mut imported_mods = HashSet::new();
     let mut prog = load_program_recursive(source, base_dir, &mut visited, &mut imported_mods)?;
@@ -40,6 +55,7 @@ pub fn compile_to_llvm_ir_with_base(
     }
     generics::monomorphize_program(&mut prog).map_err(|e| format_diagnostic(source, &e))?;
     let mut checker = sema::Checker::new();
+    checker.allow_internal_builtins = allow_internal_builtins;
     checker.check_program(&prog).map_err(|errs| {
         errs.into_iter()
             .map(|e| format_diagnostic(source, &e.to_string()))
@@ -53,7 +69,9 @@ pub fn compile_to_llvm_ir_with_base(
         .cloned()
         .collect();
     attach_impl_methods(&mut prog);
-    Ok(llvm_codegen::LlvmCodegen::new(sendable).emit_program(&prog))
+    Ok(llvm_codegen::LlvmCodegen::new(sendable)
+        .with_internal_builtins(allow_internal_builtins)
+        .emit_program(&prog))
 }
 
 /// Desugar validated `impl Trait for Class { methods... }` blocks onto `ClassDecl.methods`

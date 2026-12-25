@@ -1,0 +1,345 @@
+// ============================================================================
+// cune — демка всех реализованных фич и синтаксиса.
+//
+// Запуск:
+//   cd /home/cune/lang-research
+//   ./compiler/target/release/cunec run examples/tour.cn
+//   printf "10\n20\n30\n" | ./compiler/target/release/cunec run examples/tour.cn
+//
+// Что показывает: типы, переменные, операторы, строки, управление потоком,
+// функции, ошибки/опционалы, enum, traits, generics, классы, коллекции,
+// лямбды, каналы и задачи, преобразования типов, модули core.*, память.
+// ============================================================================
+
+import core.fs;
+import core.io;
+import core.json;
+import core.toml;
+import core.csv;
+import core.sys;
+
+// ---------------------------------------------------------------- enum
+pub enum Status {
+    Ready,
+    Blocked,
+    Done,
+}
+
+// ---------------------------------------------------------------- trait
+pub trait Describe {
+    fn describe() -> str;
+}
+
+// ---------------------------------------------------------------- класс + trait
+// Поля в заголовке конструктора: pub — наружу, без pub — приватное.
+// Дефолтные значения позволяют пропускать аргументы.
+pub class Task(
+    pub let title: str,
+    pub var minutes: int,
+    let secret: str = "internal-note",
+) : Describe {
+    pub var status: Status = .Ready;
+
+    pub fn isDone() -> bool {
+        return self.status == .Done;
+    }
+
+    // trait-метод
+    pub fn describe() -> str {
+        return "Task({self.title}, {self.minutes} min, {self.status})";
+    }
+
+    // var fn может мутировать объект; int! = int или ошибка
+    pub var fn spend(amount: int, limit: int) -> int! {
+        if !(0 < amount <= limit) {
+            fail "Invalid amount: {amount} (limit {limit})";
+        }
+        self.minutes -= amount;
+        if self.minutes <= 0 {
+            self.minutes = 0;
+            self.status = .Done;
+        }
+        return self.minutes;
+    }
+}
+
+// ---------------------------------------------------------------- класс для JSON/TOML/CSV
+class Config(
+    pub let appName: str,
+    pub let maxMinutes: int = 480,
+    pub let apiKey: str as "X-API-Key",
+);
+
+class RawTask(
+    pub let title: str,
+    pub let minutes: int,
+    pub let done: bool,
+);
+
+// ---------------------------------------------------------------- функции
+fn add(a: int, b: int) -> int {
+    return a + b;
+}
+
+fn maybe(flag: bool) -> int? {
+    if flag {
+        return 7;
+    }
+    return null;
+}
+
+fn parsePositive(text: str) -> int! {
+    let n = int(text) or fail "not a number: {text}";
+    if n <= 0 {
+        fail "not positive: {n}";
+    }
+    return n;
+}
+
+// ---------------------------------------------------------------- generics + trait bound
+fn describeAny<T: Describe>(x: T) -> str {
+    return "<{x.describe()}>";
+}
+
+// trait как тип = fat pointer / динамическая диспетчеризация
+fn describeDyn(x: Describe) -> str {
+    return "dyn:" + x.describe();
+}
+
+// ---------------------------------------------------------------- задача/канал
+fn worker(ch: Channel<int>) {
+    var sum = 0;
+    for true {
+        let x = ch.recv() or break;
+        sum += x;
+    }
+    print("worker sum={sum}");
+}
+
+fn sortByTime(var items: [Task]) {
+    let n = items.len();
+    for i in 0..n {
+        var swapped = false;
+        for j in 0..n - i - 1 {
+            if items[j].minutes > items[j + 1].minutes {
+                items.swap(j, j + 1);
+                swapped = true;
+            }
+        }
+        if !swapped {
+            break;
+        }
+    }
+}
+
+fn main() -> ! {
+    defer print("tour finished");
+
+    // ------------------------------------------------------------ переменные и типы
+    let name: str = "cune";
+    var count: int = 0;
+    let pi: float = 3.5;
+    let ok: bool = true;
+    let p: Path = new Path("/tmp/cune_tour_demo.txt");
+
+    count += 1;
+    count = count * 2;
+    print("hello, {name}!");
+    print("{count=} {pi=} {ok=} {p=}");   // {x=} — отладочная форма
+
+    // ------------------------------------------------------------ операторы
+    print("arith: {7 + 3} {7 - 3} {7 * 3} {7 / 2} {7 % 3}");
+    let x = 5;
+    print("compare: {0 < x <= 10} {x == 5} {x != 6} {x >= 5} {x < 0}");
+    print("logic: {x > 0 && x < 10} {!(x == 0)}");
+    print("concat: " + "a" + "b");
+
+    // ------------------------------------------------------------ строки
+    let who = "world";
+    print("hello, {who}!");
+    print("{who=}");
+    print("trim: [{"  spaced  ".strip()}] upper={"abc".upper()} lower={"ABC".lower()}");
+    print("split={ "a,b,c".split(",").len() } replace={"foo bar".replace("bar", "baz")}");
+    print("contains={"abc".contains("b")} starts={"abc".startsWith("a")} ends={"abc".endsWith("c")} len={"abc".len()}");
+
+    // ------------------------------------------------------------ if / for / switch
+    if x > 0 {
+        print("if: positive");
+    } else if x == 0 {
+        print("if: zero");
+    } else {
+        print("if: negative");
+    }
+
+    for i in 0..3 {          // 0,1,2
+        print("range {i}");
+    }
+    for i in 0..=2 {         // 0,1,2
+        print("inclusive {i}");
+    }
+
+    var oddSum = 0;
+    for i in 0..10 {
+        if i % 2 == 0 {
+            continue;
+        }
+        if i > 7 {
+            break;
+        }
+        oddSum += i;
+    }
+    print("loop sum={oddSum}");
+
+    var status: Status = .Blocked;
+    let label = switch status {
+        .Ready -> "ready",
+        .Blocked -> "blocked",
+        .Done -> "done",
+    };
+    print("switch: {label}");
+
+    // ------------------------------------------------------------ функции
+    print("add={add(2, 3)}");
+
+    // ------------------------------------------------------------ опционалы и ошибки
+    let opt = maybe(true) or 0;
+    let missing = maybe(false) or -1;
+    print("optional: {opt} {missing}");
+
+    let parsed = parsePositive("5") or -1;
+    print("parsePositive(5)={parsed}");
+    parsePositive("-3") or err e {
+        print("caught: {e.message}");
+    };
+    parsePositive("abc") or err e {
+        print("caught: {e.message}");
+    };
+    let ten = parsePositive("10") or fail "ten failed";   // проброс ошибки дальше
+    print("ten={ten}");
+
+    // ------------------------------------------------------------ классы, trait, generics
+    var task = new Task(title = "ship compiler", minutes = 60);
+    print("class: {task=}");
+    print("isDone={task.isDone()}");
+    print("describe={task.describe()}");
+    print("generic={describeAny<Task>(task)}");
+    print("dynamic={describeDyn(task)}");
+
+    for !task.isDone() {
+        let left = task.spend(30, 480) or err e {
+            print(e.message);
+            break;
+        };
+        print("spent, left={left}");
+    }
+    print("status={task.status}");
+
+    var tasks: [Task] = [
+        new Task("write tests", 45),
+        new Task("fix bug", 15),
+        new Task("docs", 30),
+    ];
+    sortByTime(var tasks);
+    print("sorted={tasks.map(t => t.title).join(", ")}");
+
+    // ------------------------------------------------------------ массивы
+    var nums = [3, 1, 2];
+    nums.append(5);
+    nums[0] = 10;
+    print("array len={nums.len()} first={nums[0]} last={nums[-1]} get99={nums.get(99) or -1}");
+    let mid = nums[1..3];
+    let midText = mid.map(n => str(n)).join(",");
+    let allText = nums.map(n => str(n)).join("-");
+    print("slice={midText} all={allText}");
+    nums.swap(0, 1);
+    let swappedText = nums.map(n => str(n)).join(",");
+    print("after swap={swappedText}");
+
+    let alias = nums;
+    alias.append(99);
+    print("alias sees mutation: nums.len={nums.len()} alias.len={alias.len()}");
+
+    // ------------------------------------------------------------ лямбды
+    let evens = nums.filter(n => n % 2 == 0);
+    let doubled = evens.map(n => n * 2);
+    var total = 0;
+    nums.forEach(n => { total += n; });
+    let evensText = evens.map(n => str(n)).join(",");
+    let doubledText = doubled.map(n => str(n)).join(",");
+    print("evens={evensText} doubled={doubledText} total={total}");
+
+    // ------------------------------------------------------------ Set
+    var set: {int} = {1, 2, 3};
+    set.add(4);
+    set.remove(2);
+    print("set len={set.len()} has4={4 in set} has2={2 in set}");
+    var setSum = 0;
+    for v in set {
+        setSum += v;
+    }
+    print("set sum={setSum}");
+
+    // ------------------------------------------------------------ Map
+    var scores: Map<str, int> = Map.new();
+    scores.set("lexer", 30);
+    scores.set("parser", 60);
+    print("map parser={scores.get("parser") or 0} has={scores.has("lexer")} len={scores.len()}");
+    var lit: [str: int] = ["x": 10, "y": 20];
+    print("map literal y={lit.get("y") or 0}");
+    let removed = scores.remove("parser");
+    print("map removed={removed} has parser={scores.has("parser")}");
+
+    // ------------------------------------------------------------ задачи и каналы
+    var ch: Channel<int> = Channel.new();
+    let t = spawn(worker, ch);
+    ch.send(10);
+    ch.send(20);
+    ch.send(12);
+    ch.close();
+    join(t);
+
+    // ------------------------------------------------------------ преобразования
+    let a = int("42") or 0;
+    let b = float("2.5") or 0.0;
+    let c = str(123);
+    print("int('42')={a} float('2.5')={b} str(123)={c}");
+    int("oops") or err e {
+        print("int error: {e.message}");
+    };
+
+    // ------------------------------------------------------------ JSON / TOML / CSV
+    let cfgToml = "# app config\napp_name = \"cune-tour\"\n\"X-API-Key\" = \"demo-key\"\n";
+    let cfg = toml.read<Config>(cfgToml) or fail "invalid toml";
+    let cfgJson = json.write(cfg) or fail "json write failed";
+    print("toml->cfg: {cfgJson}");
+
+    let srcCfg = new Config(appName = "from-json", apiKey = "k");
+    let jsonText = json.write(srcCfg) or fail "json write failed";
+    let cfg2 = json.read<Config>(jsonText) or fail "invalid json";
+    print("json->cfg: {cfg2.appName}");
+
+    let csvData = "title,minutes,done\nlexer,30,true\n\"parser,sema\",60,false\n";
+    let rows = csv.read<RawTask>(csvData) or fail "invalid csv";
+    print("csv rows={rows.len()} first={rows[0].title} second={rows[1].title}");
+
+    // ------------------------------------------------------------ файлы (core.fs)
+    p.writeText("alpha\nbeta\n") or fail "write failed";
+    print("file exists={p.exists()} read={p.readText() or "" }");
+    let f = openFile(p) or fail "open failed";
+    defer f.close();
+    f.write("gamma\n") or fail "write failed";
+    let fileText = fs.read(p) or "";
+    print("fs.read={fileText} fs.exists={fs.exists(p)}");
+
+    // ------------------------------------------------------------ sys / io
+    let args = sys.args();
+    print("args len={args.len()}");
+    print("HOME set={(sys.env("HOME") or "").len() > 0}");
+
+    var stdinSum = 0;
+    for true {
+        let line = io.readLine() or break;
+        stdinSum += int(line) or 0;
+    }
+    print("stdin sum={stdinSum}");
+}

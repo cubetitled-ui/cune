@@ -113,6 +113,8 @@ pub struct Checker {
     /// Nesting depth of loops in the current function (for `break`/`continue` checks).
     loop_depth: usize,
     inferred_lambda_ret: Option<Ty>,
+    /// Test-only heap inspection builtins (`gc.live`, `gc.sweep`). Never set for user code.
+    pub allow_internal_builtins: bool,
 }
 
 impl Checker {
@@ -136,6 +138,7 @@ impl Checker {
             iterated_collections: Vec::new(),
             loop_depth: 0,
             inferred_lambda_ret: None,
+            allow_internal_builtins: false,
         }
     }
 
@@ -855,11 +858,11 @@ impl Checker {
                             | "fs"
                             | "io"
                             | "sys"
-                            | "gc"
                             | "Map"
                             | "Channel"
                             | "self"
                     )
+                    || (self.allow_internal_builtins && name == "gc")
                 {
                     Ty::Unknown
                 } else {

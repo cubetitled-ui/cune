@@ -265,7 +265,7 @@ fn main() {
 
 ## 15. Встроенное и модули
 
-- `print(x)`, `gc.live()`, `gc.sweep()`, `sys.args() -> [str]`, `sys.env(key) -> str?`, `sys.exit(code)`.
+- `print(x)`, `sys.args() -> [str]`, `sys.env(key) -> str?`, `sys.exit(code)`.
 - Python-подобные преобразования:
   - `int(text) -> int!` — разбор строки (ошибка на нечисле); алиас `parseInt(text)`.
   - `int(n)` для `int` — как есть; `int(f)` для `float` — отбрасывание дробной части (к нулю).

@@ -166,6 +166,7 @@ pub struct LlvmCodegen {
     need_toml_read: HashSet<String>,
     need_csv_read: HashSet<String>,
     need_csv_write: HashSet<String>,
+    allow_internal_builtins: bool,
 }
 
 const RT_DECLS: &str = r#"target triple = "x86_64-pc-linux-gnu"
@@ -398,7 +399,14 @@ impl LlvmCodegen {
             need_toml_read: HashSet::new(),
             need_csv_read: HashSet::new(),
             need_csv_write: HashSet::new(),
+            allow_internal_builtins: false,
         }
+    }
+
+    /// Enable test-only builtins (`gc.live`, `gc.sweep`) for internal memory tests.
+    pub fn with_internal_builtins(mut self, enable: bool) -> Self {
+        self.allow_internal_builtins = enable;
+        self
     }
 
     fn reg(&mut self) -> String {
@@ -3101,11 +3109,11 @@ impl LlvmCodegen {
         if let Expr::Field { object, field, .. } = callee {
             if let Expr::Ident(mod_name, _) = object.as_ref() {
                 match (mod_name.as_str(), field.as_str()) {
-                    ("gc", "sweep") => {
+                    ("gc", "sweep") if self.allow_internal_builtins => {
                         let _ = writeln!(self.body, "  call void @cune_heap_sweep_all()");
                         return "0".into();
                     }
-                    ("gc", "live") => {
+                    ("gc", "live") if self.allow_internal_builtins => {
                         let r = self.reg();
                         let _ = writeln!(self.body, "  {r} = call i64 @cune_heap_live()");
                         return r;
@@ -4984,8 +4992,9 @@ impl LlvmCodegen {
                         let inner = type_args.first().map(|te| self.lty(te)).unwrap_or(LTy::Int);
                         return LTy::Res(Box::new(LTy::Array(Box::new(inner))));
                     }
-                    ("gc", "live") => return LTy::Int,
-                    ("gc", "sweep") | ("sys", "exit") => return LTy::Void,
+                    ("gc", "live") if self.allow_internal_builtins => return LTy::Int,
+                    ("gc", "sweep") if self.allow_internal_builtins => return LTy::Void,
+                    ("sys", "exit") => return LTy::Void,
                     ("fs", "exists") => return LTy::Bool,
                     ("sys", "args") => return LTy::Array(Box::new(LTy::Str)),
                     ("io", "readLine") => return LTy::Opt(Box::new(LTy::Str)),
