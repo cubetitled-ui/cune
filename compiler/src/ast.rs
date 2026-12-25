@@ -117,6 +117,11 @@ pub enum TypeExpr {
     Array(Box<TypeExpr>),
     Set(Box<TypeExpr>), // `{T}`
     Optional(Box<TypeExpr>), // `T?`
+    /// Function / closure type: `fn(T1, T2) -> R` or `fn(T1, T2)` (unit return).
+    Fn {
+        params: Vec<TypeExpr>,
+        ret: Option<Box<TypeExpr>>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -233,6 +238,11 @@ pub enum Expr {
         rhs: OrRhs,
         span: Span,
     },
+    /// Postfix `expr?`: propagate an error (`T!`) or `null` (`T?`) out of the current function.
+    Try {
+        expr: Box<Expr>,
+        span: Span,
+    },
     Switch {
         scrutinee: Box<Expr>,
         arms: Vec<SwitchArm>,
@@ -340,7 +350,206 @@ impl Expr {
             | Expr::ChainedCmp { span: s, .. }
             | Expr::Lambda { span: s, .. }
             | Expr::Or { span: s, .. }
+            | Expr::Try { span: s, .. }
             | Expr::Switch { span: s, .. } => *s,
         }
+    }
+}
+
+/// Free variable names referenced in a lambda body, in first-occurrence order.
+/// Names bound by lambda parameters or local declarations inside the body are excluded.
+pub fn lambda_free_vars(params: &[LambdaParam], body: &[Stmt]) -> Vec<String> {
+    let mut scopes: Vec<std::collections::HashSet<String>> =
+        vec![params.iter().map(|p| p.name.clone()).collect()];
+    let mut free: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for s in body {
+        free_stmt(s, &mut scopes, &mut free, &mut seen);
+    }
+    free
+}
+
+fn note_free(
+    name: &str,
+    scopes: &[std::collections::HashSet<String>],
+    free: &mut Vec<String>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    if scopes.iter().any(|s| s.contains(name)) {
+        return;
+    }
+    if seen.insert(name.to_string()) {
+        free.push(name.to_string());
+    }
+}
+
+fn free_stmt(
+    s: &Stmt,
+    scopes: &mut Vec<std::collections::HashSet<String>>,
+    free: &mut Vec<String>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    match s {
+        Stmt::Let { name, init, .. } => {
+            free_expr(init, scopes, free, seen);
+            scopes.last_mut().unwrap().insert(name.clone());
+        }
+        Stmt::Assign { target, value, .. } => {
+            free_expr(target, scopes, free, seen);
+            free_expr(value, scopes, free, seen);
+        }
+        Stmt::Return(Some(e), _) | Stmt::Fail(e, _) | Stmt::Defer(e, _) | Stmt::Expr(e, _) => {
+            free_expr(e, scopes, free, seen);
+        }
+        Stmt::Return(None, _) | Stmt::Break(_) | Stmt::Continue(_) => {}
+        Stmt::If { cond, then_body, else_body, .. } => {
+            free_expr(cond, scopes, free, seen);
+            scopes.push(std::collections::HashSet::new());
+            for st in then_body {
+                free_stmt(st, scopes, free, seen);
+            }
+            scopes.pop();
+            if let Some(eb) = else_body {
+                scopes.push(std::collections::HashSet::new());
+                for st in eb {
+                    free_stmt(st, scopes, free, seen);
+                }
+                scopes.pop();
+            }
+        }
+        Stmt::ForWhile { cond, body, .. } => {
+            free_expr(cond, scopes, free, seen);
+            scopes.push(std::collections::HashSet::new());
+            for st in body {
+                free_stmt(st, scopes, free, seen);
+            }
+            scopes.pop();
+        }
+        Stmt::ForIn { var_name, iter, body, .. } => {
+            free_expr(iter, scopes, free, seen);
+            let mut inner = std::collections::HashSet::new();
+            inner.insert(var_name.clone());
+            scopes.push(inner);
+            for st in body {
+                free_stmt(st, scopes, free, seen);
+            }
+            scopes.pop();
+        }
+    }
+}
+
+fn free_expr(
+    e: &Expr,
+    scopes: &mut Vec<std::collections::HashSet<String>>,
+    free: &mut Vec<String>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    match e {
+        Expr::Ident(name, _) => note_free(name, scopes, free, seen),
+        Expr::InterpStr(segs, _) => {
+            for seg in segs {
+                if let InterpSegment::Expr { expr, .. } = seg {
+                    free_expr(expr, scopes, free, seen);
+                }
+            }
+        }
+        Expr::Array(es, _) | Expr::Set(es, _) => {
+            for x in es {
+                free_expr(x, scopes, free, seen);
+            }
+        }
+        Expr::Map(entries, _) => {
+            for (k, v) in entries {
+                free_expr(k, scopes, free, seen);
+                free_expr(v, scopes, free, seen);
+            }
+        }
+        Expr::New { args, .. } => {
+            for a in args {
+                free_expr(&a.value, scopes, free, seen);
+            }
+        }
+        Expr::Call { callee, args, .. } => {
+            free_expr(callee, scopes, free, seen);
+            for a in args {
+                free_expr(&a.value, scopes, free, seen);
+            }
+        }
+        Expr::Field { object, .. } => free_expr(object, scopes, free, seen),
+        Expr::Index { object, index, .. } => {
+            free_expr(object, scopes, free, seen);
+            free_expr(index, scopes, free, seen);
+        }
+        Expr::Slice { object, start, end, .. } => {
+            free_expr(object, scopes, free, seen);
+            if let Some(s) = start {
+                free_expr(s, scopes, free, seen);
+            }
+            if let Some(en) = end {
+                free_expr(en, scopes, free, seen);
+            }
+        }
+        Expr::Range { start, end, .. } => {
+            free_expr(start, scopes, free, seen);
+            free_expr(end, scopes, free, seen);
+        }
+        Expr::Unary { expr, .. } | Expr::Try { expr, .. } => {
+            free_expr(expr, scopes, free, seen);
+        }
+        Expr::Binary { lhs, rhs, .. } => {
+            free_expr(lhs, scopes, free, seen);
+            free_expr(rhs, scopes, free, seen);
+        }
+        Expr::ChainedCmp { first, ops, .. } => {
+            free_expr(first, scopes, free, seen);
+            for (_, rhs) in ops {
+                free_expr(rhs, scopes, free, seen);
+            }
+        }
+        Expr::Or { lhs, rhs, .. } => {
+            free_expr(lhs, scopes, free, seen);
+            match rhs {
+                OrRhs::Value(v) | OrRhs::Fail(v) => free_expr(v, scopes, free, seen),
+                OrRhs::Return(Some(v)) => free_expr(v, scopes, free, seen),
+                OrRhs::Return(None) | OrRhs::Break | OrRhs::Continue => {}
+                OrRhs::Block(body) => {
+                    scopes.push(std::collections::HashSet::new());
+                    for st in body {
+                        free_stmt(st, scopes, free, seen);
+                    }
+                    scopes.pop();
+                }
+                OrRhs::ErrBlock { err_name, body } => {
+                    let mut inner = std::collections::HashSet::new();
+                    inner.insert(err_name.clone());
+                    scopes.push(inner);
+                    for st in body {
+                        free_stmt(st, scopes, free, seen);
+                    }
+                    scopes.pop();
+                }
+            }
+        }
+        Expr::Switch { scrutinee, arms, .. } => {
+            free_expr(scrutinee, scopes, free, seen);
+            for a in arms {
+                free_expr(&a.body, scopes, free, seen);
+            }
+        }
+        Expr::Lambda { params, body, .. } => {
+            let inner: std::collections::HashSet<String> =
+                params.iter().map(|p| p.name.clone()).collect();
+            scopes.push(inner);
+            for st in body {
+                free_stmt(st, scopes, free, seen);
+            }
+            scopes.pop();
+        }
+        Expr::Int(..)
+        | Expr::Float(..)
+        | Expr::Bool(..)
+        | Expr::Null(..)
+        | Expr::Str(..)
+        | Expr::EnumShorthand(..) => {}
     }
 }

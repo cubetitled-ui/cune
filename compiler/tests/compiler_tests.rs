@@ -3167,3 +3167,347 @@ fn main() {
     assert!(err.contains("undefined identifier 'gc'"), "got:\n{err}");
     assert!(compile_to_c(src).is_ok());
 }
+
+#[test]
+fn e2e_try_operator_propagates_errors_asan() {
+    let src = r#"
+fn parsePos(s: str) -> int! {
+    let n = int(s)?;
+    if n <= 0 { fail "not positive"; }
+    return n;
+}
+fn sum(a: str, b: str) -> int! {
+    let x = parsePos(a)?;
+    let y = parsePos(b)?;
+    return x + y;
+}
+fn main() -> ! {
+    print(sum("2", "3")?);
+    print(sum("-1", "3") or -1);
+    print(sum("x", "3") or -1);
+    let n = int("41")?;
+    print(n);
+}
+"#;
+    let (code, stdout, stderr) = run_c_program_asan("e2e_try_fallible", src);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(stdout.trim(), "5\n-1\n-1\n41");
+
+    // Propagated error escapes main -> ! with the original message.
+    let src_fail = r#"
+fn parsePos(s: str) -> int! {
+    let n = int(s)?;
+    if n <= 0 { fail "not positive"; }
+    return n;
+}
+fn main() -> ! {
+    let n = parsePos("-1")?;
+    print(n);
+}
+"#;
+    let (code2, stdout2, stderr2) = run_c_program_asan("e2e_try_fail_main", src_fail);
+    assert_eq!(code2, 1, "stdout:\n{stdout2}\nstderr:\n{stderr2}");
+    assert!(stderr2.contains("not positive"), "stderr:\n{stderr2}");
+}
+
+#[test]
+fn e2e_try_operator_propagates_optional_asan() {
+    let src = r#"
+fn lookup(m: [str: int], k: str) -> int? {
+    let v = m.get(k)?;
+    return v * 2;
+}
+fn main() {
+    let m = ["a": 5, "b": 0];
+    print(lookup(m, "a") or -1);
+    print(lookup(m, "b") or -1);
+    print(lookup(m, "z") or -1);
+}
+"#;
+    let (code, stdout, stderr) = run_c_program_asan("e2e_try_optional", src);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(stdout.trim(), "10\n0\n-1");
+}
+
+#[test]
+fn sema_rejects_misused_try_operator() {
+    let src = r#"
+fn main() {
+    let n = int("5")?;
+}
+"#;
+    let err = compile_to_c(src).unwrap_err();
+    assert!(
+        err.contains("'?' on a fallible expression requires the enclosing function to return '!' or 'T!'"),
+        "got:\n{err}"
+    );
+
+    let src2 = r#"
+fn f(m: [str: int]) -> int! {
+    let v = m.get("a")?;
+    return v;
+}
+fn main() {}
+"#;
+    let err2 = compile_to_c(src2).unwrap_err();
+    assert!(
+        err2.contains("'?' on an optional expression requires the enclosing function to return 'T?'"),
+        "got:\n{err2}"
+    );
+
+    let src3 = r#"
+fn main() {
+    let x = 5?;
+}
+"#;
+    let err3 = compile_to_c(src3).unwrap_err();
+    assert!(
+        err3.contains("'?' can only be applied to a fallible 'T!' or optional 'T?' expression, got Int"),
+        "got:\n{err3}"
+    );
+}
+
+#[test]
+fn e2e_first_class_closures_asan() {
+    let src = r#"
+class Box(pub var v: int) {
+    pub fn makeAdder() -> fn(int) -> int {
+        return (x: int) => x + self.v;
+    }
+    pub fn makeReader() -> fn() -> int {
+        return () => self.v * 2;
+    }
+}
+
+class Runner(
+    pub let name: str,
+    pub var cb: fn(int) -> int,
+) {
+    pub fn run(x: int) -> int {
+        return self.cb(x);
+    }
+}
+
+fn apply(f: fn(int) -> int, x: int) -> int {
+    return f(x);
+}
+
+fn makeAdder(n: int) -> fn(int) -> int {
+    return (x: int) => x + n;
+}
+
+fn makeNested(a: int) -> fn(int) -> fn(int) -> int {
+    return (b: int) => (c: int) => a + b + c;
+}
+
+fn sumClosure(nums: [int]) -> fn() -> int {
+    return () => {
+        var total = 0;
+        for n in nums {
+            total += n;
+        }
+        return total;
+    };
+}
+
+fn main() {
+    let inc = (x: int) => x + 1;
+    print(inc(5));
+    print(apply((x: int) => x * 2, 7));
+
+    let add10 = makeAdder(10);
+    print(add10(32));
+
+    let mul = fn(a: int, b: int) -> int { return a * b; };
+    print(mul(6, 7));
+
+    let b = new Box(5);
+    let f = b.makeAdder();
+    print(f(3));
+    let r = b.makeReader();
+    print(r());
+
+    var run = new Runner("r", (x: int) => x + 100);
+    print(run.run(5));
+    run.cb = (x: int) => x * 3;
+    print(run.run(5));
+
+    print(makeNested(1)(2)(3));
+    let data = [1, 2, 3, 4];
+    let s = sumClosure(data);
+    print(s());
+
+    let g = makeCounterLike();
+    print(g(1));
+}
+
+fn makeCounterLike() -> fn(int) -> int {
+    let base = 10;
+    return (x: int) => x + base;
+}
+"#;
+    let (code, stdout, stderr) = run_c_program_asan("e2e_closures", src);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let expected = "6\n14\n42\n42\n8\n10\n105\n15\n6\n10\n11";
+    assert_eq!(stdout.trim(), expected);
+}
+
+#[test]
+fn e2e_closures_capture_and_hof_callbacks_asan() {
+    let src = r#"
+class Node(pub let v: int) {}
+class Item(pub let name: str, pub let v: int) {}
+
+fn makeOpt(flag: bool) -> fn() -> int {
+    var n: Node? = null;
+    if flag {
+        n = new Node(7);
+    }
+    return () => {
+        let x = n or new Node(0);
+        return x.v;
+    };
+}
+
+fn makeMapClosure() -> fn(str) -> int {
+    let m = ["a": 1, "b": 2];
+    return (k: str) => m.get(k) or 0;
+}
+
+fn makeSetClosure() -> fn(int) -> bool {
+    let s = {1, 2, 3};
+    return (x: int) => x in s;
+}
+
+fn compose(f: fn(int) -> int, g: fn(int) -> int) -> fn(int) -> int {
+    return (x: int) => f(g(x));
+}
+
+fn main() {
+    print(makeOpt(true)());
+    print(makeOpt(false)());
+    let mc = makeMapClosure();
+    print(mc("a"));
+    print(mc("z"));
+    let sc = makeSetClosure();
+    print(sc(2));
+    print(sc(9));
+    let add1 = (x: int) => x + 1;
+    let dbl = (x: int) => x * 2;
+    print(compose(add1, dbl)(10));
+
+    let nums = [1, 2, 3, 4, 5];
+    let isEven = (x: int) => x % 2 == 0;
+    let evens = nums.filter(isEven);
+    print(evens.len());
+    for x in evens { print(x); }
+    let doubled = nums.map(dbl);
+    for x in doubled { print(x); }
+    nums.forEach((x: int) => { print("visit {x}"); });
+
+    let items = [new Item("a", 1), new Item("b", 2), new Item("c", 3)];
+    let big = (it: Item) => it.v >= 2;
+    let kept = items.filter(big);
+    print(kept.len());
+    let bump = (it: Item) => it.v + 10;
+    let vals = items.map(bump);
+    for v in vals { print(v); }
+}
+"#;
+    let (code, stdout, stderr) = run_c_program_asan("e2e_closures_capture_hof", src);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let expected = "7\n0\n1\n0\ntrue\nfalse\n21\n2\n2\n4\n2\n4\n6\n8\n10\nvisit 1\nvisit 2\nvisit 3\nvisit 4\nvisit 5\n2\n11\n12\n13";
+    assert_eq!(stdout.trim(), expected);
+}
+
+#[test]
+fn e2e_closure_arrays_asan() {
+    let src = r#"
+fn main() {
+    let fns = [(x: int) => x + 1, (x: int) => x * 2];
+    for f in fns {
+        print(f(5));
+    }
+    print(fns[0](10));
+    var more = [fns[0]];
+    more.append((x: int) => x + 100);
+    for f in more {
+        print(f(1));
+    }
+}
+"#;
+    let (code, stdout, stderr) = run_c_program_asan("e2e_closure_arrays", src);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(stdout.trim(), "6\n10\n11\n2\n101");
+}
+
+#[test]
+fn sema_checks_closures() {
+    let missing_ty = r#"
+fn main() {
+    let f = x => x + 1;
+}
+"#;
+    let err = compile_to_c(missing_ty).unwrap_err();
+    assert!(err.contains("cannot infer lambda parameter type"), "got:\n{err}");
+
+    let wrong_args = r#"
+fn main() {
+    let f = (x: int) => x + 1;
+    print(f("nope"));
+}
+"#;
+    let err2 = compile_to_c(wrong_args).unwrap_err();
+    assert!(err2.contains("closure argument expects Int, got Str"), "got:\n{err2}");
+
+    let wrong_count = r#"
+fn main() {
+    let f = (x: int) => x + 1;
+    print(f(1, 2));
+}
+"#;
+    let err3 = compile_to_c(wrong_count).unwrap_err();
+    assert!(err3.contains("closure expects 1 argument(s), got 2"), "got:\n{err3}");
+
+    let capture_assign = r#"
+fn main() {
+    var x = 1;
+    let f = () => {
+        x = 2;
+        return x;
+    };
+    print(f());
+}
+"#;
+    let err4 = compile_to_c(capture_assign).unwrap_err();
+    assert!(err4.contains("cannot assign to captured variable 'x'"), "got:\n{err4}");
+
+    let bad_map_arg = r#"
+fn main() {
+    let nums = [1, 2, 3];
+    let out = nums.map(42);
+}
+"#;
+    let err5 = compile_to_c(bad_map_arg).unwrap_err();
+    assert!(err5.contains("'.map' expects an inline lambda or a fn(...) closure, got Int"), "got:\n{err5}");
+
+    let fn_type_mismatch = r#"
+fn apply(f: fn(int) -> int) -> int {
+    return f(1);
+}
+fn main() {
+    print(apply((x: str) => x.len()));
+}
+"#;
+    let err6 = compile_to_c(fn_type_mismatch).unwrap_err();
+    assert!(err6.contains("argument 'f' of 'apply' expects Fn"), "got:\n{err6}");
+
+    let file_capture = r#"
+fn main() {
+    let f = openFile(Path("/tmp/opencode/cune_capture_test.txt")) or return;
+    let g = () => { f.close(); };
+}
+"#;
+    let err7 = compile_to_c(file_capture).unwrap_err();
+    assert!(err7.contains("cannot capture File 'f' in a closure"), "got:\n{err7}");
+}

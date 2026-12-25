@@ -373,6 +373,22 @@ impl Parser {
             let elem = self.parse_type()?;
             self.expect(&TokenKind::RBrace, "'}'")?;
             TypeExpr::Set(Box::new(elem))
+        } else if self.eat(&TokenKind::KwFn) {
+            self.expect(&TokenKind::LParen, "'('")?;
+            let mut params = Vec::new();
+            while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                params.push(self.parse_type()?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RParen, "')'")?;
+            let ret = if self.eat(&TokenKind::Arrow) {
+                Some(Box::new(self.parse_type()?))
+            } else {
+                None
+            };
+            TypeExpr::Fn { params, ret }
         } else {
             let (name, _) = self.expect_ident("type name")?;
             let mut args = Vec::new();
@@ -782,6 +798,8 @@ impl Parser {
                         expr = Expr::Index { object: Box::new(expr), index: Box::new(first), span };
                     }
                 }
+            } else if self.eat(&TokenKind::Question) {
+                expr = Expr::Try { expr: Box::new(expr), span };
             } else {
                 break;
             }

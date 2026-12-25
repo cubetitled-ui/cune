@@ -28,6 +28,11 @@ enum LTy {
     Opt(Box<LTy>),
     Res(Box<LTy>),
     UnitRes,
+    /// First-class closure: pointer to a heap closure object `{ header, fn_ptr, captures... }`.
+    Fn {
+        params: Vec<LTy>,
+        ret: Box<LTy>,
+    },
 }
 
 impl LTy {
@@ -47,6 +52,17 @@ impl LTy {
             TypeExpr::Set(inner) => {
                 LTy::Set(Box::new(LTy::from_type_expr(inner, enums, classes, traits)))
             }
+            TypeExpr::Fn { params, ret } => LTy::Fn {
+                params: params
+                    .iter()
+                    .map(|p| LTy::from_type_expr(p, enums, classes, traits))
+                    .collect(),
+                ret: Box::new(
+                    ret.as_ref()
+                        .map(|r| LTy::from_type_expr(r, enums, classes, traits))
+                        .unwrap_or(LTy::Void),
+                ),
+            },
             TypeExpr::Named(name, args) => match name.as_str() {
                 "int" => LTy::Int,
                 "float" => LTy::Float,
@@ -85,7 +101,8 @@ impl LTy {
             | LTy::Set(_)
             | LTy::Map(_, _)
             | LTy::Chan(_)
-            | LTy::Task => "ptr",
+            | LTy::Task
+            | LTy::Fn { .. } => "ptr",
             LTy::Trait(_) => "%CuneTrait",
             LTy::Error => "%CuneError",
             LTy::UnitRes => "%CuneUnitRes",
@@ -120,6 +137,7 @@ impl LTy {
             LTy::Opt(_) => 16,
             LTy::Res(inner) if matches!(inner.as_ref(), LTy::Trait(_)) => 32,
             LTy::Res(_) => 24,
+            LTy::Fn { .. } => 8,
             _ => 8,
         }
     }
@@ -167,11 +185,13 @@ pub struct LlvmCodegen {
     need_csv_read: HashSet<String>,
     need_csv_write: HashSet<String>,
     allow_internal_builtins: bool,
+    closure_counter: usize,
 }
 
 const RT_DECLS: &str = r#"target triple = "x86_64-pc-linux-gnu"
 
 %CuneObjHeader = type { i32, i32 }
+%CuneClosure = type { %CuneObjHeader, ptr }
 %CuneTypeDesc = type { ptr, ptr, ptr, i1, i64 }
 %CuneTrait = type { ptr, ptr }
 %CuneError = type { ptr }
@@ -400,6 +420,7 @@ impl LlvmCodegen {
             need_csv_read: HashSet::new(),
             need_csv_write: HashSet::new(),
             allow_internal_builtins: false,
+            closure_counter: 0,
         }
     }
 
@@ -721,7 +742,7 @@ impl LlvmCodegen {
         let _ = writeln!(v, "entry:");
         for f in c.header_fields.iter().chain(c.body_fields.iter()) {
             let (idx, ty) = self.class_field_idx[cn][&f.name].clone();
-            if matches!(ty, LTy::Class(_)) {
+            if matches!(ty, LTy::Class(_) | LTy::Fn { .. }) {
                 let fp = self.reg();
                 let ch = self.reg();
                 let nn = self.reg();
@@ -736,7 +757,7 @@ impl LlvmCodegen {
                 let _ = writeln!(v, "  br label %{nl}");
                 let _ = writeln!(v, "{nl}:");
             } else if let LTy::Array(inner) = &ty {
-                if matches!(inner.as_ref(), LTy::Class(_)) {
+                if matches!(inner.as_ref(), LTy::Class(_) | LTy::Fn { .. }) {
                     let fp = self.reg();
                     let ch = self.reg();
                     let _ = writeln!(v, "  {fp} = getelementptr inbounds %{cn}, ptr %obj, i32 0, i32 {idx}");
@@ -744,7 +765,7 @@ impl LlvmCodegen {
                     let _ = writeln!(v, "  call void @cune_arr_visit(ptr {ch}, ptr %cb, ptr %ctx)");
                 }
             } else if let LTy::Opt(inner) = ty {
-                if matches!(inner.as_ref(), LTy::Class(_)) {
+                if matches!(inner.as_ref(), LTy::Class(_) | LTy::Fn { .. }) {
                     let fp = self.reg();
                     let optv = self.reg();
                     let has = self.reg();
@@ -778,14 +799,14 @@ impl LlvmCodegen {
         for f in c.header_fields.iter().chain(c.body_fields.iter()) {
             let (idx, ty) = self.class_field_idx[cn][&f.name].clone();
             match ty {
-                LTy::Class(_) => {
+                LTy::Class(_) | LTy::Fn { .. } => {
                     let fp = self.reg();
                     let ch = self.reg();
                     let _ = writeln!(d, "  {fp} = getelementptr inbounds %{cn}, ptr %obj, i32 0, i32 {idx}");
                     let _ = writeln!(d, "  {ch} = load ptr, ptr {fp}");
                     let _ = writeln!(d, "  call void @cune_unlink_release(ptr {ch})");
                 }
-                LTy::Opt(inner) if matches!(inner.as_ref(), LTy::Class(_)) => {
+                LTy::Opt(inner) if matches!(inner.as_ref(), LTy::Class(_) | LTy::Fn { .. }) => {
                     let fp = self.reg();
                     let optv = self.reg();
                     let has = self.reg();
@@ -926,6 +947,10 @@ impl LlvmCodegen {
             LTy::Class(cn) => {
                 let _ = writeln!(buf, "  {r} = call ptr @{cn}_debug(ptr {val})");
             }
+            LTy::Fn { .. } => {
+                let s = self.emit_str_ptr("<fn>");
+                let _ = writeln!(buf, "  {r} = call ptr @cune_fmt_str(ptr {s})");
+            }
             LTy::Array(elem_ty) => {
                 let open_b = self.emit_str_ptr("[");
                 let sep_b = self.emit_str_ptr(", ");
@@ -1032,9 +1057,9 @@ impl LlvmCodegen {
             let (idx, ty) = self.class_field_idx[cn][&f.name].clone();
             let fp = self.reg();
             let _ = writeln!(s, "  {fp} = getelementptr inbounds %{cn}, ptr {obj}, i32 0, i32 {idx}");
-            if matches!(ty, LTy::Class(_)) {
+            if matches!(ty, LTy::Class(_) | LTy::Fn { .. }) {
                 let _ = writeln!(s, "  call void @cune_link_field(ptr {fp}, ptr %p_{})", f.name);
-            } else if matches!(&ty, LTy::Opt(inner) if matches!(inner.as_ref(), LTy::Class(_))) {
+            } else if matches!(&ty, LTy::Opt(inner) if matches!(inner.as_ref(), LTy::Class(_) | LTy::Fn { .. })) {
                 let snippet = self.fmt_link_opt_class_field(&fp, &format!("%p_{}", f.name));
                 s.push_str(&snippet);
             } else {
@@ -1061,7 +1086,7 @@ impl LlvmCodegen {
         match (ty, def) {
             (LTy::Array(elem), Expr::Array(elems, _)) if elems.is_empty() => {
                 let r = self.reg();
-                if matches!(elem.as_ref(), LTy::Class(_) | LTy::Trait(_)) {
+                if matches!(elem.as_ref(), LTy::Class(_) | LTy::Trait(_) | LTy::Fn { .. }) {
                     let _ = writeln!(out, "  {r} = call ptr @cune_arr_new_obj()");
                 } else {
                     let _ = writeln!(out, "  {r} = call ptr @cune_arr_new(i64 {})", elem.size_bytes());
@@ -1249,7 +1274,7 @@ impl LlvmCodegen {
 
     fn emit_opt_retain_val(&mut self, opt_val: &str, opt_ty: &LTy) {
         if let LTy::Opt(inner) = opt_ty {
-            if matches!(inner.as_ref(), LTy::Class(_) | LTy::Trait(_)) {
+            if matches!(inner.as_ref(), LTy::Class(_) | LTy::Trait(_) | LTy::Fn { .. }) {
                 let has = self.reg();
                 let payload = self.reg();
                 let obj_p = if matches!(inner.as_ref(), LTy::Trait(_)) {
@@ -1276,7 +1301,7 @@ impl LlvmCodegen {
 
     fn emit_opt_release_val(&mut self, opt_val: &str, opt_ty: &LTy) {
         if let LTy::Opt(inner) = opt_ty {
-            if matches!(inner.as_ref(), LTy::Class(_) | LTy::Trait(_)) {
+            if matches!(inner.as_ref(), LTy::Class(_) | LTy::Trait(_) | LTy::Fn { .. }) {
                 let has = self.reg();
                 let payload = self.reg();
                 let obj_p = if matches!(inner.as_ref(), LTy::Trait(_)) {
@@ -1303,7 +1328,7 @@ impl LlvmCodegen {
 
     fn emit_release_slot(&mut self, slot: &LocalSlot) {
         match &slot.ty {
-            LTy::Class(_) => {
+            LTy::Class(_) | LTy::Fn { .. } => {
                 let v = self.reg();
                 let _ = writeln!(self.body, "  {v} = load ptr, ptr {}", slot.ptr);
                 let _ = writeln!(self.body, "  call void @cune_release(ptr {v})");
@@ -1315,7 +1340,7 @@ impl LlvmCodegen {
                 let _ = writeln!(self.body, "  {v} = extractvalue %CuneTrait {tv}, 0");
                 let _ = writeln!(self.body, "  call void @cune_release(ptr {v})");
             }
-            LTy::Opt(inner) if matches!(inner.as_ref(), LTy::Class(_) | LTy::Trait(_)) => {
+            LTy::Opt(inner) if matches!(inner.as_ref(), LTy::Class(_) | LTy::Trait(_) | LTy::Fn { .. }) => {
                 let ov = self.reg();
                 let _ = writeln!(self.body, "  {ov} = load {}, ptr {}", slot.ty.ir_ty(), slot.ptr);
                 self.emit_opt_release_val(&ov, &slot.ty);
@@ -1422,7 +1447,7 @@ impl LlvmCodegen {
 
     fn emit_retain_owned_val(&mut self, val: &str, ty: &LTy) {
         match ty {
-            LTy::Class(_) => {
+            LTy::Class(_) | LTy::Fn { .. } => {
                 let _ = writeln!(self.body, "  call void @cune_retain(ptr {val})");
             }
             LTy::Trait(_) => {
@@ -1519,13 +1544,13 @@ impl LlvmCodegen {
                     let r = self.reg();
                     let _ = writeln!(self.body, "  {r} = call ptr @{cf}(ptr {val})");
                     val = r;
-                } else if matches!(&val_ty, LTy::Class(_)) && Self::is_borrowed_class_expr(init) {
+                } else if matches!(&val_ty, LTy::Class(_) | LTy::Fn { .. }) && Self::is_borrowed_class_expr(init) {
                     let _ = writeln!(self.body, "  call void @cune_retain(ptr {val})");
                 } else if matches!(&val_ty, LTy::Trait(_)) && Self::is_borrowed_class_expr(init) {
                     let obj_p = self.reg();
                     let _ = writeln!(self.body, "  {obj_p} = extractvalue %CuneTrait {val}, 0");
                     let _ = writeln!(self.body, "  call void @cune_retain(ptr {obj_p})");
-                } else if matches!(&val_ty, LTy::Opt(inner) if matches!(inner.as_ref(), LTy::Class(_) | LTy::Trait(_)))
+                } else if matches!(&val_ty, LTy::Opt(inner) if matches!(inner.as_ref(), LTy::Class(_) | LTy::Trait(_) | LTy::Fn { .. }))
                     && Self::is_borrowed_class_expr(init)
                 {
                     self.emit_opt_retain_val(&val, &val_ty);
@@ -1579,14 +1604,14 @@ impl LlvmCodegen {
                                     let _ = writeln!(self.body, "  {old_obj} = extractvalue %CuneTrait {old_tv}, 0");
                                     let _ = writeln!(self.body, "  call void @cune_release(ptr {old_obj})");
                                 }
-                                LTy::Class(_) => {
+                                LTy::Class(_) | LTy::Fn { .. } => {
                                     if Self::is_borrowed_class_expr(value) {
                                         let _ = writeln!(self.body, "  call void @cune_retain(ptr {final_v})");
                                     }
                                     let old_obj = self.load_slot(&slot);
                                     let _ = writeln!(self.body, "  call void @cune_release(ptr {old_obj})");
                                 }
-                                LTy::Opt(inner) if matches!(inner.as_ref(), LTy::Class(_) | LTy::Trait(_)) => {
+                                LTy::Opt(inner) if matches!(inner.as_ref(), LTy::Class(_) | LTy::Trait(_) | LTy::Fn { .. }) => {
                                     if Self::is_borrowed_class_expr(value) {
                                         self.emit_opt_retain_val(&final_v, &slot.ty);
                                     }
@@ -1639,13 +1664,13 @@ impl LlvmCodegen {
                                 let obj_p = self.load_slot(&self_slot);
                                 let fp = self.reg();
                                 let _ = writeln!(self.body, "  {fp} = getelementptr inbounds %{cn}, ptr {obj_p}, i32 0, i32 {idx}");
-                                if matches!(fty, LTy::Class(_)) {
+                                if matches!(fty, LTy::Class(_) | LTy::Fn { .. }) {
                                     let rhs = self.emit_expr(value, Some(&fty));
                                     let _ = writeln!(self.body, "  call void @cune_link_field(ptr {fp}, ptr {rhs})");
                                     if !Self::is_borrowed_class_expr(value) {
                                         let _ = writeln!(self.body, "  call void @cune_release(ptr {rhs})");
                                     }
-                                } else if matches!(&fty, LTy::Opt(inner) if matches!(inner.as_ref(), LTy::Class(_))) {
+                                } else if matches!(&fty, LTy::Opt(inner) if matches!(inner.as_ref(), LTy::Class(_) | LTy::Fn { .. })) {
                                     let opt_v = self.emit_opt_wrap(value, &fty);
                                     let snippet = self.fmt_link_opt_class_field(&fp, &opt_v);
                                     self.body.push_str(&snippet);
@@ -1679,13 +1704,13 @@ impl LlvmCodegen {
                             let (idx, fty) = self.class_field_idx[&cn][field].clone();
                             let fp = self.reg();
                             let _ = writeln!(self.body, "  {fp} = getelementptr inbounds %{cn}, ptr {obj_p}, i32 0, i32 {idx}");
-                            if matches!(fty, LTy::Class(_)) {
+                            if matches!(fty, LTy::Class(_) | LTy::Fn { .. }) {
                                 let rhs = self.emit_expr(value, Some(&fty));
                                 let _ = writeln!(self.body, "  call void @cune_link_field(ptr {fp}, ptr {rhs})");
                                 if !Self::is_borrowed_class_expr(value) {
                                     let _ = writeln!(self.body, "  call void @cune_release(ptr {rhs})");
                                 }
-                            } else if matches!(&fty, LTy::Opt(inner) if matches!(inner.as_ref(), LTy::Class(_))) {
+                            } else if matches!(&fty, LTy::Opt(inner) if matches!(inner.as_ref(), LTy::Class(_) | LTy::Fn { .. })) {
                                 let opt_v = self.emit_opt_wrap(value, &fty);
                                 let snippet = self.fmt_link_opt_class_field(&fp, &opt_v);
                                 self.body.push_str(&snippet);
@@ -1717,7 +1742,7 @@ impl LlvmCodegen {
                             let arr_p = self.emit_expr(object, None);
                             let idx_v = self.emit_expr(index, Some(&LTy::Int));
                             let val_v = self.emit_expr(value, Some(&elem_ty));
-                            if matches!(elem_ty.as_ref(), LTy::Class(_)) && Self::is_borrowed_class_expr(value) {
+                            if matches!(elem_ty.as_ref(), LTy::Class(_) | LTy::Fn { .. }) && Self::is_borrowed_class_expr(value) {
                                 let _ = writeln!(self.body, "  call void @cune_retain(ptr {val_v})");
                             }
                             let tmp = self.reg();
@@ -1740,7 +1765,7 @@ impl LlvmCodegen {
                         };
                         if !self.terminated {
                             let val = self.coerce_val_to_lty(raw, &actual, &rty);
-                            if matches!(&rty, LTy::Class(_)) && Self::is_borrowed_class_expr(e) {
+                            if matches!(&rty, LTy::Class(_) | LTy::Fn { .. }) && Self::is_borrowed_class_expr(e) {
                                 let _ = writeln!(self.body, "  call void @cune_retain(ptr {val})");
                             } else if matches!(&rty, LTy::Trait(_)) && Self::is_borrowed_class_expr(e) {
                                 let op = self.reg();
@@ -2005,7 +2030,7 @@ impl LlvmCodegen {
                         let _ = writeln!(self.body, "  {data} = call ptr @cune_arr_data(ptr {snap_arr})");
                         let _ = writeln!(self.body, "  {ep} = getelementptr inbounds {}, ptr {data}, i64 {cur}", elem_ty.ir_ty());
                         let _ = writeln!(self.body, "  {ev} = load {}, ptr {ep}", elem_ty.ir_ty());
-                        if matches!(elem_ty, LTy::Class(_)) {
+                        if matches!(elem_ty, LTy::Class(_) | LTy::Fn { .. }) {
                             let _ = writeln!(self.body, "  call void @cune_retain(ptr {ev})");
                         }
                         let _ = writeln!(self.body, "  {vp} = alloca {}", elem_ty.ir_ty());
@@ -2101,13 +2126,13 @@ impl LlvmCodegen {
                     return;
                 }
                 let val = self.coerce_val_to_lty(val_raw, &actual, &ty);
-                if matches!(&ty, LTy::Class(_)) {
+                if matches!(&ty, LTy::Class(_) | LTy::Fn { .. }) && Self::is_borrowed_class_expr(e) {
                     let _ = writeln!(self.body, "  call void @cune_retain(ptr {val})");
                 } else if matches!(&ty, LTy::Trait(_)) && Self::is_borrowed_class_expr(e) {
                     let obj_p = self.reg();
                     let _ = writeln!(self.body, "  {obj_p} = extractvalue %CuneTrait {val}, 0");
                     let _ = writeln!(self.body, "  call void @cune_retain(ptr {obj_p})");
-                } else if matches!(&ty, LTy::Opt(inner) if matches!(inner.as_ref(), LTy::Class(_) | LTy::Trait(_)))
+                } else if matches!(&ty, LTy::Opt(inner) if matches!(inner.as_ref(), LTy::Class(_) | LTy::Trait(_) | LTy::Fn { .. }))
                     && Self::is_borrowed_class_expr(e)
                 {
                     self.emit_opt_retain_val(&val, &ty);
@@ -2125,7 +2150,7 @@ impl LlvmCodegen {
                     return;
                 }
                 let val = self.coerce_val_to_lty(val_raw, &actual, &inner);
-                if matches!(&inner, LTy::Class(_)) {
+                if matches!(&inner, LTy::Class(_) | LTy::Fn { .. }) && Self::is_borrowed_class_expr(e) {
                     let _ = writeln!(self.body, "  call void @cune_retain(ptr {val})");
                 } else if matches!(&inner, LTy::Trait(_)) && Self::is_borrowed_class_expr(e) {
                     let obj_p = self.reg();
@@ -2320,6 +2345,9 @@ impl LlvmCodegen {
                 _ => "null".to_string(),
             },
             Expr::Str(s, _) => self.emit_str_ptr(s),
+            Expr::Lambda { params, ret, body, is_expr, .. } => {
+                self.emit_closure_expr(params, ret.as_ref(), body, *is_expr)
+            }
             Expr::InterpStr(segs, _) => {
                 let empty = self.emit_str_ptr("");
                 let mut acc = self.reg();
@@ -2390,14 +2418,14 @@ impl LlvmCodegen {
                     _ => elems.first().map(|e| self.infer_lty(e)).unwrap_or(LTy::Int),
                 };
                 let arr = self.reg();
-                if matches!(&elem_ty, LTy::Class(_)) {
+                if matches!(&elem_ty, LTy::Class(_) | LTy::Fn { .. }) {
                     let _ = writeln!(self.body, "  {arr} = call ptr @cune_arr_new_obj()");
                 } else {
                     let _ = writeln!(self.body, "  {arr} = call ptr @cune_arr_new(i64 {})", elem_ty.size_bytes());
                 }
                 for e in elems {
                     let ev = self.emit_expr(e, Some(&elem_ty));
-                    if matches!(&elem_ty, LTy::Class(_)) && Self::is_borrowed_class_expr(e) {
+                    if matches!(&elem_ty, LTy::Class(_) | LTy::Fn { .. }) && Self::is_borrowed_class_expr(e) {
                         let _ = writeln!(self.body, "  call void @cune_retain(ptr {ev})");
                     }
                     let tmp = self.reg();
@@ -2533,7 +2561,7 @@ impl LlvmCodegen {
                             let v = match (&fty, def) {
                                 (LTy::Array(elem), Expr::Array(elems, _)) if elems.is_empty() => {
                                     let r = self.reg();
-                                    if matches!(elem.as_ref(), LTy::Class(_) | LTy::Trait(_)) {
+                                    if matches!(elem.as_ref(), LTy::Class(_) | LTy::Trait(_) | LTy::Fn { .. }) {
                                         let _ = writeln!(self.body, "  {r} = call ptr @cune_arr_new_obj()");
                                     } else {
                                         let _ = writeln!(self.body, "  {r} = call ptr @cune_arr_new(i64 {})", elem.size_bytes());
@@ -2552,8 +2580,8 @@ impl LlvmCodegen {
                             ("zeroinitializer".into(), false)
                         };
                         if is_fresh_arg
-                            && (matches!(&fty, LTy::Class(_))
-                                || matches!(&fty, LTy::Opt(inner) if matches!(inner.as_ref(), LTy::Class(_))))
+                            && (matches!(&fty, LTy::Class(_) | LTy::Fn { .. })
+                                || matches!(&fty, LTy::Opt(inner) if matches!(inner.as_ref(), LTy::Class(_) | LTy::Fn { .. })))
                         {
                             fresh_to_release.push((av.clone(), fty.clone()));
                         }
@@ -2563,7 +2591,7 @@ impl LlvmCodegen {
                 let r = self.reg();
                 let _ = writeln!(self.body, "  {r} = call ptr @{class_name}_new({})", arg_strs.join(", "));
                 for (val, fty) in fresh_to_release {
-                    if matches!(fty, LTy::Class(_)) {
+                    if matches!(fty, LTy::Class(_) | LTy::Fn { .. }) {
                         let _ = writeln!(self.body, "  call void @cune_release(ptr {val})");
                     } else {
                         self.emit_opt_release_val(&val, &fty);
@@ -2682,6 +2710,7 @@ impl LlvmCodegen {
                 out
             }
             Expr::Or { lhs, rhs, .. } => self.emit_or_expr(lhs, rhs, hint),
+            Expr::Try { expr, .. } => self.emit_try_expr(expr),
             Expr::Switch { scrutinee, arms, .. } => {
                 let st = self.infer_lty(scrutinee);
                 let sv = self.emit_expr(scrutinee, None);
@@ -2890,6 +2919,752 @@ impl LlvmCodegen {
         }
     }
 
+    fn infer_lambda_body_ret(
+        &self,
+        params: &[LambdaParam],
+        param_tys: &[LTy],
+        body: &[Stmt],
+        is_expr: bool,
+    ) -> LTy {
+        for (p, t) in params.iter().zip(param_tys.iter()) {
+            self.extra_types.borrow_mut().push((p.name.clone(), t.clone()));
+        }
+        let r = if is_expr {
+            if let Some(Stmt::Expr(e, _)) = body.last() {
+                self.infer_lty(e)
+            } else {
+                LTy::Void
+            }
+        } else if let Some(e) = Self::find_first_return_expr(body) {
+            self.infer_lty(e)
+        } else {
+            LTy::Void
+        };
+        for _ in params {
+            self.extra_types.borrow_mut().pop();
+        }
+        r
+    }
+
+    fn lty_to_type_expr(ty: &LTy) -> TypeExpr {
+        match ty {
+            LTy::Int => TypeExpr::Named("int".into(), vec![]),
+            LTy::Float => TypeExpr::Named("float".into(), vec![]),
+            LTy::Bool => TypeExpr::Named("bool".into(), vec![]),
+            LTy::Str => TypeExpr::Named("str".into(), vec![]),
+            LTy::Path => TypeExpr::Named("Path".into(), vec![]),
+            LTy::File => TypeExpr::Named("File".into(), vec![]),
+            LTy::Error => TypeExpr::Named("Error".into(), vec![]),
+            LTy::Enum(n) => TypeExpr::Named(n.clone(), vec![]),
+            LTy::Class(n) => TypeExpr::Named(n.clone(), vec![]),
+            LTy::Trait(n) => TypeExpr::Named(n.clone(), vec![]),
+            LTy::Array(i) => TypeExpr::Array(Box::new(Self::lty_to_type_expr(i))),
+            LTy::Set(i) => TypeExpr::Set(Box::new(Self::lty_to_type_expr(i))),
+            LTy::Map(k, v) => TypeExpr::Named(
+                "Map".into(),
+                vec![Self::lty_to_type_expr(k), Self::lty_to_type_expr(v)],
+            ),
+            LTy::Chan(i) => TypeExpr::Named("Channel".into(), vec![Self::lty_to_type_expr(i)]),
+            LTy::Opt(i) => TypeExpr::Optional(Box::new(Self::lty_to_type_expr(i))),
+            LTy::Fn { params, ret } => TypeExpr::Fn {
+                params: params.iter().map(Self::lty_to_type_expr).collect(),
+                ret: if **ret == LTy::Void {
+                    None
+                } else {
+                    Some(Box::new(Self::lty_to_type_expr(ret)))
+                },
+            },
+            _ => TypeExpr::Named("int".into(), vec![]),
+        }
+    }
+
+    fn emit_capture_acquire(&mut self, out: &mut String, val: &str, ty: &LTy) -> String {
+        match ty {
+            LTy::Array(_) => {
+                let r = self.reg();
+                let _ = writeln!(out, "  {r} = call ptr @cune_arr_clone(ptr {val})");
+                r
+            }
+            LTy::Set(e) => {
+                let pfx = Self::set_kind(e.as_ref()).0;
+                let r = self.reg();
+                let _ = writeln!(out, "  {r} = call ptr @{pfx}_clone(ptr {val})");
+                r
+            }
+            LTy::Map(k, _) => {
+                let cf = if **k == LTy::Int { "cune_imap_clone" } else { "cune_map_clone" };
+                let r = self.reg();
+                let _ = writeln!(out, "  {r} = call ptr @{cf}(ptr {val})");
+                r
+            }
+            LTy::Chan(_) => {
+                let r = self.reg();
+                let _ = writeln!(out, "  {r} = call ptr @cune_chan_clone(ptr {val})");
+                r
+            }
+            LTy::Class(_) | LTy::Fn { .. } => {
+                let _ = writeln!(out, "  call void @cune_retain(ptr {val})");
+                val.to_string()
+            }
+            LTy::Trait(_) => {
+                let p = self.reg();
+                let _ = writeln!(out, "  {p} = extractvalue %CuneTrait {val}, 0");
+                let _ = writeln!(out, "  call void @cune_retain(ptr {p})");
+                val.to_string()
+            }
+            LTy::Opt(inner)
+                if matches!(inner.as_ref(), LTy::Class(_) | LTy::Trait(_) | LTy::Fn { .. }) =>
+            {
+                let has = self.reg();
+                let payload = self.reg();
+                let _ = writeln!(out, "  {has} = extractvalue {} {val}, 0", ty.ir_ty());
+                let _ = writeln!(out, "  {payload} = extractvalue {} {val}, 1", ty.ir_ty());
+                let obj = if matches!(inner.as_ref(), LTy::Trait(_)) {
+                    let p = self.reg();
+                    let _ = writeln!(out, "  {p} = extractvalue %CuneTrait {payload}, 0");
+                    p
+                } else {
+                    payload
+                };
+                let tl = self.lbl("capr_y");
+                let nl = self.lbl("capr_n");
+                let _ = writeln!(out, "  br i1 {has}, label %{tl}, label %{nl}");
+                let _ = writeln!(out, "{tl}:");
+                let _ = writeln!(out, "  call void @cune_retain(ptr {obj})");
+                let _ = writeln!(out, "  br label %{nl}");
+                let _ = writeln!(out, "{nl}:");
+                val.to_string()
+            }
+            _ => val.to_string(),
+        }
+    }
+
+    /// Release a captured value when the closure object is dropped.
+    fn emit_capture_release(&mut self, out: &mut String, val: &str, ty: &LTy) {
+        match ty {
+            LTy::Class(_) | LTy::Fn { .. } => {
+                let _ = writeln!(out, "  call void @cune_release(ptr {val})");
+            }
+            LTy::Trait(_) => {
+                let p = self.reg();
+                let _ = writeln!(out, "  {p} = extractvalue %CuneTrait {val}, 0");
+                let _ = writeln!(out, "  call void @cune_release(ptr {p})");
+            }
+            LTy::Array(_) => {
+                let _ = writeln!(out, "  call void @cune_arr_free(ptr {val})");
+            }
+            LTy::Set(e) => {
+                let pfx = Self::set_kind(e.as_ref()).0;
+                let _ = writeln!(out, "  call void @{pfx}_free(ptr {val})");
+            }
+            LTy::Map(k, _) => {
+                let ff = if **k == LTy::Int { "cune_imap_free" } else { "cune_map_free" };
+                let _ = writeln!(out, "  call void @{ff}(ptr {val})");
+            }
+            LTy::Chan(_) => {
+                let _ = writeln!(out, "  call void @cune_chan_release(ptr {val})");
+            }
+            LTy::Opt(inner)
+                if matches!(inner.as_ref(), LTy::Class(_) | LTy::Trait(_) | LTy::Fn { .. }) =>
+            {
+                let has = self.reg();
+                let payload = self.reg();
+                let _ = writeln!(out, "  {has} = extractvalue {} {val}, 0", ty.ir_ty());
+                let _ = writeln!(out, "  {payload} = extractvalue {} {val}, 1", ty.ir_ty());
+                let obj = if matches!(inner.as_ref(), LTy::Trait(_)) {
+                    let p = self.reg();
+                    let _ = writeln!(out, "  {p} = extractvalue %CuneTrait {payload}, 0");
+                    p
+                } else {
+                    payload
+                };
+                let tl = self.lbl("capd_y");
+                let nl = self.lbl("capd_n");
+                let _ = writeln!(out, "  br i1 {has}, label %{tl}, label %{nl}");
+                let _ = writeln!(out, "{tl}:");
+                let _ = writeln!(out, "  call void @cune_release(ptr {obj})");
+                let _ = writeln!(out, "  br label %{nl}");
+                let _ = writeln!(out, "{nl}:");
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_closure_expr(
+        &mut self,
+        params: &[LambdaParam],
+        ret: Option<&TypeExpr>,
+        body: &[Stmt],
+        is_expr: bool,
+    ) -> String {
+        let mut free = crate::ast::lambda_free_vars(params, body);
+        if self.current_class.is_some()
+            && self.lookup_slot("self").is_some()
+            && !free.iter().any(|n| n == "self")
+        {
+            free.insert(0, "self".to_string());
+        }
+        let mut captures: Vec<(String, LocalSlot)> = Vec::new();
+        for name in free {
+            if let Some(slot) = self.lookup_slot(&name) {
+                if !captures.iter().any(|(n, _)| n == &name) {
+                    captures.push((name, slot));
+                }
+            }
+        }
+        let param_tys: Vec<LTy> = params
+            .iter()
+            .map(|p| p.ty.as_ref().map(|t| self.lty(t)).unwrap_or(LTy::Int))
+            .collect();
+        let ret_ty = if let Some(r) = ret {
+            self.lty(r)
+        } else {
+            self.infer_lambda_body_ret(params, &param_tys, body, is_expr)
+        };
+
+        self.closure_counter += 1;
+        let id = self.closure_counter;
+        let struct_name = format!("%__closure_{id}");
+        let result_name = format!("@__closure_{id}");
+        let desc_name = format!("@__closure_{id}_DESC");
+
+        // Struct layout: header (8) + fn ptr (8) + captures (8-byte aligned each).
+        let mut ftypes = vec!["%CuneObjHeader".to_string(), "ptr".to_string()];
+        let mut byte_off = 16usize;
+        for (_, slot) in &captures {
+            let falign = match slot.ty {
+                LTy::Bool => 1,
+                _ => 8,
+            };
+            byte_off = (byte_off + falign - 1) & !(falign - 1);
+            byte_off += slot.ty.size_bytes();
+            ftypes.push(slot.ty.ir_ty().to_string());
+        }
+        let size = ((byte_off + 7) & !7).max(8);
+        let _ = writeln!(
+            self.globals,
+            "%__closure_{id} = type {{ {} }}",
+            ftypes.join(", ")
+        );
+
+        let mut hooks = String::new();
+        // visit
+        let _ = writeln!(hooks, "define void @__closure_{id}_visit(ptr %obj, ptr %cb, ptr %ctx) {{");
+        let _ = writeln!(hooks, "entry:");
+        for (ci, (_, slot)) in captures.iter().enumerate() {
+            let fidx = ci + 2;
+            match &slot.ty {
+                LTy::Class(_) | LTy::Fn { .. } => {
+                    let fp = self.reg();
+                    let ch = self.reg();
+                    let nn = self.reg();
+                    let tl = self.lbl("cvis_y");
+                    let nl = self.lbl("cvis_n");
+                    let _ = writeln!(hooks, "  {fp} = getelementptr inbounds {struct_name}, ptr %obj, i32 0, i32 {fidx}");
+                    let _ = writeln!(hooks, "  {ch} = load ptr, ptr {fp}");
+                    let _ = writeln!(hooks, "  {nn} = icmp ne ptr {ch}, null");
+                    let _ = writeln!(hooks, "  br i1 {nn}, label %{tl}, label %{nl}");
+                    let _ = writeln!(hooks, "{tl}:");
+                    let _ = writeln!(hooks, "  call void %cb(ptr {ch}, ptr %ctx)");
+                    let _ = writeln!(hooks, "  br label %{nl}");
+                    let _ = writeln!(hooks, "{nl}:");
+                }
+                LTy::Opt(inner)
+                    if matches!(inner.as_ref(), LTy::Class(_) | LTy::Trait(_) | LTy::Fn { .. }) =>
+                {
+                    let fp = self.reg();
+                    let optv = self.reg();
+                    let has = self.reg();
+                    let ch = self.reg();
+                    let nn = self.reg();
+                    let ok = self.reg();
+                    let tl = self.lbl("cviso_y");
+                    let nl = self.lbl("cviso_n");
+                    let _ = writeln!(hooks, "  {fp} = getelementptr inbounds {struct_name}, ptr %obj, i32 0, i32 {fidx}");
+                    let _ = writeln!(hooks, "  {optv} = load {}, ptr {fp}", slot.ty.ir_ty());
+                    let _ = writeln!(hooks, "  {has} = extractvalue {} {optv}, 0", slot.ty.ir_ty());
+                    if matches!(inner.as_ref(), LTy::Trait(_)) {
+                        let p = self.reg();
+                        let _ = writeln!(hooks, "  {p} = extractvalue %CuneTrait {optv}, 1");
+                        let _ = writeln!(hooks, "  {ch} = extractvalue %CuneTrait {p}, 0");
+                    } else {
+                        let _ = writeln!(hooks, "  {ch} = extractvalue {} {optv}, 1", slot.ty.ir_ty());
+                    }
+                    let _ = writeln!(hooks, "  {nn} = icmp ne ptr {ch}, null");
+                    let _ = writeln!(hooks, "  {ok} = and i1 {has}, {nn}");
+                    let _ = writeln!(hooks, "  br i1 {ok}, label %{tl}, label %{nl}");
+                    let _ = writeln!(hooks, "{tl}:");
+                    let _ = writeln!(hooks, "  call void %cb(ptr {ch}, ptr %ctx)");
+                    let _ = writeln!(hooks, "  br label %{nl}");
+                    let _ = writeln!(hooks, "{nl}:");
+                }
+                LTy::Array(inner) if matches!(inner.as_ref(), LTy::Class(_) | LTy::Fn { .. }) => {
+                    let fp = self.reg();
+                    let ch = self.reg();
+                    let _ = writeln!(hooks, "  {fp} = getelementptr inbounds {struct_name}, ptr %obj, i32 0, i32 {fidx}");
+                    let _ = writeln!(hooks, "  {ch} = load ptr, ptr {fp}");
+                    let _ = writeln!(hooks, "  call void @cune_arr_visit(ptr {ch}, ptr %cb, ptr %ctx)");
+                }
+                _ => {}
+            }
+        }
+        let _ = writeln!(hooks, "  ret void");
+        let _ = writeln!(hooks, "}}\n");
+
+        // drop
+        let _ = writeln!(hooks, "define void @__closure_{id}_drop(ptr %obj) {{");
+        let _ = writeln!(hooks, "entry:");
+        for (ci, (_, slot)) in captures.iter().enumerate() {
+            let fidx = ci + 2;
+            let fp = self.reg();
+            let cv = self.reg();
+            let _ = writeln!(hooks, "  {fp} = getelementptr inbounds {struct_name}, ptr %obj, i32 0, i32 {fidx}");
+            let _ = writeln!(hooks, "  {cv} = load {}, ptr {fp}", slot.ty.ir_ty());
+            let mut piece = String::new();
+            self.emit_capture_release(&mut piece, &cv, &slot.ty);
+            hooks.push_str(&piece);
+        }
+        let _ = writeln!(hooks, "  ret void");
+        let _ = writeln!(hooks, "}}\n");
+
+        let name_ptr = self.emit_str_ptr(&format!("__closure_{id}"));
+        let _ = writeln!(
+            hooks,
+            "{desc_name} = constant %CuneTypeDesc {{ ptr {name_ptr}, ptr @__closure_{id}_visit, ptr @__closure_{id}_drop, i1 false, i64 {size} }}"
+        );
+
+        // Save enclosing codegen state, emit the closure function separately.
+        let outer_body = std::mem::take(&mut self.body);
+        let saved_env = std::mem::take(&mut self.env);
+        let saved_loops = std::mem::take(&mut self.loop_stack);
+        let saved_guards = std::mem::take(&mut self.active_iter_guards);
+        let saved_lambda_ret = std::mem::take(&mut self.lambda_ret_stack);
+        let saved_ret = self.current_fn_ret.clone();
+        let saved_is_main = self.is_main;
+        let saved_terminated = self.terminated;
+        let saved_extra = std::mem::take(&mut *self.extra_types.borrow_mut());
+        let saved_defers = std::mem::take(&mut self.fn_defers);
+        let saved_defer_total = self.fn_defer_total;
+        let saved_defer_cursor = self.fn_defer_cursor;
+
+        self.current_fn_ret = if ret_ty == LTy::Void {
+            RetType::Unit
+        } else {
+            RetType::Value(Self::lty_to_type_expr(&ret_ty))
+        };
+        self.is_main = false;
+        self.terminated = false;
+        self.env.clear();
+        self.loop_stack.clear();
+        self.active_iter_guards.clear();
+        self.lambda_ret_stack.clear();
+
+        let mut sig_params = vec!["ptr %env".to_string()];
+        for (p, pt) in params.iter().zip(param_tys.iter()) {
+            sig_params.push(format!("{} %param_{}", pt.ir_ty(), p.name));
+        }
+        let _ = writeln!(
+            self.body,
+            "define {} @__closure_{id}({}) {{",
+            ret_ty.ir_ty(),
+            sig_params.join(", ")
+        );
+        let _ = writeln!(self.body, "entry:");
+
+        // Scope 0: captures (borrowed from `%env`) + lambda params.
+        self.push_env();
+        for (ci, (cname, slot)) in captures.iter().enumerate() {
+            let fp = self.reg();
+            let _ = writeln!(
+                self.body,
+                "  {fp} = getelementptr inbounds {struct_name}, ptr %env, i32 0, i32 {}",
+                ci + 2
+            );
+            self.bind_slot(cname.clone(), fp, slot.ty.clone());
+        }
+        for (p, pt) in params.iter().zip(param_tys.iter()) {
+            let ap = self.reg();
+            let _ = writeln!(self.body, "  {ap} = alloca {}", pt.ir_ty());
+            let _ = writeln!(self.body, "  store {} %param_{}, ptr {ap}", pt.ir_ty(), p.name);
+            self.bind_slot(p.name.clone(), ap, pt.clone());
+        }
+
+        // Lambda-local defers.
+        let mut defer_exprs = Vec::new();
+        Self::collect_defers(body, &mut defer_exprs);
+        self.fn_defers.clear();
+        self.fn_defer_total = defer_exprs.len();
+        self.fn_defer_cursor = 0;
+        for _ in &defer_exprs {
+            let fp = self.reg();
+            let _ = writeln!(self.body, "  {fp} = alloca i1");
+            let _ = writeln!(self.body, "  store i1 false, ptr {fp}");
+            self.fn_defers.push((fp, Expr::Int(0, crate::lexer::Span { line: 0, col: 0 })));
+        }
+
+        self.push_env(); // scope 1: lambda locals
+        for (i, s) in body.iter().enumerate() {
+            if self.terminated {
+                break;
+            }
+            if is_expr && i + 1 == body.len() {
+                if let Stmt::Expr(e, _) = s {
+                    if ret_ty == LTy::Void {
+                        self.emit_expr(e, None);
+                    } else {
+                        self.emit_return(Some(e));
+                    }
+                    continue;
+                }
+            }
+            self.emit_stmt(s);
+        }
+        if !self.terminated {
+            self.emit_run_defers();
+            self.emit_all_local_releases();
+            if ret_ty == LTy::Void {
+                let _ = writeln!(self.body, "  ret void");
+            } else {
+                let _ = writeln!(self.body, "  ret {} zeroinitializer", ret_ty.ir_ty());
+            }
+        }
+        self.pop_env();
+        self.pop_env();
+        let _ = writeln!(self.body, "}}\n");
+
+        let fn_text = std::mem::take(&mut self.body);
+
+        // Restore enclosing state.
+        self.body = outer_body;
+        self.env = saved_env;
+        self.loop_stack = saved_loops;
+        self.active_iter_guards = saved_guards;
+        self.lambda_ret_stack = saved_lambda_ret;
+        self.current_fn_ret = saved_ret;
+        self.is_main = saved_is_main;
+        self.terminated = saved_terminated;
+        *self.extra_types.borrow_mut() = saved_extra;
+        self.fn_defers = saved_defers;
+        self.fn_defer_total = saved_defer_total;
+        self.fn_defer_cursor = saved_defer_cursor;
+
+        self.defs.push_str(&fn_text);
+        self.defs.push_str(&hooks);
+
+        // Allocate the closure object in the enclosing function and capture values.
+        let obj = self.reg();
+        let _ = writeln!(
+            self.body,
+            "  {obj} = call ptr @cune_alloc_obj(i64 {size}, ptr {desc_name})"
+        );
+        let fnptr_slot = self.reg();
+        let _ = writeln!(
+            self.body,
+            "  {fnptr_slot} = getelementptr inbounds {struct_name}, ptr {obj}, i32 0, i32 1"
+        );
+        let _ = writeln!(self.body, "  store ptr {result_name}, ptr {fnptr_slot}");
+        for (ci, (_, slot)) in captures.iter().enumerate() {
+            let raw = self.load_slot(slot);
+            let mut piece = String::new();
+            let val = self.emit_capture_acquire(&mut piece, &raw, &slot.ty);
+            self.body.push_str(&piece);
+            let fp = self.reg();
+            let _ = writeln!(
+                self.body,
+                "  {fp} = getelementptr inbounds {struct_name}, ptr {obj}, i32 0, i32 {}",
+                ci + 2
+            );
+            let _ = writeln!(self.body, "  store {} {val}, ptr {fp}", slot.ty.ir_ty());
+        }
+        obj
+    }
+
+    /// `expr?`: unwrap a fallible/optional value; on failure return early from the
+    /// enclosing function (propagating the error message or `null`).
+    fn emit_try_expr(&mut self, e: &Expr) -> String {
+        let raw_ty = self.infer_raw_lty(e);
+        let is_opt = matches!(raw_ty, LTy::Opt(_));
+        let is_unit_res = matches!(raw_ty, LTy::UnitRes);
+        let inner_ty = match &raw_ty {
+            LTy::Opt(i) | LTy::Res(i) => (**i).clone(),
+            other => other.clone(),
+        };
+        let lv = self.emit_expr(e, None);
+        let ok = self.reg();
+        let _ = writeln!(self.body, "  {ok} = extractvalue {} {lv}, 0", raw_ty.ir_ty());
+        let val_ptr = if !is_unit_res {
+            let vp = self.reg();
+            let iv = self.reg();
+            let _ = writeln!(self.body, "  {vp} = alloca {}", inner_ty.ir_ty());
+            let _ = writeln!(self.body, "  {iv} = extractvalue {} {lv}, 1", raw_ty.ir_ty());
+            let _ = writeln!(self.body, "  store {} {iv}, ptr {vp}", inner_ty.ir_ty());
+            Some(vp)
+        } else {
+            None
+        };
+
+        let succ_l = self.lbl("try_succ");
+        let fail_l = self.lbl("try_fail");
+        let ok_l = self.lbl("try_ok");
+        let _ = writeln!(self.body, "  br i1 {ok}, label %{succ_l}, label %{fail_l}");
+        let _ = writeln!(self.body, "{succ_l}:");
+        if let Some(vp) = &val_ptr {
+            if Self::is_borrowed_class_expr(e) {
+                let iv_s = self.reg();
+                let _ = writeln!(self.body, "  {iv_s} = load {}, ptr {vp}", inner_ty.ir_ty());
+                self.emit_retain_owned_val(&iv_s, &inner_ty);
+            }
+        }
+        let _ = writeln!(self.body, "  br label %{ok_l}");
+        let _ = writeln!(self.body, "{fail_l}:");
+        self.terminated = false;
+        if is_opt {
+            self.emit_return(Some(&Expr::Null(e.span())));
+        } else if is_unit_res {
+            let m = self.reg();
+            let _ = writeln!(self.body, "  {m} = extractvalue %CuneUnitRes {lv}, 1");
+            self.emit_fail_msg(&m);
+        } else {
+            let err_s = self.reg();
+            let m = self.reg();
+            let _ = writeln!(self.body, "  {err_s} = extractvalue {} {lv}, 2", raw_ty.ir_ty());
+            let _ = writeln!(self.body, "  {m} = extractvalue %CuneError {err_s}, 0");
+            self.emit_fail_msg(&m);
+        }
+        if !self.terminated {
+            let _ = writeln!(self.body, "  unreachable");
+            self.terminated = true;
+        }
+        let _ = writeln!(self.body, "{ok_l}:");
+        self.terminated = false;
+        if let Some(vp) = val_ptr {
+            let out = self.reg();
+            let _ = writeln!(self.body, "  {out} = load {}, ptr {vp}", inner_ty.ir_ty());
+            out
+        } else {
+            "0".into()
+        }
+    }
+
+    fn emit_arr_hof_closure(
+        &mut self,
+        object: &Expr,
+        obj_v: &str,
+        elem_ty: &LTy,
+        field: &str,
+        closure_expr: &Expr,
+        params: &[LTy],
+        ret_ty: &LTy,
+    ) -> String {
+        let cv = self.emit_expr(closure_expr, None);
+        let temp_closure = !Self::is_borrowed_class_expr(closure_expr);
+        let fnp_slot = self.reg();
+        let fnp = self.reg();
+        let _ = writeln!(
+            self.body,
+            "  {fnp_slot} = getelementptr inbounds %CuneClosure, ptr {cv}, i32 0, i32 1"
+        );
+        let _ = writeln!(self.body, "  {fnp} = load ptr, ptr {fnp_slot}");
+
+        let out_elem = match field {
+            "filter" => elem_ty.clone(),
+            "map" => ret_ty.clone(),
+            _ => LTy::Void,
+        };
+        let is_fresh = Self::is_fresh_arr_expr(object);
+        let guard_arr = if is_fresh {
+            obj_v.to_string()
+        } else {
+            let c = self.reg();
+            let _ = writeln!(self.body, "  {c} = call ptr @cune_arr_clone(ptr {obj_v})");
+            c
+        };
+        let _ = writeln!(self.body, "  call void @cune_arr_iter_enter(ptr {guard_arr})");
+        self.active_iter_guards.push((
+            guard_arr.clone(),
+            "cune_arr_iter_exit",
+            "",
+            guard_arr.clone(),
+        ));
+        let out_arr = if field == "filter" || field == "map" {
+            let oa = self.reg();
+            if matches!(&out_elem, LTy::Class(_) | LTy::Fn { .. }) {
+                let _ = writeln!(self.body, "  {oa} = call ptr @cune_arr_new_obj()");
+            } else {
+                let _ = writeln!(self.body, "  {oa} = call ptr @cune_arr_new(i64 {})", out_elem.size_bytes());
+            }
+            Some(oa)
+        } else {
+            None
+        };
+
+        let len = self.reg();
+        let _ = writeln!(self.body, "  {len} = call i64 @cune_arr_len(ptr {guard_arr})");
+        let iptr = self.reg();
+        let _ = writeln!(self.body, "  {iptr} = alloca i64");
+        let _ = writeln!(self.body, "  store i64 0, ptr {iptr}");
+        let hdr = self.lbl("chof_cond");
+        let bd = self.lbl("chof_body");
+        let step = self.lbl("chof_step");
+        let end_l = self.lbl("chof_end");
+        let _ = writeln!(self.body, "  br label %{hdr}");
+        let _ = writeln!(self.body, "{hdr}:");
+        let cur = self.reg();
+        let cmp = self.reg();
+        let _ = writeln!(self.body, "  {cur} = load i64, ptr {iptr}");
+        let _ = writeln!(self.body, "  {cmp} = icmp slt i64 {cur}, {len}");
+        let _ = writeln!(self.body, "  br i1 {cmp}, label %{bd}, label %{end_l}");
+        let _ = writeln!(self.body, "{bd}:");
+        self.terminated = false;
+        let data = self.reg();
+        let ep = self.reg();
+        let ev = self.reg();
+        let _ = writeln!(self.body, "  {data} = call ptr @cune_arr_data(ptr {guard_arr})");
+        let _ = writeln!(
+            self.body,
+            "  {ep} = getelementptr inbounds {}, ptr {data}, i64 {cur}",
+            elem_ty.ir_ty()
+        );
+        let _ = writeln!(self.body, "  {ev} = load {}, ptr {ep}", elem_ty.ir_ty());
+
+        let pt = params.first().cloned().unwrap_or_else(|| elem_ty.clone());
+        let av = self.coerce_val_to_lty(ev.clone(), elem_ty, &pt);
+        let call_args = format!("ptr {cv}, {} {av}", pt.ir_ty());
+        let call_res = if *ret_ty == LTy::Void {
+            let _ = writeln!(self.body, "  call void {fnp}({call_args})");
+            None
+        } else {
+            let r = self.reg();
+            let _ = writeln!(self.body, "  {r} = call {} {fnp}({call_args})", ret_ty.ir_ty());
+            Some(r)
+        };
+        match field {
+            "filter" => {
+                if let (Some(oa), Some(pred)) = (&out_arr, &call_res) {
+                    let keep_l = self.lbl("chof_keep");
+                    let _ = writeln!(self.body, "  br i1 {pred}, label %{keep_l}, label %{step}");
+                    let _ = writeln!(self.body, "{keep_l}:");
+                    if matches!(elem_ty, LTy::Class(_) | LTy::Fn { .. }) {
+                        let _ = writeln!(self.body, "  call void @cune_retain(ptr {ev})");
+                    }
+                    let tmp = self.reg();
+                    let _ = writeln!(self.body, "  {tmp} = alloca {}", elem_ty.ir_ty());
+                    let _ = writeln!(self.body, "  store {} {ev}, ptr {tmp}", elem_ty.ir_ty());
+                    let _ = writeln!(self.body, "  call void @cune_arr_push_raw(ptr {oa}, ptr {tmp})");
+                    let _ = writeln!(self.body, "  br label %{step}");
+                } else {
+                    let _ = writeln!(self.body, "  br label %{step}");
+                }
+            }
+            "map" => {
+                if let (Some(oa), Some(r)) = (&out_arr, &call_res) {
+                    let tmp = self.reg();
+                    let _ = writeln!(self.body, "  {tmp} = alloca {}", ret_ty.ir_ty());
+                    let _ = writeln!(self.body, "  store {} {r}, ptr {tmp}", ret_ty.ir_ty());
+                    let _ = writeln!(self.body, "  call void @cune_arr_push_raw(ptr {oa}, ptr {tmp})");
+                }
+                let _ = writeln!(self.body, "  br label %{step}");
+            }
+            _ => {
+                if let Some(r) = &call_res {
+                    match ret_ty {
+                        LTy::Class(_) | LTy::Fn { .. } => {
+                            let _ = writeln!(self.body, "  call void @cune_release(ptr {r})");
+                        }
+                        LTy::Opt(_) => self.emit_opt_release_val(r, ret_ty),
+                        _ => {}
+                    }
+                }
+                let _ = writeln!(self.body, "  br label %{step}");
+            }
+        }
+        let _ = writeln!(self.body, "{step}:");
+        let cur2 = self.reg();
+        let nxt = self.reg();
+        let _ = writeln!(self.body, "  {cur2} = load i64, ptr {iptr}");
+        let _ = writeln!(self.body, "  {nxt} = add i64 {cur2}, 1");
+        let _ = writeln!(self.body, "  store i64 {nxt}, ptr {iptr}");
+        let _ = writeln!(self.body, "  br label %{hdr}");
+        let _ = writeln!(self.body, "{end_l}:");
+        self.active_iter_guards.pop();
+        let _ = writeln!(self.body, "  call void @cune_arr_iter_exit(ptr {guard_arr})");
+        let _ = writeln!(self.body, "  call void @cune_arr_free(ptr {guard_arr})");
+        if temp_closure {
+            let _ = writeln!(self.body, "  call void @cune_release(ptr {cv})");
+        }
+        self.terminated = false;
+        out_arr.unwrap_or_else(|| "0".into())
+    }
+
+    fn emit_closure_call(
+        &mut self,
+        callee: &Expr,
+        params: &[LTy],
+        ret: &LTy,
+        args: &[CallArg],
+    ) -> String {
+        let cv = self.emit_expr(callee, None);
+        let temp_closure = !Self::is_borrowed_class_expr(callee);
+        let mut ac = vec![format!("ptr {cv}")];
+        let mut temp_args: Vec<(String, LTy)> = Vec::new();
+        for (i, pt) in params.iter().enumerate() {
+            let av = if let Some(a) = args.get(i) {
+                let actual = self.infer_lty(&a.value);
+                let raw = self.emit_expr(&a.value, Some(pt));
+                let coerced = self.coerce_val_to_lty(raw, &actual, pt);
+                let needs_release = !matches!(&a.value, Expr::Null(_))
+                    && !Self::is_borrowed_class_expr(&a.value)
+                    && match pt {
+                        LTy::Class(_) | LTy::Trait(_) | LTy::Fn { .. } => true,
+                        LTy::Opt(inner) => {
+                            matches!(inner.as_ref(), LTy::Class(_) | LTy::Trait(_) | LTy::Fn { .. })
+                        }
+                        _ => false,
+                    };
+                if needs_release {
+                    temp_args.push((coerced.clone(), pt.clone()));
+                }
+                coerced
+            } else {
+                "zeroinitializer".into()
+            };
+            ac.push(format!("{} {av}", pt.ir_ty()));
+        }
+        let fnp_slot = self.reg();
+        let fnp = self.reg();
+        let _ = writeln!(
+            self.body,
+            "  {fnp_slot} = getelementptr inbounds %CuneClosure, ptr {cv}, i32 0, i32 1"
+        );
+        let _ = writeln!(self.body, "  {fnp} = load ptr, ptr {fnp_slot}");
+        let out = if *ret == LTy::Void {
+            let _ = writeln!(self.body, "  call void {fnp}({})", ac.join(", "));
+            "0".into()
+        } else {
+            let r = self.reg();
+            let _ = writeln!(self.body, "  {r} = call {} {fnp}({})", ret.ir_ty(), ac.join(", "));
+            r
+        };
+        for (tv, tty) in temp_args {
+            match &tty {
+                LTy::Class(_) | LTy::Fn { .. } => {
+                    let _ = writeln!(self.body, "  call void @cune_release(ptr {tv})");
+                }
+                LTy::Trait(_) => {
+                    let op = self.reg();
+                    let _ = writeln!(self.body, "  {op} = extractvalue %CuneTrait {tv}, 0");
+                    let _ = writeln!(self.body, "  call void @cune_release(ptr {op})");
+                }
+                LTy::Opt(_) => self.emit_opt_release_val(&tv, &tty),
+                _ => {}
+            }
+        }
+        if temp_closure {
+            let _ = writeln!(self.body, "  call void @cune_release(ptr {cv})");
+        }
+        out
+    }
+
     fn emit_call(
         &mut self,
         callee: &Expr,
@@ -2897,6 +3672,16 @@ impl LlvmCodegen {
         args: &[CallArg],
         hint: Option<&LTy>,
     ) -> String {
+        if let Expr::Ident(name, _) = callee {
+            if let Some(slot) = self.lookup_slot(name) {
+                if let LTy::Fn { params, ret } = slot.ty.clone() {
+                    return self.emit_closure_call(callee, &params, &ret, args);
+                }
+            }
+        }
+        if let LTy::Fn { params, ret } = self.infer_raw_lty(callee) {
+            return self.emit_closure_call(callee, &params, &ret, args);
+        }
         if let Expr::Ident(name, _) = callee {
             if name == "print" && args.len() == 1 {
                 let a = &args[0].value;
@@ -2915,6 +3700,10 @@ impl LlvmCodegen {
                     LTy::Class(cn) => {
                         let s = self.reg();
                         let _ = writeln!(self.body, "  {s} = call ptr @{cn}_debug(ptr {av})");
+                        let _ = writeln!(self.body, "  call void @cune_println_str(ptr {s})");
+                    }
+                    LTy::Fn { .. } => {
+                        let s = self.emit_str_ptr("<fn>");
                         let _ = writeln!(self.body, "  call void @cune_println_str(ptr {s})");
                     }
                     _ => { let _ = writeln!(self.body, "  call void @cune_println_int(i64 {av})"); }
@@ -3061,9 +3850,9 @@ impl LlvmCodegen {
                         let needs_release = !matches!(&a.value, Expr::Null(_))
                             && !Self::is_borrowed_class_expr(&a.value)
                             && match &pt {
-                                LTy::Class(_) | LTy::Trait(_) => true,
+                                LTy::Class(_) | LTy::Trait(_) | LTy::Fn { .. } => true,
                                 LTy::Opt(inner) => {
-                                    matches!(inner.as_ref(), LTy::Class(_) | LTy::Trait(_))
+                                    matches!(inner.as_ref(), LTy::Class(_) | LTy::Trait(_) | LTy::Fn { .. })
                                 }
                                 _ => false,
                             };
@@ -3087,7 +3876,7 @@ impl LlvmCodegen {
                 };
                 for (tv, tty) in temp_args {
                     match &tty {
-                        LTy::Class(_) => {
+                        LTy::Class(_) | LTy::Fn { .. } => {
                             let _ = writeln!(self.body, "  call void @cune_release(ptr {tv})");
                         }
                         LTy::Trait(_) => {
@@ -3615,6 +4404,9 @@ impl LlvmCodegen {
                     }
                     "append" if args.len() == 1 => {
                         let val = self.emit_expr(&args[0].value, Some(elem_ty));
+                        if matches!(elem_ty.as_ref(), LTy::Class(_) | LTy::Fn { .. }) && Self::is_borrowed_class_expr(&args[0].value) {
+                            let _ = writeln!(self.body, "  call void @cune_retain(ptr {val})");
+                        }
                         let tmp = self.reg();
                         let _ = writeln!(self.body, "  {tmp} = alloca {}", elem_ty.ir_ty());
                         let _ = writeln!(self.body, "  store {} {val}, ptr {tmp}", elem_ty.ir_ty());
@@ -3708,7 +4500,7 @@ impl LlvmCodegen {
                             ));
                             let out_arr = if field == "filter" || field == "map" {
                                 let oa = self.reg();
-                                if matches!(&out_elem, LTy::Class(_)) {
+                                if matches!(&out_elem, LTy::Class(_) | LTy::Fn { .. }) {
                                     let _ = writeln!(self.body, "  {oa} = call ptr @cune_arr_new_obj()");
                                 } else {
                                     let _ = writeln!(
@@ -3750,7 +4542,7 @@ impl LlvmCodegen {
                                 elem_ty.ir_ty()
                             );
                             let _ = writeln!(self.body, "  {ev} = load {}, ptr {ep}", elem_ty.ir_ty());
-                            if matches!(elem_ty.as_ref(), LTy::Class(_)) {
+                            if matches!(elem_ty.as_ref(), LTy::Class(_) | LTy::Fn { .. }) {
                                 let _ = writeln!(self.body, "  call void @cune_retain(ptr {ev})");
                             }
                             let _ = writeln!(self.body, "  {vp} = alloca {}", p_ty.ir_ty());
@@ -3792,7 +4584,7 @@ impl LlvmCodegen {
                                             };
                                             if !self.terminated {
                                                 let v = self.coerce_val_to_lty(raw, &actual, rt);
-                                                if matches!(rt, LTy::Class(_)) && Self::is_borrowed_class_expr(e) {
+                                                if matches!(rt, LTy::Class(_) | LTy::Fn { .. }) && Self::is_borrowed_class_expr(e) {
                                                     let _ = writeln!(self.body, "  call void @cune_retain(ptr {v})");
                                                 }
                                                 let _ = writeln!(self.body, "  store {} {v}, ptr {rp}", rt.ir_ty());
@@ -3822,7 +4614,7 @@ impl LlvmCodegen {
                                         let _ = writeln!(self.body, "  {pred} = load i1, ptr {rp}");
                                         let _ = writeln!(self.body, "  br i1 {pred}, label %{keep_l}, label %{step}");
                                         let _ = writeln!(self.body, "{keep_l}:");
-                                        if matches!(elem_ty.as_ref(), LTy::Class(_)) {
+                                        if matches!(elem_ty.as_ref(), LTy::Class(_) | LTy::Fn { .. }) {
                                             let _ = writeln!(self.body, "  call void @cune_retain(ptr {ev})");
                                         }
                                         let tmp = self.reg();
@@ -3857,6 +4649,20 @@ impl LlvmCodegen {
                             let _ = writeln!(self.body, "  call void @cune_arr_free(ptr {guard_arr})");
                             self.terminated = false;
                             return out_arr.unwrap_or_else(|| "0".into());
+                        } else {
+                            let cty = self.infer_lty(&args[0].value);
+                            if let LTy::Fn { params, ret } = cty {
+                                return self.emit_arr_hof_closure(
+                                    object,
+                                    &obj_v,
+                                    elem_ty.as_ref(),
+                                    field,
+                                    &args[0].value,
+                                    &params,
+                                    &ret,
+                                );
+                            }
+                            return "0".into();
                         }
                     }
                     _ => {}
@@ -4975,6 +5781,17 @@ impl LlvmCodegen {
         let Expr::Call { callee, type_args, args, .. } = expr else {
             return LTy::Int;
         };
+        // Calling a closure variable: `f(...)` where `f: fn(...) -> T`.
+        if let Expr::Ident(n, _) = callee.as_ref() {
+            if let Some(slot) = self.lookup_slot(n) {
+                if let LTy::Fn { ret, .. } = slot.ty {
+                    return *ret;
+                }
+            }
+        }
+        if let LTy::Fn { ret, .. } = self.infer_lty(callee) {
+            return *ret;
+        }
         if let Expr::Field { object, field, .. } = callee.as_ref() {
             if let Expr::Ident(m, _) = object.as_ref() {
                 match (m.as_str(), field.as_str()) {
@@ -5071,6 +5888,11 @@ impl LlvmCodegen {
                 }
             }
         } else if let Expr::Ident(n, _) = callee.as_ref() {
+            if let Some(slot) = self.lookup_slot(n) {
+                if let LTy::Fn { ret, .. } = slot.ty {
+                    return *ret;
+                }
+            }
             if n == "parseInt" { return LTy::Res(Box::new(LTy::Int)); }
             if n == "parseFloat" { return LTy::Res(Box::new(LTy::Float)); }
             if n == "int" {
@@ -5171,12 +5993,27 @@ impl LlvmCodegen {
                 LTy::Opt(i) | LTy::Res(i) => *i,
                 other => other,
             },
+            Expr::Try { expr, .. } => match self.infer_raw_lty(expr) {
+                LTy::Opt(i) | LTy::Res(i) => *i,
+                other => other,
+            },
             Expr::Switch { arms, .. } => arms.first().map(|a| self.infer_lty(&a.body)).unwrap_or(LTy::Int),
             Expr::Call { .. } => match self.infer_call_raw_lty(expr) {
                 LTy::Opt(i) | LTy::Res(i) => *i,
                 other => other,
             },
-            Expr::Lambda { .. } => LTy::Void,
+            Expr::Lambda { params, ret, body, is_expr, .. } => {
+                let pts: Vec<LTy> = params
+                    .iter()
+                    .map(|p| p.ty.as_ref().map(|t| self.lty(t)).unwrap_or(LTy::Int))
+                    .collect();
+                let rt = if let Some(r) = ret {
+                    self.lty(r)
+                } else {
+                    self.infer_lambda_body_ret(params, &pts, body, *is_expr)
+                };
+                LTy::Fn { params: pts, ret: Box::new(rt) }
+            }
             _ => LTy::Int,
         }
     }

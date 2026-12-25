@@ -96,6 +96,20 @@ fn parsePositive(text: str) -> int! {
     return n;
 }
 
+// `?` пробрасывает ошибку из parsePositive без ручного `or fail`
+fn parseTwice(text: str) -> int! {
+    let n = parsePositive(text)?;
+    return n * 2;
+}
+
+fn makeAdder(n: int) -> fn(int) -> int {
+    return (x: int) => x + n;
+}
+
+fn applyFn(f: fn(int) -> int, x: int) -> int {
+    return f(x);
+}
+
 // ---------------------------------------------------------------- generics + trait bound
 fn describeAny<T: Describe>(x: T) -> str {
     return "<{x.describe()}>";
@@ -216,6 +230,11 @@ fn main() -> ! {
     };
     let ten = parsePositive("10") or fail "ten failed";   // проброс ошибки дальше
     print("ten={ten}");
+    let twice = parseTwice("4") or -1;                     // ? внутри parseTwice
+    print("parseTwice(4)={twice} twice(\"x\")={parseTwice("x") or -1}");
+    parseTwice("-2") or err e {
+        print("caught via ?: {e.message}");
+    };
 
     // ------------------------------------------------------------ классы, trait, generics
     var task = new Task(title = "ship compiler", minutes = 60);
@@ -259,14 +278,18 @@ fn main() -> ! {
     alias.append(99);
     print("alias sees mutation: nums.len={nums.len()} alias.len={alias.len()}");
 
-    // ------------------------------------------------------------ лямбды
-    let evens = nums.filter(n => n % 2 == 0);
+    // ------------------------------------------------------------ лямбды и замыкания
+    let isEven = (n: int) => n % 2 == 0;
+    let evens = nums.filter(isEven);
     let doubled = evens.map(n => n * 2);
     var total = 0;
     nums.forEach(n => { total += n; });
     let evensText = evens.map(n => str(n)).join(",");
     let doubledText = doubled.map(n => str(n)).join(",");
     print("evens={evensText} doubled={doubledText} total={total}");
+
+    let addTen = makeAdder(10);
+    print("closure: addTen(5)={addTen(5)} applyFn={applyFn(addTen, 7)}");
 
     // ------------------------------------------------------------ Set
     var set: {int} = {1, 2, 3};

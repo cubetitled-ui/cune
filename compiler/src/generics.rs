@@ -14,6 +14,11 @@ fn mangle_type_expr(te: &TypeExpr) -> String {
         TypeExpr::Array(inner) => format!("arr_{}", mangle_type_expr(inner)),
         TypeExpr::Set(inner) => format!("set_{}", mangle_type_expr(inner)),
         TypeExpr::Optional(inner) => format!("opt_{}", mangle_type_expr(inner)),
+        TypeExpr::Fn { params, ret } => {
+            let ps: Vec<String> = params.iter().map(mangle_type_expr).collect();
+            let r = ret.as_ref().map(|r| mangle_type_expr(r)).unwrap_or_else(|| "unit".into());
+            format!("fn_{}_ret_{}", ps.join("_"), r)
+        }
     }
 }
 
@@ -29,6 +34,10 @@ fn subst_type_expr(te: &TypeExpr, map: &HashMap<String, TypeExpr>) -> TypeExpr {
         TypeExpr::Array(inner) => TypeExpr::Array(Box::new(subst_type_expr(inner, map))),
         TypeExpr::Set(inner) => TypeExpr::Set(Box::new(subst_type_expr(inner, map))),
         TypeExpr::Optional(inner) => TypeExpr::Optional(Box::new(subst_type_expr(inner, map))),
+        TypeExpr::Fn { params, ret } => TypeExpr::Fn {
+            params: params.iter().map(|p| subst_type_expr(p, map)).collect(),
+            ret: ret.as_ref().map(|r| Box::new(subst_type_expr(r, map))),
+        },
     }
 }
 

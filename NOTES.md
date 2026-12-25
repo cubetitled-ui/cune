@@ -121,15 +121,29 @@
       - `cune` `cargo test` → 5 unit + 4 CLI passed.
       - Smoke release `cunec`: `hello.cn`, `planner.cn`, `task_cli.cn -- tasks.csv` (exit 0).
 
+## Обновление 2026-12-25 (first-class замыкания и `?`-оператор)
+- `compiler/src/ast.rs`: добавлены `TypeExpr::Fn { params, ret }`, `Expr::Try`, общий `lambda_free_vars`.
+- `compiler/src/parser.rs`: парсинг типа `fn(T1, T2) -> R`, постфиксного `expr?`.
+- `compiler/src/sema.rs`: тип `Ty::Fn`, проверка вызова замыканий (переменные, поля классов, результаты вызовов), захват по значению с запретом присваивания захваченным переменным и захвата `File`, вывод типа `Expr::Lambda`, проверки `?` для `T!`/`T?`, проверка `fn`-коллбэков для `.filter/.map/.forEach`.
+- `compiler/src/llvm_codegen.rs`:
+  - `LTy::Fn`, кодогенерация замыкания как heap-объекта `{ %CuneObjHeader, fn_ptr, captures... }` с `CuneTypeDesc` (visit/drop), сохранением/клонированием захваченных значений и освобождением при уничтожении; косвенный вызов через `%CuneClosure`.
+  - Захват классов/замыканий через `cune_retain`/`cune_release`, массивов/Set/Map/каналов через `*_clone`/`*_free`; поддержка `fn`-полей классов, массивов замыканий, передачи замыканий в `.filter`/`.map`/`.forEach`.
+  - `emit_try_expr`: проброс ошибки/`null` через `RetType` текущей функции; исправлен лишний retain при возврате свежего класса/замыкания из функции (retain только для заимствованных выражений).
+  - `print`/интерполяция для `LTy::Fn` печатают `<fn>`.
+- Тесты: `e2e_try_operator_propagates_errors_asan`, `e2e_try_operator_propagates_optional_asan`, `sema_rejects_misused_try_operator`, `e2e_first_class_closures_asan`, `e2e_closures_capture_and_hof_callbacks_asan`, `e2e_closure_arrays_asan`, `sema_checks_closures`.
+- Свежий прогон: `compiler` `cargo test` → **96 integration + 1 unit passed, 0 failed**; `cune` `cargo test` → 5 unit + 5 CLI passed; smoke `examples/{hello,planner,task_cli,tour}.cn` exit 0; живой `cune run` с `?` и замыканием на ввод `17`/`abc` проверен.
+
 ## Остающиеся честные пробелы
 - `STR_POOL` пока сбрасывается mark/reset только вокруг чистых `print(...)` statement-выражений (`is_pure_str_pool_expr`); остальные временные строки очищаются при завершении потока/процесса.
 - `Map` значения ограничены value-типами (`int/float/bool/str/enum`): рантайм хранит сырые байты без retain/release, поэтому `Map<str, Class>` и вложенные коллекции в значениях запрещены компилятором.
-- Для `Set` поддерживаются `{int}`, `{float}`, `{str}`, `{Class}` (идентичность указателя); `Set<trait>`, `Set<optional>`, `Set<[T]>` запрещены.
+- Для `Set` поддерживаются `{int}`, `{float}`, `{str}`, `{Class}` (идентичность указателя); `Set<trait>`, `Set<optional>`, `Set<[T]>`, `Set<fn>` запрещены.
 - `Set<Class>`/`Map`-элементы не участвуют в графе циклов (в отличие от `[Class]`-массивов): цикл через Set может не собраться (утечка, не UAF).
-- Замыкания поддерживаются инлайн в `.filter`/`.map`/`.forEach`; escaping/first-class замыкания (сохранение в переменные/поля, возврат из функций) не реализованы.
+- Замыкания захватывают переменные по значению; захват `File` запрещён; замыкания не могут возвращать `T!` (нет fallible-лямбд).
 - Не реализованы: `par for`, async-планировщик.
 - `libcune_rt.a` собран стабильным `rustc` без `-Zsanitizer=thread`, поэтому в TSan-тестах нужен минимальный `tsan.supp` для `cune_chan_{send,recv}_{raw,str}` + `__tsan_release`/`__tsan_acquire` вокруг send/recv.
 - `libcune_rt.a` весит `22M` (unstripped Rust `std`).
 
 ## Следующий шаг
-1. При необходимости: литералы `[K: V]` для `Map`, escaping closures, `Set<float>`/`Set<Class>`, `par for` / async-планировщик, trait bounds на generics.
+1. `par for` и async-планировщик.
+2. Память: `Set`/`Map` в графе циклов, `Map<str, Class>`, `STR_POOL` scopes вне `print`, shutdown потоков с drop.
+3. Fallible-лямбды (`fn(...) -> T!`) при необходимости.

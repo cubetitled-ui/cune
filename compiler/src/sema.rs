@@ -34,6 +34,8 @@ pub enum Ty {
     Chan(Box<Ty>),
     Optional(Box<Ty>),
     Fallible(Box<Ty>),
+    /// First-class function/closure: `fn(params...) -> ret`.
+    Fn(Vec<Ty>, Box<Ty>),
     Unknown,
 }
 
@@ -54,6 +56,17 @@ impl Ty {
             TypeExpr::Set(inner) => {
                 Ty::Set(Box::new(Ty::from_type_expr(inner, enums, classes, traits)))
             }
+            TypeExpr::Fn { params, ret } => Ty::Fn(
+                params
+                    .iter()
+                    .map(|p| Ty::from_type_expr(p, enums, classes, traits))
+                    .collect(),
+                Box::new(
+                    ret.as_ref()
+                        .map(|r| Ty::from_type_expr(r, enums, classes, traits))
+                        .unwrap_or(Ty::Unit),
+                ),
+            ),
             TypeExpr::Named(name, args) => match name.as_str() {
                 "int" => Ty::Int,
                 "float" => Ty::Float,
@@ -115,6 +128,8 @@ pub struct Checker {
     inferred_lambda_ret: Option<Ty>,
     /// Test-only heap inspection builtins (`gc.live`, `gc.sweep`). Never set for user code.
     pub allow_internal_builtins: bool,
+    /// Scope depths at which enclosing lambda bodies start (outer vars are captured by value).
+    lambda_bases: Vec<usize>,
 }
 
 impl Checker {
@@ -139,6 +154,7 @@ impl Checker {
             loop_depth: 0,
             inferred_lambda_ret: None,
             allow_internal_builtins: false,
+            lambda_bases: Vec::new(),
         }
     }
 
@@ -501,6 +517,37 @@ impl Checker {
         None
     }
 
+    /// Scope index (from outermost) of the nearest binding for `name`.
+    fn lookup_scope_index(&self, name: &str) -> Option<usize> {
+        self.scopes.iter().rposition(|scope| scope.contains_key(name))
+    }
+
+    fn check_closure_call(
+        &mut self,
+        params: &[Ty],
+        ret: &Ty,
+        args: &[CallArg],
+        span: Span,
+    ) {
+        if args.len() != params.len() {
+            self.err(
+                span,
+                format!("closure expects {} argument(s), got {}", params.len(), args.len()),
+            );
+            return;
+        }
+        for (a, pt) in args.iter().zip(params.iter()) {
+            let at = self.check_expr(&a.value);
+            if !self.ty_compatible(pt, &at) {
+                self.err(
+                    span,
+                    format!("closure argument expects {pt:?}, got {at:?}"),
+                );
+            }
+        }
+        let _ = ret;
+    }
+
     fn err(&mut self, span: Span, msg: impl Into<String>) {
         self.errors.push(SemaError { message: msg.into(), span });
     }
@@ -519,7 +566,7 @@ impl Checker {
                 self.is_sendable(inner, visited)
             }
             // Reference arrays, Sets, Maps, OS File handles, and dyn Traits cannot safely cross tasks.
-            Ty::Array(_) | Ty::Set(_) | Ty::Map(_, _) | Ty::File | Ty::Trait(_) | Ty::Unknown => false,
+            Ty::Array(_) | Ty::Set(_) | Ty::Map(_, _) | Ty::File | Ty::Trait(_) | Ty::Fn(_, _) | Ty::Unknown => false,
             Ty::Class(name) => {
                 if !visited.insert(name.clone()) {
                     return true;
@@ -554,6 +601,11 @@ impl Checker {
                 self.ty_compatible(ek, ak) && self.ty_compatible(ev, av)
             }
             (Ty::Chan(e), Ty::Chan(a)) => self.ty_compatible(e, a),
+            (Ty::Fn(ep, er), Ty::Fn(ap, ar)) => {
+                ep.len() == ap.len()
+                    && ep.iter().zip(ap.iter()).all(|(e, a)| self.ty_compatible(e, a))
+                    && self.ty_compatible(er, ar)
+            }
             // Allow `null` literal on class pointers (nullable reference fields in v3).
             (Ty::Class(_), Ty::Optional(inner)) if **inner == Ty::Unknown => true,
             // Allow class implementing trait to coerce to `Trait` parameter/variable.
@@ -716,6 +768,14 @@ impl Checker {
                 if let Some((is_var, ty)) = self.lookup(name).map(|i| (i.is_var, i.ty.clone())) {
                     if !is_var {
                         self.err(span, format!("cannot assign to immutable 'let' variable '{name}'"));
+                    }
+                    if let (Some(base), Some(idx)) = (self.lambda_bases.last().copied(), self.lookup_scope_index(name)) {
+                        if idx < base {
+                            self.err(
+                                span,
+                                format!("cannot assign to captured variable '{name}' (closures capture by value)"),
+                            );
+                        }
                     }
                     return ty;
                 }
@@ -1148,9 +1208,7 @@ impl Checker {
                         }
                     }
                 }
-                for a in args {
-                    self.check_expr(&a.value);
-                }
+                let arg_tys: Vec<Ty> = args.iter().map(|a| self.check_expr(&a.value)).collect();
                 if let Expr::Field { object, field, .. } = callee.as_ref() {
                     if let Expr::Ident(mod_name, _) = object.as_ref() {
                         if mod_name == "json" && field == "write" {
@@ -1284,6 +1342,52 @@ impl Checker {
                         }
                     }
                     if let Ty::Array(inner) = &obj_ty {
+                        if matches!(field.as_str(), "filter" | "map" | "forEach") {
+                            match arg_tys.first() {
+                                Some(Ty::Fn(params, ret)) => {
+                                    if params.len() != 1 {
+                                        self.err(
+                                            *span,
+                                            format!(
+                                                "'.{field}' closure must take exactly 1 parameter, got {}",
+                                                params.len()
+                                            ),
+                                        );
+                                    } else if !self.ty_compatible(inner, &params[0]) {
+                                        self.err(
+                                            *span,
+                                            format!(
+                                                "'.{field}' closure parameter type mismatch: expected {inner:?}, got {:?}",
+                                                params[0]
+                                            ),
+                                        );
+                                    }
+                                    return match field.as_str() {
+                                        "filter" => {
+                                            if !self.ty_compatible(&Ty::Bool, ret) {
+                                                self.err(
+                                                    *span,
+                                                    format!("'.filter' predicate must return bool, got {ret:?}"),
+                                                );
+                                            }
+                                            Ty::Array(inner.clone())
+                                        }
+                                        "map" => Ty::Array(ret.clone()),
+                                        _ => Ty::Unit,
+                                    };
+                                }
+                                Some(other) => {
+                                    self.err(
+                                        *span,
+                                        format!(
+                                            "'.{field}' expects an inline lambda or a fn(...) closure, got {other:?}"
+                                        ),
+                                    );
+                                    return Ty::Unknown;
+                                }
+                                None => {}
+                            }
+                        }
                         if field == "get" {
                             return Ty::Optional(inner.clone());
                         }
@@ -1326,6 +1430,16 @@ impl Checker {
                         }
                         if field == "keys" {
                             return Ty::Array(key_ty.clone());
+                        }
+                    }
+                    if let Ty::Class(cls_name) = &obj_ty {
+                        if let Some((Ty::Fn(params, ret), _, _)) = self
+                            .classes
+                            .get(cls_name)
+                            .and_then(|info| info.fields.get(field).cloned())
+                        {
+                            self.check_closure_call(&params, &ret, args, *span);
+                            return *ret;
                         }
                     }
                     if let Ty::Class(cls_name) = obj_ty {
@@ -1427,6 +1541,10 @@ impl Checker {
                     return Ty::Unknown;
                 }
                 if let Expr::Ident(name, _) = callee.as_ref() {
+                    if let Some(Ty::Fn(params, ret)) = self.lookup(name).map(|i| i.ty.clone()) {
+                        self.check_closure_call(&params, &ret, args, *span);
+                        return *ret;
+                    }
                     if name == "parseInt" {
                         if let Some(a) = args.first() {
                             let at = self.check_expr(&a.value);
@@ -1565,7 +1683,11 @@ impl Checker {
                         return self.ret_to_ty(&ret);
                     }
                 }
-                self.check_expr(callee);
+                let callee_ty = self.check_expr(callee);
+                if let Ty::Fn(params, ret) = callee_ty {
+                    self.check_closure_call(&params, &ret, args, *span);
+                    return *ret;
+                }
                 Ty::Unknown
             }
             Expr::Index { object, index, .. } => {
@@ -1734,6 +1856,38 @@ impl Checker {
                     other => other,
                 }
             }
+            Expr::Try { expr, span } => {
+                let t = self.check_expr(expr);
+                match t {
+                    Ty::Fallible(inner) => {
+                        if !self.current_ret_fallible {
+                            self.err(
+                                *span,
+                                "'?' on a fallible expression requires the enclosing function to return '!' or 'T!'",
+                            );
+                        }
+                        *inner
+                    }
+                    Ty::Optional(inner) => {
+                        if !matches!(self.current_ret_ty, Ty::Optional(_)) {
+                            self.err(
+                                *span,
+                                "'?' on an optional expression requires the enclosing function to return 'T?'",
+                            );
+                        }
+                        *inner
+                    }
+                    other => {
+                        self.err(
+                            *span,
+                            format!(
+                                "'?' can only be applied to a fallible 'T!' or optional 'T?' expression, got {other:?}"
+                            ),
+                        );
+                        other
+                    }
+                }
+            }
             Expr::Switch { scrutinee, arms, span } => {
                 let st = self.check_expr(scrutinee);
                 if let Ty::Enum(en) = &st {
@@ -1779,40 +1933,65 @@ impl Checker {
                 if params.iter().any(|p| p.ty.is_none()) {
                     self.err(
                         *span,
-                        "cannot infer lambda parameter type outside '.filter', '.map', or '.forEach'",
+                        "cannot infer lambda parameter type: add an explicit type, e.g. (x: int) => x + 1",
                     );
                 }
+                let param_tys: Vec<Ty> = params
+                    .iter()
+                    .map(|p| {
+                        p.ty.as_ref()
+                            .map(|t| Ty::from_type_expr(t, &self.enum_names, &self.class_names, &self.trait_names))
+                            .unwrap_or(Ty::Unknown)
+                    })
+                    .collect();
+                for name in crate::ast::lambda_free_vars(params, body) {
+                    if let Some(Ty::File) = self.lookup(&name).map(|i| i.ty.clone()) {
+                        self.err(*span, format!("cannot capture File '{name}' in a closure"));
+                    }
+                }
+                let explicit_ret = ret.as_ref().map(|rt| {
+                    Ty::from_type_expr(rt, &self.enum_names, &self.class_names, &self.trait_names)
+                });
                 let prev_ret_fallible = self.current_ret_fallible;
                 let prev_ret_ty = self.current_ret_ty.clone();
                 let prev_inferred = self.inferred_lambda_ret.take();
                 self.current_ret_fallible = false;
-                self.current_ret_ty = ret
-                    .as_ref()
-                    .map(|rt| Ty::from_type_expr(rt, &self.enum_names, &self.class_names, &self.trait_names))
-                    .unwrap_or(Ty::Unknown);
+                self.current_ret_ty = explicit_ret.clone().unwrap_or(Ty::Unknown);
+                self.lambda_bases.push(self.scopes.len());
                 self.push_scope();
-                for p in params {
-                    let pt = p
-                        .ty
-                        .as_ref()
-                        .map(|t| Ty::from_type_expr(t, &self.enum_names, &self.class_names, &self.trait_names))
-                        .unwrap_or(Ty::Unknown);
-                    self.define(p.name.clone(), pt, false);
+                for (p, pt) in params.iter().zip(param_tys.iter()) {
+                    self.define(p.name.clone(), pt.clone(), false);
                 }
+                let mut expr_ret = Ty::Unit;
                 for (i, s) in body.iter().enumerate() {
                     if *is_expr && i + 1 == body.len() {
                         if let Stmt::Expr(e, _) = s {
-                            self.check_expr(e);
+                            expr_ret = self.check_expr(e);
                             continue;
                         }
                     }
                     self.check_stmt(s);
                 }
                 self.pop_scope();
+                self.lambda_bases.pop();
+                let inferred = self.inferred_lambda_ret.take();
                 self.inferred_lambda_ret = prev_inferred;
                 self.current_ret_fallible = prev_ret_fallible;
                 self.current_ret_ty = prev_ret_ty;
-                Ty::Unknown
+                let ret_ty = if let Some(t) = explicit_ret {
+                    if *is_expr && !self.ty_compatible(&t, &expr_ret) {
+                        self.err(
+                            *span,
+                            format!("lambda return type mismatch: expected {t:?}, got {expr_ret:?}"),
+                        );
+                    }
+                    t
+                } else if *is_expr {
+                    expr_ret
+                } else {
+                    inferred.unwrap_or(Ty::Unit)
+                };
+                Ty::Fn(param_tys, Box::new(ret_ty))
             }
         }
     }
