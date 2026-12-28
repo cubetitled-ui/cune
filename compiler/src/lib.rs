@@ -5,7 +5,7 @@ pub mod llvm_codegen;
 pub mod parser;
 pub mod sema;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,8 +15,9 @@ pub fn format_diagnostic(source: &str, message: &str) -> String {
         if let Some((line_s, col_s)) = loc.split_once(':') {
             if let (Ok(line), Ok(col)) = (line_s.parse::<usize>(), col_s.parse::<usize>()) {
                 if let Some(src_line) = source.lines().nth(line.saturating_sub(1)) {
+                    let gutter_pad = " ".repeat(line_s.len());
                     let caret_pad = " ".repeat(col.saturating_sub(1));
-                    return format!("{message}\n  {line} | {src_line}\n    | {caret_pad}^");
+                    return format!("{message}\n  {line} | {src_line}\n  {gutter_pad} | {caret_pad}^");
                 }
             }
         }
@@ -32,24 +33,44 @@ pub fn compile_to_llvm_ir_with_base(
     source: &str,
     base_dir: Option<&Path>,
 ) -> Result<String, String> {
-    compile_to_llvm_ir_inner(source, base_dir, false)
+    compile_to_llvm_ir_inner(source, base_dir, None, &HashMap::new(), false)
+}
+
+/// Compile a program with package dependency entry-point resolution
+/// (`pkg_entries` maps package name -> entry `.cn` file, e.g. `src/lib.cn`).
+pub fn compile_to_llvm_ir_with_deps(
+    source: &str,
+    base_dir: Option<&Path>,
+    entry_path: Option<&Path>,
+    pkg_entries: &HashMap<String, PathBuf>,
+) -> Result<String, String> {
+    compile_to_llvm_ir_inner(source, base_dir, entry_path, pkg_entries, false)
 }
 
 /// Internal compiler-test entry point: enables heap inspection builtins
 /// (`gc.live()`, `gc.sweep()`), which are not part of the user-facing language.
 #[doc(hidden)]
 pub fn compile_to_llvm_ir_testing(source: &str) -> Result<String, String> {
-    compile_to_llvm_ir_inner(source, None, true)
+    compile_to_llvm_ir_inner(source, None, None, &HashMap::new(), true)
 }
 
 fn compile_to_llvm_ir_inner(
     source: &str,
     base_dir: Option<&Path>,
+    entry_path: Option<&Path>,
+    pkg_entries: &HashMap<String, PathBuf>,
     allow_internal_builtins: bool,
 ) -> Result<String, String> {
     let mut visited = HashSet::new();
+    if let Some(ep) = entry_path {
+        let canon = ep
+            .canonicalize()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| ep.to_string_lossy().into_owned());
+        visited.insert(canon);
+    }
     let mut imported_mods = HashSet::new();
-    let mut prog = load_program_recursive(source, base_dir, &mut visited, &mut imported_mods)?;
+    let mut prog = load_program_recursive(source, base_dir, pkg_entries, &mut visited, &mut imported_mods)?;
     if !imported_mods.is_empty() {
         rewrite_qualified_module_calls(&mut prog, &imported_mods);
     }
@@ -160,24 +181,55 @@ fn ir_error_snippet(ir: &str, stderr: &str) -> Option<String> {
 
 /// Compile LLVM 21 IR -> `opt-21 -O2` -> `llc-21 -O2 -filetype=obj` -> `clang-21 -fuse-ld=lld` + `libcune_rt.a`.
 pub fn build_native_from_ir(ir: &str, out_bin: &Path, opt_level: &str) -> Result<(), String> {
+    build_native_from_ir_with_opts(ir, out_bin, opt_level, false, false)
+}
+
+/// Compile LLVM 21 IR with optional host SIMD (`-mcpu=native` for AVX2/FMA/AVX-VNNI)
+/// and fast floating-point reduction/FMA flags (`fadd fast`, `fmul fast`).
+pub fn build_native_from_ir_with_opts(
+    ir: &str,
+    out_bin: &Path,
+    opt_level: &str,
+    native_cpu: bool,
+    fast_math: bool,
+) -> Result<(), String> {
     let ll_path = out_bin.with_extension("ll");
     let bc_path = out_bin.with_extension("bc");
     let obj_path = out_bin.with_extension("o");
-    fs::write(&ll_path, ir).map_err(|e| format!("failed to write {}: {e}", ll_path.display()))?;
+    let ir_buf;
+    let ir_use = if fast_math {
+        ir_buf = ir
+            .replace(" = fadd double ", " = fadd fast double ")
+            .replace(" = fmul double ", " = fmul fast double ")
+            .replace(" = fsub double ", " = fsub fast double ")
+            .replace(" = fdiv double ", " = fdiv fast double ");
+        ir_buf.as_str()
+    } else {
+        ir
+    };
+    fs::write(&ll_path, ir_use).map_err(|e| format!("failed to write {}: {e}", ll_path.display()))?;
 
-    let opt = Command::new("opt-21")
-        .arg(format!("-passes=default<{opt_level}>"))
+    let mut opt_cmd = Command::new("opt-21");
+    opt_cmd.arg(format!("-passes=default<{opt_level}>"));
+    if native_cpu {
+        opt_cmd.arg("-mcpu=native");
+    }
+    let opt = opt_cmd
         .arg(&ll_path)
         .arg("-o")
         .arg(&bc_path)
         .output()
         .map_err(|e| format!("failed to invoke opt-21: {e}"))?;
     if !opt.status.success() {
-        return Err(format_opt_error("opt-21", &opt.stderr, ir));
+        return Err(format_opt_error("opt-21", &opt.stderr, ir_use));
     }
 
-    let llc = Command::new("llc-21")
-        .args([format!("-{opt_level}"), "-filetype=obj".into(), "-relocation-model=pic".into()])
+    let mut llc_cmd = Command::new("llc-21");
+    llc_cmd.args([format!("-{opt_level}"), "-filetype=obj".into(), "-relocation-model=pic".into()]);
+    if native_cpu {
+        llc_cmd.arg("-mcpu=native");
+    }
+    let llc = llc_cmd
         .arg(&bc_path)
         .arg("-o")
         .arg(&obj_path)
@@ -195,7 +247,17 @@ pub fn build_native_from_ir(ir: &str, out_bin: &Path, opt_level: &str) -> Result
         .arg("-fuse-ld=lld")
         .arg(&obj_path)
         .arg(&rt_lib)
-        .args(["-lpthread", "-ldl", "-lm", "-lgcc_s", "-lc"])
+        .args([
+            "-Wl,--gc-sections",
+            "-Wl,--icf=all",
+            "-Wl,--strip-all",
+            "-Wl,-O2",
+            "-lpthread",
+            "-ldl",
+            "-lm",
+            "-lgcc_s",
+            "-lc",
+        ])
         .arg("-o")
         .arg(out_bin)
         .output()
@@ -344,9 +406,50 @@ pub fn build_native_from_ir_sanitized(
     Ok(())
 }
 
+const KNOWN_CORE_MODULES: &[&str] = &[
+    "fs", "io", "sys", "math", "json", "toml", "csv", "time", "rand", "path", "ffi",
+];
+
+fn resolve_module_path(
+    imp_path: &[String],
+    base_dir: Option<&Path>,
+    pkg_entries: &HashMap<String, PathBuf>,
+) -> Option<PathBuf> {
+    let rel = imp_path.join("/") + ".cn";
+    if let Some(dir) = base_dir {
+        let local = dir.join(&rel);
+        if local.exists() {
+            return Some(local);
+        }
+    }
+    if let Some(pkg) = imp_path.first() {
+        if let Some(entry) = pkg_entries.get(pkg) {
+            if imp_path.len() == 1 {
+                if entry.exists() {
+                    return Some(entry.clone());
+                }
+            } else if let Some(src_dir) = entry.parent() {
+                let sub_rel = imp_path[1..].join("/") + ".cn";
+                let cand = src_dir.join(&sub_rel);
+                if cand.exists() {
+                    return Some(cand);
+                }
+                if let Some(pkg_root) = src_dir.parent() {
+                    let cand2 = pkg_root.join(&sub_rel);
+                    if cand2.exists() {
+                        return Some(cand2);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn load_program_recursive(
     source: &str,
     base_dir: Option<&Path>,
+    pkg_entries: &HashMap<String, PathBuf>,
     visited: &mut HashSet<String>,
     imported_mods: &mut HashSet<String>,
 ) -> Result<ast::Program, String> {
@@ -358,37 +461,48 @@ fn load_program_recursive(
         .map_err(|e| format_diagnostic(source, &e.to_string()))?;
 
     let mut merged_items = Vec::new();
-    if let Some(dir) = base_dir {
-        for imp in &prog.imports {
-            if imp.path.first().map(|s| s.as_str()) == Some("core") {
-                continue;
-            }
-            if let Some(mod_name) = imp.path.last() {
-                imported_mods.insert(mod_name.clone());
-            }
-            let rel = imp.path.join("/") + ".cn";
-            let mod_path = dir.join(&rel);
-            if !mod_path.exists() {
+    for imp in &prog.imports {
+        if imp.path.first().map(|s| s.as_str()) == Some("core") {
+            let valid = imp.path.len() == 2
+                && KNOWN_CORE_MODULES.contains(&imp.path[1].as_str());
+            if !valid {
                 return Err(format_diagnostic(
                     source,
                     &format!(
-                        "{}:{}: error: module not found: {}",
+                        "{}:{}: error: unknown core module '{}' (available: {})",
                         imp.span.line,
                         imp.span.col,
-                        mod_path.display()
+                        imp.path.join("."),
+                        KNOWN_CORE_MODULES.join(", ")
                     ),
                 ));
             }
-            let canon = mod_path
-                .canonicalize()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| mod_path.to_string_lossy().into_owned());
-            if visited.insert(canon) {
-                let mod_src = fs::read_to_string(&mod_path)
-                    .map_err(|e| format!("error reading {}: {e}", mod_path.display()))?;
-                let sub = load_program_recursive(&mod_src, mod_path.parent(), visited, imported_mods)?;
-                merged_items.extend(sub.items);
-            }
+            continue;
+        }
+        let Some(mod_path) = resolve_module_path(&imp.path, base_dir, pkg_entries) else {
+            let expected = base_dir
+                .map(|d| d.join(imp.path.join("/") + ".cn").display().to_string())
+                .unwrap_or_else(|| imp.path.join("."));
+            return Err(format_diagnostic(
+                source,
+                &format!(
+                    "{}:{}: error: module not found: {}",
+                    imp.span.line, imp.span.col, expected
+                ),
+            ));
+        };
+        if let Some(mod_name) = imp.path.last() {
+            imported_mods.insert(mod_name.clone());
+        }
+        let canon = mod_path
+            .canonicalize()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| mod_path.to_string_lossy().into_owned());
+        if visited.insert(canon) {
+            let mod_src = fs::read_to_string(&mod_path)
+                .map_err(|e| format!("error reading {}: {e}", mod_path.display()))?;
+            let sub = load_program_recursive(&mod_src, mod_path.parent(), pkg_entries, visited, imported_mods)?;
+            merged_items.extend(sub.items);
         }
     }
     merged_items.append(&mut prog.items);
@@ -411,7 +525,8 @@ fn load_program_recursive(
                 }
                 continue;
             }
-            ast::Item::Fn(f) => ("fn", f.name.as_str(), f.span),
+            ast::Item::Fn(f) => ("fun", f.name.as_str(), f.span),
+            ast::Item::ExternFn(ef) => ("fun", ef.name.as_str(), ef.span),
         };
         let key = format!("{kind}:{name}");
         if !seen_names.insert(key) {
@@ -429,129 +544,189 @@ fn load_program_recursive(
 }
 
 fn rewrite_qualified_module_calls(prog: &mut ast::Program, mods: &HashSet<String>) {
+    let mut empty_locals = HashSet::new();
     for item in &mut prog.items {
         match item {
-            ast::Item::Fn(f) => rw_stmts_mod(&mut f.body, mods),
+            ast::Item::Fn(f) => {
+                let mut locals: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
+                rw_stmts_mod(&mut f.body, mods, &mut locals);
+            }
             ast::Item::Class(c) => {
+                for f in c.header_fields.iter_mut().chain(c.body_fields.iter_mut()) {
+                    if let Some(def) = &mut f.default {
+                        rw_expr_mod(def, mods, &empty_locals);
+                    }
+                }
                 for m in &mut c.methods {
-                    rw_stmts_mod(&mut m.body, mods);
+                    let mut locals: HashSet<String> = m.params.iter().map(|p| p.name.clone()).collect();
+                    locals.insert("self".into());
+                    rw_stmts_mod(&mut m.body, mods, &mut locals);
                 }
             }
             ast::Item::Impl(imp) => {
                 for m in &mut imp.methods {
-                    rw_stmts_mod(&mut m.body, mods);
+                    let mut locals: HashSet<String> = m.params.iter().map(|p| p.name.clone()).collect();
+                    locals.insert("self".into());
+                    rw_stmts_mod(&mut m.body, mods, &mut locals);
                 }
             }
-            ast::Item::Enum(_) | ast::Item::Trait(_) => {}
+            ast::Item::Enum(_) | ast::Item::Trait(_) | ast::Item::ExternFn(_) => {}
         }
     }
+    let _ = &mut empty_locals;
 }
 
-fn rw_stmts_mod(stmts: &mut [ast::Stmt], mods: &HashSet<String>) {
+fn rw_stmts_mod(stmts: &mut [ast::Stmt], mods: &HashSet<String>, locals: &mut HashSet<String>) {
+    let saved = locals.clone();
     for s in stmts {
         match s {
-            ast::Stmt::Let { init, .. } => rw_expr_mod(init, mods),
+            ast::Stmt::Let { name, init, .. } => {
+                rw_expr_mod(init, mods, locals);
+                locals.insert(name.clone());
+            }
             ast::Stmt::Assign { target, value, .. } => {
-                rw_expr_mod(target, mods);
-                rw_expr_mod(value, mods);
+                rw_expr_mod(target, mods, locals);
+                rw_expr_mod(value, mods, locals);
             }
             ast::Stmt::Return(Some(e), _)
             | ast::Stmt::Fail(e, _)
             | ast::Stmt::Defer(e, _)
-            | ast::Stmt::Expr(e, _) => rw_expr_mod(e, mods),
+            | ast::Stmt::Expr(e, _) => rw_expr_mod(e, mods, locals),
             ast::Stmt::If { cond, then_body, else_body, .. } => {
-                rw_expr_mod(cond, mods);
-                rw_stmts_mod(then_body, mods);
+                rw_expr_mod(cond, mods, locals);
+                let mut then_locals = locals.clone();
+                rw_stmts_mod(then_body, mods, &mut then_locals);
                 if let Some(eb) = else_body {
-                    rw_stmts_mod(eb, mods);
+                    let mut else_locals = locals.clone();
+                    rw_stmts_mod(eb, mods, &mut else_locals);
+                }
+            }
+            ast::Stmt::IfLet { name, expr, then_body, else_body, .. } => {
+                rw_expr_mod(expr, mods, locals);
+                let mut then_locals = locals.clone();
+                then_locals.insert(name.clone());
+                rw_stmts_mod(then_body, mods, &mut then_locals);
+                if let Some(eb) = else_body {
+                    let mut else_locals = locals.clone();
+                    rw_stmts_mod(eb, mods, &mut else_locals);
                 }
             }
             ast::Stmt::ForWhile { cond, body, .. } => {
-                rw_expr_mod(cond, mods);
-                rw_stmts_mod(body, mods);
+                rw_expr_mod(cond, mods, locals);
+                let mut inner = locals.clone();
+                rw_stmts_mod(body, mods, &mut inner);
             }
-            ast::Stmt::ForIn { iter, body, .. } => {
-                rw_expr_mod(iter, mods);
-                rw_stmts_mod(body, mods);
+            ast::Stmt::Arena(body, _) => {
+                let mut inner = locals.clone();
+                rw_stmts_mod(body, mods, &mut inner);
+            }
+            ast::Stmt::ForIn { key_var, var_name, iter, body, .. } => {
+                rw_expr_mod(iter, mods, locals);
+                let mut inner = locals.clone();
+                if let Some(kv) = key_var {
+                    inner.insert(kv.clone());
+                }
+                inner.insert(var_name.clone());
+                rw_stmts_mod(body, mods, &mut inner);
             }
             _ => {}
         }
     }
+    *locals = saved;
 }
 
-fn rw_expr_mod(e: &mut ast::Expr, mods: &HashSet<String>) {
+fn rw_expr_mod(e: &mut ast::Expr, mods: &HashSet<String>, locals: &HashSet<String>) {
     match e {
         ast::Expr::Call { callee, args, .. } => {
             for a in args.iter_mut() {
-                rw_expr_mod(&mut a.value, mods);
+                rw_expr_mod(&mut a.value, mods, locals);
             }
             if let ast::Expr::Field { object, field, span } = callee.as_ref() {
                 if let ast::Expr::Ident(m, _) = object.as_ref() {
-                    if mods.contains(m) {
+                    if mods.contains(m) && !locals.contains(m) {
                         *callee = Box::new(ast::Expr::Ident(field.clone(), *span));
                         return;
                     }
                 }
             }
-            rw_expr_mod(callee, mods);
+            rw_expr_mod(callee, mods, locals);
         }
         ast::Expr::InterpStr(segs, _) => {
             for seg in segs {
                 if let ast::InterpSegment::Expr { expr, .. } = seg {
-                    rw_expr_mod(expr, mods);
+                    rw_expr_mod(expr, mods, locals);
                 }
             }
         }
-        ast::Expr::Array(elems, _) | ast::Expr::Set(elems, _) => elems.iter_mut().for_each(|el| rw_expr_mod(el, mods)),
+        ast::Expr::Array(elems, _) | ast::Expr::Set(elems, _) => elems.iter_mut().for_each(|el| rw_expr_mod(el, mods, locals)),
         ast::Expr::Map(entries, _) => {
             for (k, v) in entries {
-                rw_expr_mod(k, mods);
-                rw_expr_mod(v, mods);
+                rw_expr_mod(k, mods, locals);
+                rw_expr_mod(v, mods, locals);
             }
         }
-        ast::Expr::New { args, .. } => args.iter_mut().for_each(|a| rw_expr_mod(&mut a.value, mods)),
-        ast::Expr::Field { object, .. } => rw_expr_mod(object, mods),
+        ast::Expr::New { args, .. } => args.iter_mut().for_each(|a| rw_expr_mod(&mut a.value, mods, locals)),
+        ast::Expr::Field { object, .. } => rw_expr_mod(object, mods, locals),
         ast::Expr::Index { object, index, .. } => {
-            rw_expr_mod(object, mods);
-            rw_expr_mod(index, mods);
+            rw_expr_mod(object, mods, locals);
+            rw_expr_mod(index, mods, locals);
         }
         ast::Expr::Slice { object, start, end, .. } => {
-            rw_expr_mod(object, mods);
-            if let Some(s) = start { rw_expr_mod(s, mods); }
-            if let Some(en) = end { rw_expr_mod(en, mods); }
+            rw_expr_mod(object, mods, locals);
+            if let Some(s) = start { rw_expr_mod(s, mods, locals); }
+            if let Some(en) = end { rw_expr_mod(en, mods, locals); }
         }
         ast::Expr::Range { start, end, .. } => {
-            rw_expr_mod(start, mods);
-            rw_expr_mod(end, mods);
+            rw_expr_mod(start, mods, locals);
+            rw_expr_mod(end, mods, locals);
         }
-        ast::Expr::Unary { expr, .. } => rw_expr_mod(expr, mods),
+        ast::Expr::Unary { expr, .. } | ast::Expr::Try { expr, .. } => rw_expr_mod(expr, mods, locals),
         ast::Expr::Binary { lhs, rhs, .. } => {
-            rw_expr_mod(lhs, mods);
-            rw_expr_mod(rhs, mods);
+            rw_expr_mod(lhs, mods, locals);
+            rw_expr_mod(rhs, mods, locals);
         }
         ast::Expr::ChainedCmp { first, ops, .. } => {
-            rw_expr_mod(first, mods);
+            rw_expr_mod(first, mods, locals);
             for (_, rhs) in ops {
-                rw_expr_mod(rhs, mods);
+                rw_expr_mod(rhs, mods, locals);
             }
         }
-        ast::Expr::Lambda { body, .. } => rw_stmts_mod(body, mods),
+        ast::Expr::Lambda { params, body, .. } => {
+            let mut inner = locals.clone();
+            for p in params {
+                inner.insert(p.name.clone());
+            }
+            rw_stmts_mod(body, mods, &mut inner);
+        }
         ast::Expr::Or { lhs, rhs, .. } => {
-            rw_expr_mod(lhs, mods);
+            rw_expr_mod(lhs, mods, locals);
             match rhs {
-                ast::OrRhs::Value(v) | ast::OrRhs::Fail(v) => rw_expr_mod(v, mods),
-                ast::OrRhs::Return(Some(v)) => rw_expr_mod(v, mods),
-                ast::OrRhs::Block(stmts) | ast::OrRhs::ErrBlock { body: stmts, .. } => {
-                    rw_stmts_mod(stmts, mods)
+                ast::OrRhs::Value(v) | ast::OrRhs::Retry(v) | ast::OrRhs::Fail(v) => rw_expr_mod(v, mods, locals),
+                ast::OrRhs::Return(Some(v)) => rw_expr_mod(v, mods, locals),
+                ast::OrRhs::Block(stmts) => {
+                    let mut inner = locals.clone();
+                    rw_stmts_mod(stmts, mods, &mut inner);
+                }
+                ast::OrRhs::ErrBlock { err_name, body: stmts } => {
+                    let mut inner = locals.clone();
+                    inner.insert(err_name.clone());
+                    rw_stmts_mod(stmts, mods, &mut inner);
                 }
                 _ => {}
             }
         }
         ast::Expr::Switch { scrutinee, arms, .. } => {
-            rw_expr_mod(scrutinee, mods);
+            rw_expr_mod(scrutinee, mods, locals);
             for arm in arms {
-                rw_expr_mod(&mut arm.body, mods);
+                rw_expr_mod(&mut arm.body, mods, locals);
             }
+        }
+        ast::Expr::If { cond, then_body, else_body, .. } => {
+            rw_expr_mod(cond, mods, locals);
+            let mut then_locals = locals.clone();
+            rw_stmts_mod(then_body, mods, &mut then_locals);
+            let mut else_locals = locals.clone();
+            rw_stmts_mod(else_body, mods, &mut else_locals);
         }
         _ => {}
     }

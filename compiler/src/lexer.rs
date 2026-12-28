@@ -3,6 +3,7 @@ pub enum TokenKind {
     // Literals & identifiers
     Ident(String),
     IntLit(i64),
+    IntMin, // 9223372036854775808 (only valid after unary '-')
     FloatLit(f64),
     StrLit(String),
     // Interpolated string pieces: "head{expr}mid{expr=}tail"
@@ -17,7 +18,8 @@ pub enum TokenKind {
     KwClass,
     KwTrait,
     KwImpl,
-    KwFn,
+    KwExtern,
+    KwFun,
     KwLet,
     KwVar,
     KwNew,
@@ -69,8 +71,25 @@ pub enum TokenKind {
     Question,
     AndAnd,
     OrOr,
+    PipeGt, // |>
     PlusEq,
     MinusEq,
+    StarEq,
+    SlashEq,
+    PercentEq,
+    Amp,
+    AmpEq,
+    Pipe,
+    PipeEq,
+    Caret,
+    CaretEq,
+    Shl,
+    ShlEq,
+    Shr,
+    ShrEq,
+    UShr,
+    UShrEq,
+    Tilde,
 
     Eof,
 }
@@ -201,6 +220,8 @@ impl<'a> Lexer<'a> {
             Some('n') => Ok('\n'),
             Some('r') => Ok('\r'),
             Some('t') => Ok('\t'),
+            Some('b') => Ok('\u{0008}'),
+            Some('f') => Ok('\u{000C}'),
             Some('\\') => Ok('\\'),
             Some('"') => Ok('"'),
             Some('{') => Ok('{'),
@@ -254,6 +275,44 @@ impl<'a> Lexer<'a> {
     }
 
     fn lex_number(&mut self, first: char, start: Span) -> Result<Token, LexError> {
+        // Support 0x/0X (hex), 0b/0B (binary), 0o/0O (octal) integer literals with `_` separators.
+        if first == '0' {
+            if let Some(prefix @ ('x' | 'X' | 'b' | 'B' | 'o' | 'O')) = self.peek() {
+                self.advance();
+                let (radix, label) = match prefix {
+                    'x' | 'X' => (16u32, "hex"),
+                    'b' | 'B' => (2u32, "binary"),
+                    _ => (8u32, "octal"),
+                };
+                let mut digits = String::new();
+                while let Some(c) = self.peek() {
+                    if c == '_' {
+                        self.advance();
+                    } else if c.is_digit(radix) {
+                        digits.push(c);
+                        self.advance();
+                    } else if c.is_ascii_alphanumeric() {
+                        return Err(LexError {
+                            message: format!("invalid digit '{c}' in {label} literal"),
+                            span: start,
+                        });
+                    } else {
+                        break;
+                    }
+                }
+                if digits.is_empty() {
+                    return Err(LexError {
+                        message: format!("expected digits after '0{prefix}' in {label} literal"),
+                        span: start,
+                    });
+                }
+                let v = u64::from_str_radix(&digits, radix).map_err(|_| LexError {
+                    message: format!("invalid {label} literal: 0{prefix}{digits}"),
+                    span: start,
+                })?;
+                return Ok(Token { kind: TokenKind::IntLit(v as i64), span: start });
+            }
+        }
         let mut s = String::new();
         s.push(first);
         let mut is_float = false;
@@ -271,12 +330,40 @@ impl<'a> Lexer<'a> {
                 break;
             }
         }
+        if matches!(self.peek(), Some('e' | 'E')) {
+            is_float = true;
+            let e = self.advance().unwrap();
+            s.push(e);
+            if matches!(self.peek(), Some('+' | '-')) {
+                s.push(self.advance().unwrap());
+            }
+            let mut exp_digits = 0usize;
+            while let Some(c) = self.peek() {
+                if c.is_ascii_digit() || c == '_' {
+                    if c != '_' {
+                        s.push(c);
+                        exp_digits += 1;
+                    }
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            if exp_digits == 0 {
+                return Err(LexError {
+                    message: format!("expected exponent digits in float literal: {s}"),
+                    span: start,
+                });
+            }
+        }
         if is_float {
             let v = s.parse::<f64>().map_err(|_| LexError {
                 message: format!("invalid float literal: {s}"),
                 span: start,
             })?;
             Ok(Token { kind: TokenKind::FloatLit(v), span: start })
+        } else if s == "9223372036854775808" {
+            Ok(Token { kind: TokenKind::IntMin, span: start })
         } else {
             let v = s.parse::<i64>().map_err(|_| LexError {
                 message: format!("invalid int literal: {s}"),
@@ -304,7 +391,8 @@ impl<'a> Lexer<'a> {
             "class" => TokenKind::KwClass,
             "trait" => TokenKind::KwTrait,
             "impl" => TokenKind::KwImpl,
-            "fn" => TokenKind::KwFn,
+            "extern" => TokenKind::KwExtern,
+            "fun" => TokenKind::KwFun,
             "let" => TokenKind::KwLet,
             "var" => TokenKind::KwVar,
             "new" => TokenKind::KwNew,
@@ -362,9 +450,30 @@ impl<'a> Lexer<'a> {
             ':' => TokenKind::Colon,
             ';' => TokenKind::Semi,
             '?' => TokenKind::Question,
-            '*' => TokenKind::Star,
-            '/' => TokenKind::Slash,
-            '%' => TokenKind::Percent,
+            '*' => {
+                if self.peek() == Some('=') {
+                    self.advance();
+                    TokenKind::StarEq
+                } else {
+                    TokenKind::Star
+                }
+            }
+            '/' => {
+                if self.peek() == Some('=') {
+                    self.advance();
+                    TokenKind::SlashEq
+                } else {
+                    TokenKind::Slash
+                }
+            }
+            '%' => {
+                if self.peek() == Some('=') {
+                    self.advance();
+                    TokenKind::PercentEq
+                } else {
+                    TokenKind::Percent
+                }
+            }
             '.' => {
                 if self.peek() == Some('.') {
                     self.advance();
@@ -417,7 +526,15 @@ impl<'a> Lexer<'a> {
                 }
             }
             '<' => {
-                if self.peek() == Some('=') {
+                if self.peek() == Some('<') {
+                    self.advance();
+                    if self.peek() == Some('=') {
+                        self.advance();
+                        TokenKind::ShlEq
+                    } else {
+                        TokenKind::Shl
+                    }
+                } else if self.peek() == Some('=') {
                     self.advance();
                     TokenKind::LtEq
                 } else {
@@ -425,7 +542,23 @@ impl<'a> Lexer<'a> {
                 }
             }
             '>' => {
-                if self.peek() == Some('=') {
+                if self.peek() == Some('>') {
+                    self.advance();
+                    if self.peek() == Some('>') {
+                        self.advance();
+                        if self.peek() == Some('=') {
+                            self.advance();
+                            TokenKind::UShrEq
+                        } else {
+                            TokenKind::UShr
+                        }
+                    } else if self.peek() == Some('=') {
+                        self.advance();
+                        TokenKind::ShrEq
+                    } else {
+                        TokenKind::Shr
+                    }
+                } else if self.peek() == Some('=') {
                     self.advance();
                     TokenKind::GtEq
                 } else {
@@ -436,24 +569,36 @@ impl<'a> Lexer<'a> {
                 if self.peek() == Some('&') {
                     self.advance();
                     TokenKind::AndAnd
+                } else if self.peek() == Some('=') {
+                    self.advance();
+                    TokenKind::AmpEq
                 } else {
-                    return Err(LexError {
-                        message: "unexpected '&' (did you mean '&&'?)".into(),
-                        span: start,
-                    });
+                    TokenKind::Amp
                 }
             }
             '|' => {
                 if self.peek() == Some('|') {
                     self.advance();
                     TokenKind::OrOr
+                } else if self.peek() == Some('>') {
+                    self.advance();
+                    TokenKind::PipeGt
+                } else if self.peek() == Some('=') {
+                    self.advance();
+                    TokenKind::PipeEq
                 } else {
-                    return Err(LexError {
-                        message: "unexpected '|' (union types are not part of the language)".into(),
-                        span: start,
-                    });
+                    TokenKind::Pipe
                 }
             }
+            '^' => {
+                if self.peek() == Some('=') {
+                    self.advance();
+                    TokenKind::CaretEq
+                } else {
+                    TokenKind::Caret
+                }
+            }
+            '~' => TokenKind::Tilde,
             c if c.is_ascii_digit() => return self.lex_number(c, start),
             c if c.is_ascii_alphabetic() || c == '_' => return Ok(self.lex_ident(c, start)),
             other => {

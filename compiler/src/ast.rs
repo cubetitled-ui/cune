@@ -19,6 +19,20 @@ pub enum Item {
     Trait(TraitDecl),
     Impl(ImplDecl),
     Fn(FnDecl),
+    ExternFn(ExternFnDecl),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExternFnDecl {
+    pub is_pub: bool,
+    pub lib: String,
+    pub name: String,
+    pub symbol: String,
+    pub params: Vec<Param>,
+    pub ret: RetType,
+    pub c_param_tys: Vec<String>,
+    pub c_ret_ty: Option<String>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -79,7 +93,7 @@ pub struct FieldDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDecl {
     pub is_pub: bool,
-    pub is_var: bool, // `var fn`
+    pub is_var: bool, // `var fun`
     pub name: String,
     pub type_params: Vec<TypeParam>,
     pub params: Vec<Param>,
@@ -117,10 +131,11 @@ pub enum TypeExpr {
     Array(Box<TypeExpr>),
     Set(Box<TypeExpr>), // `{T}`
     Optional(Box<TypeExpr>), // `T?`
-    /// Function / closure type: `fn(T1, T2) -> R` or `fn(T1, T2)` (unit return).
+    /// Function / closure type: `fun(T1, T2) -> R`, `fun(T1, T2) -> R!`, `fun(T1, T2) -> !`, or `fun(T1, T2)`.
     Fn {
         params: Vec<TypeExpr>,
         ret: Option<Box<TypeExpr>>,
+        fallible: bool,
     },
 }
 
@@ -144,8 +159,16 @@ pub enum Stmt {
     Break(Span),
     Continue(Span),
     Defer(Expr, Span),
+    Arena(Vec<Stmt>, Span),
     If {
         cond: Expr,
+        then_body: Vec<Stmt>,
+        else_body: Option<Vec<Stmt>>,
+        span: Span,
+    },
+    IfLet {
+        name: String,
+        expr: Expr,
         then_body: Vec<Stmt>,
         else_body: Option<Vec<Stmt>>,
         span: Span,
@@ -156,6 +179,7 @@ pub enum Stmt {
         span: Span,
     },
     ForIn {
+        key_var: Option<String>,
         var_name: String,
         iter: Expr,
         body: Vec<Stmt>,
@@ -169,6 +193,15 @@ pub enum AssignOp {
     Assign,
     PlusEq,
     MinusEq,
+    MulEq,
+    DivEq,
+    ModEq,
+    AmpEq,
+    PipeEq,
+    CaretEq,
+    ShlEq,
+    ShrEq,
+    UShrEq,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -248,9 +281,16 @@ pub enum Expr {
         arms: Vec<SwitchArm>,
         span: Span,
     },
+    If {
+        cond: Box<Expr>,
+        then_body: Vec<Stmt>,
+        else_body: Vec<Stmt>,
+        span: Span,
+    },
     Lambda {
         params: Vec<LambdaParam>,
         ret: Option<TypeExpr>,
+        ret_fallible: bool,
         body: Vec<Stmt>,
         is_expr: bool,
         span: Span,
@@ -281,6 +321,7 @@ pub struct CallArg {
 pub enum UnaryOp {
     Neg,
     Not,
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,6 +331,12 @@ pub enum BinOp {
     Mul,
     Div,
     Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    UShr,
     Eq,
     NotEq,
     Lt,
@@ -304,6 +351,7 @@ pub enum BinOp {
 #[derive(Debug, Clone, PartialEq)]
 pub enum OrRhs {
     Value(Box<Expr>),
+    Retry(Box<Expr>),
     Return(Option<Box<Expr>>),
     Fail(Box<Expr>),
     Break,
@@ -322,6 +370,9 @@ pub struct SwitchArm {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SwitchPattern {
     Variant(String),
+    Int(i64),
+    Str(String),
+    Bool(bool),
     Default,
 }
 
@@ -351,7 +402,8 @@ impl Expr {
             | Expr::Lambda { span: s, .. }
             | Expr::Or { span: s, .. }
             | Expr::Try { span: s, .. }
-            | Expr::Switch { span: s, .. } => *s,
+            | Expr::Switch { span: s, .. }
+            | Expr::If { span: s, .. } => *s,
         }
     }
 }
@@ -402,9 +454,33 @@ fn free_stmt(
             free_expr(e, scopes, free, seen);
         }
         Stmt::Return(None, _) | Stmt::Break(_) | Stmt::Continue(_) => {}
+        Stmt::Arena(body, _) => {
+            scopes.push(std::collections::HashSet::new());
+            for st in body {
+                free_stmt(st, scopes, free, seen);
+            }
+            scopes.pop();
+        }
         Stmt::If { cond, then_body, else_body, .. } => {
             free_expr(cond, scopes, free, seen);
             scopes.push(std::collections::HashSet::new());
+            for st in then_body {
+                free_stmt(st, scopes, free, seen);
+            }
+            scopes.pop();
+            if let Some(eb) = else_body {
+                scopes.push(std::collections::HashSet::new());
+                for st in eb {
+                    free_stmt(st, scopes, free, seen);
+                }
+                scopes.pop();
+            }
+        }
+        Stmt::IfLet { name, expr, then_body, else_body, .. } => {
+            free_expr(expr, scopes, free, seen);
+            let mut inner = std::collections::HashSet::new();
+            inner.insert(name.clone());
+            scopes.push(inner);
             for st in then_body {
                 free_stmt(st, scopes, free, seen);
             }
@@ -425,9 +501,12 @@ fn free_stmt(
             }
             scopes.pop();
         }
-        Stmt::ForIn { var_name, iter, body, .. } => {
+        Stmt::ForIn { key_var, var_name, iter, body, .. } => {
             free_expr(iter, scopes, free, seen);
             let mut inner = std::collections::HashSet::new();
+            if let Some(kv) = key_var {
+                inner.insert(kv.clone());
+            }
             inner.insert(var_name.clone());
             scopes.push(inner);
             for st in body {
@@ -509,7 +588,7 @@ fn free_expr(
         Expr::Or { lhs, rhs, .. } => {
             free_expr(lhs, scopes, free, seen);
             match rhs {
-                OrRhs::Value(v) | OrRhs::Fail(v) => free_expr(v, scopes, free, seen),
+                OrRhs::Value(v) | OrRhs::Retry(v) | OrRhs::Fail(v) => free_expr(v, scopes, free, seen),
                 OrRhs::Return(Some(v)) => free_expr(v, scopes, free, seen),
                 OrRhs::Return(None) | OrRhs::Break | OrRhs::Continue => {}
                 OrRhs::Block(body) => {
@@ -535,6 +614,19 @@ fn free_expr(
             for a in arms {
                 free_expr(&a.body, scopes, free, seen);
             }
+        }
+        Expr::If { cond, then_body, else_body, .. } => {
+            free_expr(cond, scopes, free, seen);
+            scopes.push(std::collections::HashSet::new());
+            for st in then_body {
+                free_stmt(st, scopes, free, seen);
+            }
+            scopes.pop();
+            scopes.push(std::collections::HashSet::new());
+            for st in else_body {
+                free_stmt(st, scopes, free, seen);
+            }
+            scopes.pop();
         }
         Expr::Lambda { params, body, .. } => {
             let inner: std::collections::HashSet<String> =

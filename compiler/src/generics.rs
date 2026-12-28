@@ -1,4 +1,4 @@
-//! Zero-cost monomorphization pass for user-defined generic functions (`fn f<T: Trait>(...)`).
+//! Zero-cost monomorphization pass for user-defined generic functions (`fun f<T: Trait>(...)`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -14,10 +14,11 @@ fn mangle_type_expr(te: &TypeExpr) -> String {
         TypeExpr::Array(inner) => format!("arr_{}", mangle_type_expr(inner)),
         TypeExpr::Set(inner) => format!("set_{}", mangle_type_expr(inner)),
         TypeExpr::Optional(inner) => format!("opt_{}", mangle_type_expr(inner)),
-        TypeExpr::Fn { params, ret } => {
+        TypeExpr::Fn { params, ret, fallible } => {
             let ps: Vec<String> = params.iter().map(mangle_type_expr).collect();
             let r = ret.as_ref().map(|r| mangle_type_expr(r)).unwrap_or_else(|| "unit".into());
-            format!("fn_{}_ret_{}", ps.join("_"), r)
+            let suf = if *fallible { "_err" } else { "" };
+            format!("fn_{}_ret_{}{}", ps.join("_"), r, suf)
         }
     }
 }
@@ -34,9 +35,10 @@ fn subst_type_expr(te: &TypeExpr, map: &HashMap<String, TypeExpr>) -> TypeExpr {
         TypeExpr::Array(inner) => TypeExpr::Array(Box::new(subst_type_expr(inner, map))),
         TypeExpr::Set(inner) => TypeExpr::Set(Box::new(subst_type_expr(inner, map))),
         TypeExpr::Optional(inner) => TypeExpr::Optional(Box::new(subst_type_expr(inner, map))),
-        TypeExpr::Fn { params, ret } => TypeExpr::Fn {
+        TypeExpr::Fn { params, ret, fallible } => TypeExpr::Fn {
             params: params.iter().map(|p| subst_type_expr(p, map)).collect(),
             ret: ret.as_ref().map(|r| Box::new(subst_type_expr(r, map))),
+            fallible: *fallible,
         },
     }
 }
@@ -76,8 +78,24 @@ fn subst_stmt(s: &mut Stmt, map: &HashMap<String, TypeExpr>) {
                 }
             }
         }
+        Stmt::IfLet { expr, then_body, else_body, .. } => {
+            subst_expr(expr, map);
+            for st in then_body {
+                subst_stmt(st, map);
+            }
+            if let Some(eb) = else_body {
+                for st in eb {
+                    subst_stmt(st, map);
+                }
+            }
+        }
         Stmt::ForWhile { cond, body, .. } => {
             subst_expr(cond, map);
+            for st in body {
+                subst_stmt(st, map);
+            }
+        }
+        Stmt::Arena(body, _) => {
             for st in body {
                 subst_stmt(st, map);
             }
@@ -137,7 +155,7 @@ fn subst_expr(e: &mut Expr, map: &HashMap<String, TypeExpr>) {
             subst_expr(start, map);
             subst_expr(end, map);
         }
-        Expr::Unary { expr, .. } => subst_expr(expr, map),
+        Expr::Unary { expr, .. } | Expr::Try { expr, .. } => subst_expr(expr, map),
         Expr::Binary { lhs, rhs, .. } => {
             subst_expr(lhs, map);
             subst_expr(rhs, map);
@@ -164,7 +182,7 @@ fn subst_expr(e: &mut Expr, map: &HashMap<String, TypeExpr>) {
         Expr::Or { lhs, rhs, .. } => {
             subst_expr(lhs, map);
             match rhs {
-                OrRhs::Value(v) | OrRhs::Fail(v) => subst_expr(v, map),
+                OrRhs::Value(v) | OrRhs::Retry(v) | OrRhs::Fail(v) => subst_expr(v, map),
                 OrRhs::Return(Some(v)) => subst_expr(v, map),
                 OrRhs::Block(stmts) | OrRhs::ErrBlock { body: stmts, .. } => {
                     for s in stmts {
@@ -178,6 +196,15 @@ fn subst_expr(e: &mut Expr, map: &HashMap<String, TypeExpr>) {
             subst_expr(scrutinee, map);
             for arm in arms {
                 subst_expr(&mut arm.body, map);
+            }
+        }
+        Expr::If { cond, then_body, else_body, .. } => {
+            subst_expr(cond, map);
+            for s in then_body {
+                subst_stmt(s, map);
+            }
+            for s in else_body {
+                subst_stmt(s, map);
             }
         }
         _ => {}
@@ -243,6 +270,11 @@ pub fn monomorphize_program(prog: &mut Program) -> Result<(), String> {
         match item {
             Item::Fn(f) => rewrite_stmts(&mut f.body, &templates, &env, &mut generated, &mut pending)?,
             Item::Class(c) => {
+                for f in c.header_fields.iter_mut().chain(c.body_fields.iter_mut()) {
+                    if let Some(def) = &mut f.default {
+                        rewrite_expr(def, &templates, &env, &mut generated, &mut pending)?;
+                    }
+                }
                 for m in &mut c.methods {
                     rewrite_stmts(&mut m.body, &templates, &env, &mut generated, &mut pending)?;
                 }
@@ -252,7 +284,7 @@ pub fn monomorphize_program(prog: &mut Program) -> Result<(), String> {
                     rewrite_stmts(&mut m.body, &templates, &env, &mut generated, &mut pending)?;
                 }
             }
-            Item::Enum(_) | Item::Trait(_) => {}
+            Item::Enum(_) | Item::Trait(_) | Item::ExternFn(_) => {}
         }
     }
 
@@ -295,8 +327,18 @@ fn rewrite_stmts(
                     rewrite_stmts(eb, templates, env, generated, pending)?;
                 }
             }
+            Stmt::IfLet { expr, then_body, else_body, .. } => {
+                rewrite_expr(expr, templates, env, generated, pending)?;
+                rewrite_stmts(then_body, templates, env, generated, pending)?;
+                if let Some(eb) = else_body {
+                    rewrite_stmts(eb, templates, env, generated, pending)?;
+                }
+            }
             Stmt::ForWhile { cond, body, .. } => {
                 rewrite_expr(cond, templates, env, generated, pending)?;
+                rewrite_stmts(body, templates, env, generated, pending)?;
+            }
+            Stmt::Arena(body, _) => {
                 rewrite_stmts(body, templates, env, generated, pending)?;
             }
             Stmt::ForIn { iter, body, .. } => {
@@ -324,6 +366,16 @@ fn rewrite_expr(
             if !type_args.is_empty() {
                 if let Expr::Ident(name, span) = callee.as_ref() {
                     if let Some(tpl) = templates.get(name) {
+                        if tpl.type_params.len() != type_args.len() {
+                            return Err(format!(
+                                "{}:{}: generic function '{}' expects {} type argument(s), got {}",
+                                span.line,
+                                span.col,
+                                name,
+                                tpl.type_params.len(),
+                                type_args.len()
+                            ));
+                        }
                         if tpl.type_params.len() == type_args.len() {
                             // Trait bounds are checked statically at the instantiation site
                             // (zero-cost: the bound only constrains which type arguments are
@@ -424,7 +476,9 @@ fn rewrite_expr(
             rewrite_expr(start, templates, env, generated, pending)?;
             rewrite_expr(end, templates, env, generated, pending)?;
         }
-        Expr::Unary { expr, .. } => rewrite_expr(expr, templates, env, generated, pending)?,
+        Expr::Unary { expr, .. } | Expr::Try { expr, .. } => {
+            rewrite_expr(expr, templates, env, generated, pending)?
+        }
         Expr::Binary { lhs, rhs, .. } => {
             rewrite_expr(lhs, templates, env, generated, pending)?;
             rewrite_expr(rhs, templates, env, generated, pending)?;
@@ -439,7 +493,7 @@ fn rewrite_expr(
         Expr::Or { lhs, rhs, .. } => {
             rewrite_expr(lhs, templates, env, generated, pending)?;
             match rhs {
-                OrRhs::Value(v) | OrRhs::Fail(v) => {
+                OrRhs::Value(v) | OrRhs::Retry(v) | OrRhs::Fail(v) => {
                     rewrite_expr(v, templates, env, generated, pending)?
                 }
                 OrRhs::Return(Some(v)) => rewrite_expr(v, templates, env, generated, pending)?,
@@ -454,6 +508,11 @@ fn rewrite_expr(
             for arm in arms {
                 rewrite_expr(&mut arm.body, templates, env, generated, pending)?;
             }
+        }
+        Expr::If { cond, then_body, else_body, .. } => {
+            rewrite_expr(cond, templates, env, generated, pending)?;
+            rewrite_stmts(then_body, templates, env, generated, pending)?;
+            rewrite_stmts(else_body, templates, env, generated, pending)?;
         }
         _ => {}
     }

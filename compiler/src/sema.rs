@@ -34,7 +34,7 @@ pub enum Ty {
     Chan(Box<Ty>),
     Optional(Box<Ty>),
     Fallible(Box<Ty>),
-    /// First-class function/closure: `fn(params...) -> ret`.
+    /// First-class function/closure: `fun(params...) -> ret`.
     Fn(Vec<Ty>, Box<Ty>),
     Unknown,
 }
@@ -56,17 +56,24 @@ impl Ty {
             TypeExpr::Set(inner) => {
                 Ty::Set(Box::new(Ty::from_type_expr(inner, enums, classes, traits)))
             }
-            TypeExpr::Fn { params, ret } => Ty::Fn(
-                params
-                    .iter()
-                    .map(|p| Ty::from_type_expr(p, enums, classes, traits))
-                    .collect(),
-                Box::new(
-                    ret.as_ref()
-                        .map(|r| Ty::from_type_expr(r, enums, classes, traits))
-                        .unwrap_or(Ty::Unit),
-                ),
-            ),
+            TypeExpr::Fn { params, ret, fallible } => {
+                let inner = ret
+                    .as_ref()
+                    .map(|r| Ty::from_type_expr(r, enums, classes, traits))
+                    .unwrap_or(Ty::Unit);
+                let ret_ty = if *fallible {
+                    Ty::Fallible(Box::new(inner))
+                } else {
+                    inner
+                };
+                Ty::Fn(
+                    params
+                        .iter()
+                        .map(|p| Ty::from_type_expr(p, enums, classes, traits))
+                        .collect(),
+                    Box::new(ret_ty),
+                )
+            }
             TypeExpr::Named(name, args) => match name.as_str() {
                 "int" => Ty::Int,
                 "float" => Ty::Float,
@@ -126,6 +133,9 @@ pub struct Checker {
     /// Nesting depth of loops in the current function (for `break`/`continue` checks).
     loop_depth: usize,
     inferred_lambda_ret: Option<Ty>,
+    /// Expected parameter type for an untyped lambda checked directly by a builtin
+    /// (e.g. `fs.forEachLine(path, line => ...)` expects `str`).
+    expected_lambda_param: Option<Ty>,
     /// Test-only heap inspection builtins (`gc.live`, `gc.sweep`). Never set for user code.
     pub allow_internal_builtins: bool,
     /// Scope depths at which enclosing lambda bodies start (outer vars are captured by value).
@@ -153,6 +163,7 @@ impl Checker {
             iterated_collections: Vec::new(),
             loop_depth: 0,
             inferred_lambda_ret: None,
+            expected_lambda_param: None,
             allow_internal_builtins: false,
             lambda_bases: Vec::new(),
         }
@@ -176,6 +187,9 @@ impl Checker {
                 Item::Impl(_) => {}
                 Item::Fn(f) => {
                     self.fns.insert(f.name.clone(), (f.params.clone(), f.ret.clone()));
+                }
+                Item::ExternFn(ef) => {
+                    self.fns.insert(ef.name.clone(), (ef.params.clone(), ef.ret.clone()));
                 }
             }
         }
@@ -348,7 +362,7 @@ impl Checker {
                     self.current_class = None;
                     self.check_fn(f, None);
                 }
-                Item::Enum(_) | Item::Trait(_) => {}
+                Item::Enum(_) | Item::Trait(_) | Item::ExternFn(_) => {}
             }
         }
 
@@ -390,7 +404,7 @@ impl Checker {
                         self.err(
                             m.span,
                             format!(
-                                "method '{}' in '{trait_name}' for '{class_name}' has mismatched 'var fn' modifier",
+                                "method '{}' in '{trait_name}' for '{class_name}' has mismatched 'var fun' modifier",
                                 req.name
                             ),
                         );
@@ -466,7 +480,7 @@ impl Checker {
                     );
                 }
             }
-            Ty::Array(inner) | Ty::Optional(inner) | Ty::Fallible(inner) | Ty::Chan(inner) => {
+            Ty::Array(inner) | Ty::Optional(inner) | Ty::Fallible(inner) => {
                 self.validate_ty(inner, span);
             }
             Ty::Map(k, v) => {
@@ -480,15 +494,40 @@ impl Checker {
                 }
                 if !matches!(
                     v.as_ref(),
-                    Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Enum(_) | Ty::Path | Ty::Unknown
+                    Ty::Int
+                        | Ty::Float
+                        | Ty::Bool
+                        | Ty::Str
+                        | Ty::Enum(_)
+                        | Ty::Path
+                        | Ty::Class(_)
+                        | Ty::Unknown
                 ) {
                     self.err(
                         span,
                         format!(
-                            "unsupported Map value type: {v:?} (allowed: int, float, bool, str, enum)"
+                            "unsupported Map value type: {v:?} (allowed: int, float, bool, str, enum, class)"
                         ),
                     );
                 }
+            }
+            Ty::Chan(inner) => {
+                self.validate_ty(inner, span);
+                if matches!(
+                    inner.as_ref(),
+                    Ty::Optional(_) | Ty::Fn(_, _) | Ty::Trait(_) | Ty::Array(_) | Ty::Set(_) | Ty::Map(_, _) | Ty::Chan(_) | Ty::File
+                ) {
+                    self.err(
+                        span,
+                        format!("unsupported Channel element type: {inner:?} (allowed: int, float, bool, str, enum, Path, sendable class)"),
+                    );
+                }
+            }
+            Ty::Fn(params, ret) => {
+                for p in params {
+                    self.validate_ty(p, span);
+                }
+                self.validate_ty(ret, span);
             }
             _ => {}
         }
@@ -546,6 +585,49 @@ impl Checker {
             }
         }
         let _ = ret;
+    }
+
+    fn did_you_mean<'a>(
+        target: &str,
+        candidates: impl IntoIterator<Item = &'a str>,
+    ) -> Option<&'a str> {
+        let max_dist = if target.len() <= 3 { 1 } else { 2 };
+        let mut best: Option<(&'a str, usize)> = None;
+        for c in candidates {
+            if c == target || c.is_empty() {
+                continue;
+            }
+            let d = Self::edit_distance(target, c);
+            if d <= max_dist && best.is_none_or(|(_, bd)| d < bd) {
+                best = Some((c, d));
+            }
+        }
+        best.map(|(s, _)| s)
+    }
+
+    fn edit_distance(a: &str, b: &str) -> usize {
+        let ab: Vec<char> = a.chars().collect();
+        let bb: Vec<char> = b.chars().collect();
+        let (m, n) = (ab.len(), bb.len());
+        if m == 0 {
+            return n;
+        }
+        if n == 0 {
+            return m;
+        }
+        let mut prev: Vec<usize> = (0..=n).collect();
+        let mut cur = vec![0usize; n + 1];
+        for i in 1..=m {
+            cur[0] = i;
+            for j in 1..=n {
+                let cost = usize::from(ab[i - 1] != bb[j - 1]);
+                cur[j] = (prev[j] + 1)
+                    .min(cur[j - 1] + 1)
+                    .min(prev[j - 1] + cost);
+            }
+            std::mem::swap(&mut prev, &mut cur);
+        }
+        prev[n]
     }
 
     fn err(&mut self, span: Span, msg: impl Into<String>) {
@@ -660,11 +742,48 @@ impl Checker {
             Stmt::Assign { target, value, span, op } => {
                 let target_ty = self.check_assign_target(target, *span);
                 let val_ty = self.check_expr(value);
-                if matches!(op, AssignOp::Assign) && !self.ty_compatible(&target_ty, &val_ty) {
-                    self.err(
-                        *span,
-                        format!("assignment type mismatch: expected {target_ty:?}, got {val_ty:?}"),
-                    );
+                match op {
+                    AssignOp::Assign => {
+                        if !self.ty_compatible(&target_ty, &val_ty) {
+                            self.err(
+                                *span,
+                                format!("assignment type mismatch: expected {target_ty:?}, got {val_ty:?}"),
+                            );
+                        }
+                    }
+                    AssignOp::PlusEq => {
+                        let ok = (target_ty == Ty::Str && val_ty == Ty::Str)
+                            || (matches!(target_ty, Ty::Int | Ty::Float) && self.ty_compatible(&target_ty, &val_ty))
+                            || target_ty == Ty::Unknown
+                            || val_ty == Ty::Unknown;
+                        if !ok {
+                            self.err(
+                                *span,
+                                format!("cannot apply '+=' to {target_ty:?} and {val_ty:?}"),
+                            );
+                        }
+                    }
+                    AssignOp::MinusEq | AssignOp::MulEq | AssignOp::DivEq | AssignOp::ModEq => {
+                        let ok = (matches!(target_ty, Ty::Int | Ty::Float) && self.ty_compatible(&target_ty, &val_ty))
+                            || target_ty == Ty::Unknown
+                            || val_ty == Ty::Unknown;
+                        if !ok {
+                            self.err(
+                                *span,
+                                format!("compound assignment type mismatch: {target_ty:?} and {val_ty:?}"),
+                            );
+                        }
+                    }
+                    AssignOp::AmpEq | AssignOp::PipeEq | AssignOp::CaretEq
+                    | AssignOp::ShlEq | AssignOp::ShrEq | AssignOp::UShrEq => {
+                        let ok = (matches!(target_ty, Ty::Int | Ty::Unknown) && matches!(val_ty, Ty::Int | Ty::Unknown));
+                        if !ok {
+                            self.err(
+                                *span,
+                                format!("bitwise assignment expects int operands, got {target_ty:?} and {val_ty:?}"),
+                            );
+                        }
+                    }
                 }
             }
             Stmt::Return(expr, span) => {
@@ -695,7 +814,10 @@ impl Checker {
                 if !self.current_ret_fallible {
                     self.err(*span, "'fail' is only allowed in functions returning '!' or 'T!'");
                 }
-                self.check_expr(expr);
+                let mt = self.check_expr(expr);
+                if !self.ty_compatible(&Ty::Str, &mt) {
+                    self.err(*span, format!("'fail' expects str message, got {mt:?}"));
+                }
             }
             Stmt::Break(span) | Stmt::Continue(span) => {
                 if self.loop_depth == 0 {
@@ -705,9 +827,43 @@ impl Checker {
             Stmt::Defer(e, _) => {
                 self.check_expr(e);
             }
+            Stmt::Arena(body, _) => {
+                self.push_scope();
+                for s in body {
+                    self.check_stmt(s);
+                }
+                self.pop_scope();
+            }
             Stmt::If { cond, then_body, else_body, .. } => {
                 self.check_expr(cond);
                 self.push_scope();
+                for s in then_body {
+                    self.check_stmt(s);
+                }
+                self.pop_scope();
+                if let Some(eb) = else_body {
+                    self.push_scope();
+                    for s in eb {
+                        self.check_stmt(s);
+                    }
+                    self.pop_scope();
+                }
+            }
+            Stmt::IfLet { name, expr, then_body, else_body, span } => {
+                let expr_ty = self.check_expr(expr);
+                let inner_ty = match expr_ty {
+                    Ty::Optional(inner) => *inner,
+                    Ty::Unknown => Ty::Unknown,
+                    other => {
+                        self.err(
+                            *span,
+                            format!("'if let' expects an optional value (T?), got {other:?}"),
+                        );
+                        Ty::Unknown
+                    }
+                };
+                self.push_scope();
+                self.define(name.clone(), inner_ty, false);
                 for s in then_body {
                     self.check_stmt(s);
                 }
@@ -730,13 +886,36 @@ impl Checker {
                 self.loop_depth -= 1;
                 self.pop_scope();
             }
-            Stmt::ForIn { var_name, iter, body, .. } => {
+            Stmt::ForIn { key_var, var_name, iter, body, span } => {
                 let iter_ty = self.check_expr(iter);
-                let elem_ty = match iter_ty {
-                    Ty::Array(inner) => *inner,
-                    Ty::Set(inner) => *inner,
-                    Ty::Map(k, _) => *k,
-                    _ => Ty::Int,
+                let (k_ty_opt, elem_ty) = if let Some(_) = key_var {
+                    match iter_ty {
+                        Ty::Array(inner) => (Some(Ty::Int), *inner),
+                        Ty::Map(k, v) => (Some(*k), *v),
+                        Ty::Unknown => (Some(Ty::Unknown), Ty::Unknown),
+                        other => {
+                            self.err(
+                                *span,
+                                format!("two-variable 'for k, v in ...' requires an array or Map, got {other:?}"),
+                            );
+                            (Some(Ty::Unknown), Ty::Unknown)
+                        }
+                    }
+                } else {
+                    let elem = match iter_ty {
+                        Ty::Array(inner) => *inner,
+                        Ty::Set(inner) => *inner,
+                        Ty::Map(k, _) => *k,
+                        Ty::Unknown => Ty::Unknown,
+                        other => {
+                            self.err(
+                                *span,
+                                format!("cannot iterate over value of type {other:?} (expected Array, Set, Map, or range)"),
+                            );
+                            Ty::Unknown
+                        }
+                    };
+                    (None, elem)
                 };
                 let pushed_col = if let Expr::Ident(name, _) = iter {
                     self.iterated_collections.push(name.clone());
@@ -745,6 +924,9 @@ impl Checker {
                     false
                 };
                 self.push_scope();
+                if let (Some(kv), Some(kt)) = (key_var, k_ty_opt) {
+                    self.define(kv.clone(), kt, false);
+                }
                 self.define(var_name.clone(), elem_ty, false);
                 self.loop_depth += 1;
                 for s in body {
@@ -788,7 +970,7 @@ impl Checker {
                         if !self.current_fn_is_var {
                             self.err(
                                 span,
-                                format!("cannot mutate field '{name}' in non-'var fn' method"),
+                                format!("cannot mutate field '{name}' in non-'var fun' method"),
                             );
                         }
                         if !is_var {
@@ -808,7 +990,7 @@ impl Checker {
                     if name == "self" && !self.current_fn_is_var {
                         self.err(
                             span,
-                            format!("cannot mutate field '{field}' in non-'var fn' method"),
+                            format!("cannot mutate field '{field}' in non-'var fun' method"),
                         );
                     } else if let Some(info) = self.lookup(name) {
                         if !info.is_var {
@@ -902,6 +1084,8 @@ impl Checker {
                         name.as_str(),
                         "print"
                             | "println"
+                            | "eprint"
+                            | "assert"
                             | "parseInt"
                             | "parseFloat"
                             | "int"
@@ -918,6 +1102,11 @@ impl Checker {
                             | "fs"
                             | "io"
                             | "sys"
+                            | "math"
+                            | "time"
+                            | "rand"
+                            | "path"
+                            | "ffi"
                             | "Map"
                             | "Channel"
                             | "self"
@@ -926,17 +1115,41 @@ impl Checker {
                 {
                     Ty::Unknown
                 } else {
-                    self.err(*span, format!("undefined identifier '{name}'"));
+                    let mut cands: Vec<&str> = Vec::new();
+                    for scope in self.scopes.iter().rev() {
+                        for k in scope.keys() {
+                            cands.push(k.as_str());
+                        }
+                    }
+                    for k in self.fns.keys() {
+                        cands.push(k.as_str());
+                    }
+                    for k in self.classes.keys() {
+                        cands.push(k.as_str());
+                    }
+                    for k in self.enums.keys() {
+                        cands.push(k.as_str());
+                    }
+                    for k in self.traits.keys() {
+                        cands.push(k.as_str());
+                    }
+                    if let Some(sug) = Self::did_you_mean(name, cands) {
+                        self.err(*span, format!("undefined identifier '{name}' (did you mean '{sug}'?)"));
+                    } else {
+                        self.err(*span, format!("undefined identifier '{name}'"));
+                    }
                     Ty::Unknown
                 }
             }
             Expr::EnumShorthand(_, _) => Ty::Unknown,
-            Expr::Array(elems, _) => {
+            Expr::Array(elems, span) => {
                 let mut elem_ty = Ty::Unknown;
                 for e in elems {
                     let t = self.check_expr(e);
                     if elem_ty == Ty::Unknown {
                         elem_ty = t;
+                    } else if !self.ty_compatible(&elem_ty, &t) && !self.ty_compatible(&t, &elem_ty) {
+                        self.err(*span, format!("array element type mismatch: {elem_ty:?} and {t:?}"));
                     }
                 }
                 Ty::Array(Box::new(elem_ty))
@@ -1086,9 +1299,193 @@ impl Checker {
                 Ty::Unknown
             }
             Expr::Call { callee, type_args, args, span, .. } => {
-                // Inline collection lambdas: `.filter(x => ...)`, `.map(x => ...)`, `.forEach(x => ...)`.
+                // Inline collection lambdas: `.filter/.map/.forEach/.any/.all/.find/.count/.reduce`.
                 if let Expr::Field { object, field, .. } = callee.as_ref() {
-                    if matches!(field.as_str(), "filter" | "map" | "forEach")
+                    if (field == "sort" || field == "sorted")
+                        && args.len() == 1
+                        && matches!(&args[0].value, Expr::Lambda { .. })
+                    {
+                        let obj_ty = self.check_expr(object);
+                        let elem_ty = match &obj_ty {
+                            Ty::Array(inner) => (**inner).clone(),
+                            Ty::Unknown => Ty::Unknown,
+                            other => {
+                                self.err(
+                                    *span,
+                                    format!("'.{field}' expects an array receiver, got {other:?}"),
+                                );
+                                Ty::Unknown
+                            }
+                        };
+                        if let Expr::Lambda { params, ret, body, is_expr, span: lspan, .. } = &args[0].value {
+                            if params.len() != 2 {
+                                self.err(
+                                    *lspan,
+                                    format!("'.{field}' comparator must take exactly 2 parameters, got {}", params.len()),
+                                );
+                            }
+                            let p0_ty = params
+                                .first()
+                                .and_then(|p| p.ty.as_ref())
+                                .map(|te| Ty::from_type_expr(te, &self.enum_names, &self.class_names, &self.trait_names))
+                                .unwrap_or_else(|| elem_ty.clone());
+                            let p1_ty = params
+                                .get(1)
+                                .and_then(|p| p.ty.as_ref())
+                                .map(|te| Ty::from_type_expr(te, &self.enum_names, &self.class_names, &self.trait_names))
+                                .unwrap_or_else(|| elem_ty.clone());
+                            let prev_ret_fallible = self.current_ret_fallible;
+                            let prev_ret_ty = self.current_ret_ty.clone();
+                            let prev_inferred = self.inferred_lambda_ret.take();
+                            let prev_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+                            let explicit_ret = ret.as_ref().map(|rt| {
+                                Ty::from_type_expr(rt, &self.enum_names, &self.class_names, &self.trait_names)
+                            });
+                            self.current_ret_fallible = false;
+                            self.current_ret_ty = explicit_ret.clone().unwrap_or(Ty::Int);
+                            self.push_scope();
+                            if let Some(p) = params.first() {
+                                self.define(p.name.clone(), p0_ty, false);
+                            }
+                            if let Some(p) = params.get(1) {
+                                self.define(p.name.clone(), p1_ty, false);
+                            }
+                            let mut expr_res = Ty::Int;
+                            for (i, s) in body.iter().enumerate() {
+                                if *is_expr && i + 1 == body.len() {
+                                    if let Stmt::Expr(e, _) = s {
+                                        expr_res = self.check_expr(e);
+                                        continue;
+                                    }
+                                }
+                                self.check_stmt(s);
+                            }
+                            self.pop_scope();
+                            self.loop_depth = prev_loop_depth;
+                            let inferred = self.inferred_lambda_ret.take();
+                            self.inferred_lambda_ret = prev_inferred;
+                            self.current_ret_fallible = prev_ret_fallible;
+                            self.current_ret_ty = prev_ret_ty;
+                            let r_ty = if *is_expr {
+                                expr_res
+                            } else if let Some(t) = explicit_ret {
+                                t
+                            } else {
+                                inferred.unwrap_or(Ty::Int)
+                            };
+                            if !self.ty_compatible(&Ty::Int, &r_ty) {
+                                self.err(
+                                    *lspan,
+                                    format!("'.{field}' comparator must return int, got {r_ty:?}"),
+                                );
+                            }
+                            return if field == "sorted" {
+                                Ty::Array(Box::new(elem_ty))
+                            } else {
+                                Ty::Unit
+                            };
+                        }
+                    }
+                    if field == "reduce"
+                        && args.len() == 2
+                        && matches!(&args[1].value, Expr::Lambda { .. })
+                    {
+                        let obj_ty = self.check_expr(object);
+                        let elem_ty = match &obj_ty {
+                            Ty::Array(inner) => (**inner).clone(),
+                            Ty::Unknown => Ty::Unknown,
+                            other => {
+                                self.err(
+                                    *span,
+                                    format!("'.reduce' expects an array receiver, got {other:?}"),
+                                );
+                                Ty::Unknown
+                            }
+                        };
+                        let init_ty = self.check_expr(&args[0].value);
+                        if let Expr::Lambda { params, ret, body, is_expr, span: lspan, .. } = &args[1].value {
+                            if params.len() != 2 {
+                                self.err(
+                                    *lspan,
+                                    format!("'.reduce' lambda must take exactly 2 parameters (acc, elem), got {}", params.len()),
+                                );
+                            }
+                            let acc_ty = if let Some(p) = params.first() {
+                                if let Some(te) = &p.ty {
+                                    Ty::from_type_expr(te, &self.enum_names, &self.class_names, &self.trait_names)
+                                } else {
+                                    init_ty.clone()
+                                }
+                            } else {
+                                init_ty.clone()
+                            };
+                            let el_ty = if let Some(p) = params.get(1) {
+                                if let Some(te) = &p.ty {
+                                    Ty::from_type_expr(te, &self.enum_names, &self.class_names, &self.trait_names)
+                                } else {
+                                    elem_ty.clone()
+                                }
+                            } else {
+                                elem_ty.clone()
+                            };
+                            let pushed_iter = if let Expr::Ident(name, _) = object.as_ref() {
+                                self.iterated_collections.push(name.clone());
+                                true
+                            } else {
+                                false
+                            };
+                            let prev_ret_fallible = self.current_ret_fallible;
+                            let prev_ret_ty = self.current_ret_ty.clone();
+                            let prev_inferred = self.inferred_lambda_ret.take();
+                            let prev_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+                            let explicit_ret = ret.as_ref().map(|rt| {
+                                Ty::from_type_expr(rt, &self.enum_names, &self.class_names, &self.trait_names)
+                            });
+                            self.current_ret_fallible = false;
+                            self.current_ret_ty = explicit_ret.clone().unwrap_or_else(|| init_ty.clone());
+                            self.push_scope();
+                            if let Some(p) = params.first() {
+                                self.define(p.name.clone(), acc_ty.clone(), false);
+                            }
+                            if let Some(p) = params.get(1) {
+                                self.define(p.name.clone(), el_ty, false);
+                            }
+                            let mut expr_res = init_ty.clone();
+                            for (i, s) in body.iter().enumerate() {
+                                if *is_expr && i + 1 == body.len() {
+                                    if let Stmt::Expr(e, _) = s {
+                                        expr_res = self.check_expr(e);
+                                        continue;
+                                    }
+                                }
+                                self.check_stmt(s);
+                            }
+                            self.pop_scope();
+                            self.loop_depth = prev_loop_depth;
+                            let inferred = self.inferred_lambda_ret.take();
+                            self.inferred_lambda_ret = prev_inferred;
+                            self.current_ret_fallible = prev_ret_fallible;
+                            self.current_ret_ty = prev_ret_ty;
+                            if pushed_iter {
+                                self.iterated_collections.pop();
+                            }
+                            let r_ty = if *is_expr {
+                                expr_res
+                            } else if let Some(t) = explicit_ret {
+                                t
+                            } else {
+                                inferred.unwrap_or(init_ty.clone())
+                            };
+                            if !self.ty_compatible(&init_ty, &r_ty) {
+                                self.err(
+                                    *lspan,
+                                    format!("'.reduce' lambda must return accumulator type {init_ty:?}, got {r_ty:?}"),
+                                );
+                            }
+                            return init_ty;
+                        }
+                    }
+                    if matches!(field.as_str(), "filter" | "map" | "parMap" | "forEach" | "any" | "all" | "find" | "count")
                         && args.len() == 1
                         && matches!(&args[0].value, Expr::Lambda { .. })
                     {
@@ -1110,8 +1507,49 @@ impl Checker {
                             body,
                             is_expr,
                             span: lspan,
+                            ..
                         } = &args[0].value
                         {
+                            if field == "parMap" {
+                                let mut vis = HashSet::new();
+                                if elem_ty != Ty::Unknown && !self.is_sendable(&elem_ty, &mut vis) {
+                                    self.err(
+                                        *span,
+                                        format!("'.parMap' element type must be sendable, got {elem_ty:?}"),
+                                    );
+                                }
+                                for name in crate::ast::lambda_free_vars(params, body) {
+                                    if let Some(info) = self.lookup(&name) {
+                                        if info.is_var {
+                                            self.err(
+                                                *lspan,
+                                                format!("cannot capture mutable 'var' variable '{name}' in '.parMap'"),
+                                            );
+                                            continue;
+                                        }
+                                        let mut v = HashSet::new();
+                                        if !self.is_sendable(&info.ty, &mut v) {
+                                            self.err(
+                                                *lspan,
+                                                format!("cannot capture non-sendable variable '{name}' of type {:?} in '.parMap'", info.ty),
+                                            );
+                                        }
+                                    } else if let Some(cls) = &self.current_class {
+                                        if self
+                                            .classes
+                                            .get(cls)
+                                            .map(|c| c.fields.contains_key(&name))
+                                            .unwrap_or(false)
+                                            && !self.class_is_sendable(cls)
+                                        {
+                                            self.err(
+                                                *lspan,
+                                                format!("cannot capture field '{name}' of non-sendable class '{cls}' in '.parMap'"),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                             if params.len() != 1 {
                                 self.err(
                                     *lspan,
@@ -1148,6 +1586,7 @@ impl Checker {
                             let prev_ret_fallible = self.current_ret_fallible;
                             let prev_ret_ty = self.current_ret_ty.clone();
                             let prev_inferred = self.inferred_lambda_ret.take();
+                            let prev_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
                             let explicit_ret = ret.as_ref().map(|rt| {
                                 Ty::from_type_expr(
                                     rt,
@@ -1159,7 +1598,7 @@ impl Checker {
                             self.current_ret_fallible = false;
                             self.current_ret_ty = match (&explicit_ret, field.as_str()) {
                                 (Some(t), _) => t.clone(),
-                                (None, "filter") => Ty::Bool,
+                                (None, "filter" | "any" | "all" | "find" | "count") => Ty::Bool,
                                 (None, "forEach") => Ty::Unit,
                                 (None, _) => Ty::Unknown,
                             };
@@ -1178,6 +1617,7 @@ impl Checker {
                                 self.check_stmt(s);
                             }
                             self.pop_scope();
+                            self.loop_depth = prev_loop_depth;
                             let inferred = self.inferred_lambda_ret.take();
                             self.inferred_lambda_ret = prev_inferred;
                             self.current_ret_fallible = prev_ret_fallible;
@@ -1202,15 +1642,93 @@ impl Checker {
                                     }
                                     Ty::Array(Box::new(elem_ty))
                                 }
+                                "any" | "all" => {
+                                    if !self.ty_compatible(&Ty::Bool, &r_ty) {
+                                        self.err(
+                                            *lspan,
+                                            format!("'.{field}' predicate must return bool, got {r_ty:?}"),
+                                        );
+                                    }
+                                    Ty::Bool
+                                }
+                                "count" => {
+                                    if !self.ty_compatible(&Ty::Bool, &r_ty) {
+                                        self.err(
+                                            *lspan,
+                                            format!("'.count' predicate must return bool, got {r_ty:?}"),
+                                        );
+                                    }
+                                    Ty::Int
+                                }
+                                "find" => {
+                                    if !self.ty_compatible(&Ty::Bool, &r_ty) {
+                                        self.err(
+                                            *lspan,
+                                            format!("'.find' predicate must return bool, got {r_ty:?}"),
+                                        );
+                                    }
+                                    Ty::Optional(Box::new(elem_ty))
+                                }
                                 "map" => Ty::Array(Box::new(r_ty)),
+                                "parMap" => {
+                                    if !matches!(
+                                        r_ty,
+                                        Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Enum(_) | Ty::Unknown
+                                    ) {
+                                        self.err(
+                                            *lspan,
+                                            format!("'.parMap' return type must be int, float, bool, str, or enum, got {r_ty:?}"),
+                                        );
+                                    }
+                                    Ty::Array(Box::new(r_ty))
+                                }
                                 _ => Ty::Unit,
                             };
+                        }
+                    }
+                }
+                // `fs.forEachLine(path, line => ...)`: the lambda parameter type is
+                // known from the builtin signature (`str`), so it may be omitted.
+                if let Expr::Field { object, field, .. } = callee.as_ref() {
+                    if field == "forEachLine" {
+                        if let Expr::Ident(mod_name, _) = object.as_ref() {
+                            if mod_name == "fs" && self.lookup("fs").is_none() && args.len() == 2 {
+                                let path_ty = self.check_expr(&args[0].value);
+                                if !matches!(path_ty, Ty::Str | Ty::Path | Ty::Unknown) {
+                                    self.err(
+                                        *span,
+                                        format!("'fs.forEachLine' argument 1 must be str or Path, got {path_ty:?}"),
+                                    );
+                                }
+                                let prev_expected = self.expected_lambda_param.take();
+                                self.expected_lambda_param = Some(Ty::Str);
+                                self.check_expr(&args[1].value);
+                                self.expected_lambda_param = prev_expected;
+                                match &args[1].value {
+                                    Expr::Lambda { params, span: lspan, .. } => {
+                                        if params.len() != 1 {
+                                            self.err(
+                                                *lspan,
+                                                format!("'fs.forEachLine' lambda must take exactly 1 parameter, got {}", params.len()),
+                                            );
+                                        }
+                                    }
+                                    _ => {
+                                        self.err(
+                                            *span,
+                                            "'fs.forEachLine' expects a lambda callback, e.g. fs.forEachLine(path, line => { ... })",
+                                        );
+                                    }
+                                }
+                                return Ty::Fallible(Box::new(Ty::Unit));
+                            }
                         }
                     }
                 }
                 let arg_tys: Vec<Ty> = args.iter().map(|a| self.check_expr(&a.value)).collect();
                 if let Expr::Field { object, field, .. } = callee.as_ref() {
                     if let Expr::Ident(mod_name, _) = object.as_ref() {
+                        if self.lookup(mod_name).is_none() {
                         if mod_name == "json" && field == "write" {
                             if args.len() >= 2 {
                                 return Ty::Fallible(Box::new(Ty::Unit));
@@ -1234,26 +1752,445 @@ impl Checker {
                             }
                             return Ty::Fallible(Box::new(Ty::Array(Box::new(Ty::Unknown))));
                         }
-                        if mod_name == "fs" && field == "read" {
-                            return Ty::Fallible(Box::new(Ty::Str));
+                        if mod_name == "fs" {
+                            let check_arity = |this: &mut Self, n: usize| {
+                                if args.len() != n {
+                                    this.err(*span, format!("'fs.{field}' expects {n} argument(s), got {}", args.len()));
+                                }
+                            };
+                            let check_path = |this: &mut Self, i: usize| {
+                                if let Some(t) = arg_tys.get(i) {
+                                    if !matches!(t, Ty::Str | Ty::Path | Ty::Unknown) {
+                                        this.err(*span, format!("'fs.{field}' argument {} must be str or Path, got {t:?}", i + 1));
+                                    }
+                                }
+                            };
+                            let check_str = |this: &mut Self, i: usize| {
+                                if let Some(t) = arg_tys.get(i) {
+                                    if !this.ty_compatible(&Ty::Str, t) {
+                                        this.err(*span, format!("'fs.{field}' argument {} must be str, got {t:?}", i + 1));
+                                    }
+                                }
+                            };
+                            return match field.as_str() {
+                                "read" => { check_arity(self, 1); check_path(self, 0); Ty::Fallible(Box::new(Ty::Str)) }
+                                "readBytes" => { check_arity(self, 1); check_path(self, 0); Ty::Fallible(Box::new(Ty::Array(Box::new(Ty::Int)))) }
+                                "readRaw" => { check_arity(self, 1); check_path(self, 0); Ty::Fallible(Box::new(Ty::Str)) }
+                                "writeBytes" | "writeInts" => {
+                                    check_arity(self, 2);
+                                    check_path(self, 0);
+                                    if let Some(t) = arg_tys.get(1) {
+                                        if !self.ty_compatible(&Ty::Array(Box::new(Ty::Int)), t) {
+                                            self.err(*span, format!("'fs.{field}' argument 2 must be [int], got {t:?}"));
+                                        }
+                                    }
+                                    Ty::Fallible(Box::new(Ty::Unit))
+                                }
+                                "write" | "append" => { check_arity(self, 2); check_path(self, 0); check_str(self, 1); Ty::Fallible(Box::new(Ty::Unit)) }
+                                "copy" | "rename" => { check_arity(self, 2); check_path(self, 0); check_path(self, 1); Ty::Fallible(Box::new(Ty::Unit)) }
+                                "remove" | "removeAll" | "mkdir" => { check_arity(self, 1); check_path(self, 0); Ty::Fallible(Box::new(Ty::Unit)) }
+                                "exists" | "isDir" | "isFile" => { check_arity(self, 1); check_path(self, 0); Ty::Bool }
+                                "forEachLine" => {
+                                    check_arity(self, 2);
+                                    check_path(self, 0);
+                                    if let Expr::Lambda { params, .. } = &args[1].value {
+                                        for (pi, p) in params.iter().enumerate() {
+                                            if let Some(te) = &p.ty {
+                                                let t = Ty::from_type_expr(te, &self.enum_names, &self.class_names, &self.trait_names);
+                                                if t != Ty::Str {
+                                                    self.err(*span, format!("'fs.forEachLine' argument {} must be str, got {t:?}", pi + 1));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Ty::Fallible(Box::new(Ty::Unit))
+                                }
+                                "size" => { check_arity(self, 1); check_path(self, 0); Ty::Fallible(Box::new(Ty::Int)) }
+                                "listDir" => { check_arity(self, 1); check_path(self, 0); Ty::Fallible(Box::new(Ty::Array(Box::new(Ty::Str)))) }
+                                "lines" => { check_arity(self, 1); check_path(self, 0); Ty::Array(Box::new(Ty::Str)) }
+                                _ => {
+                                    self.err(*span, format!("unknown fs function '{field}'"));
+                                    Ty::Unknown
+                                }
+                            };
                         }
-                        if mod_name == "fs" && field == "write" {
-                            return Ty::Fallible(Box::new(Ty::Unit));
+                        if mod_name == "sys" {
+                            return match field.as_str() {
+                                "args" => {
+                                    if !args.is_empty() {
+                                        self.err(*span, format!("'sys.args' expects 0 arguments, got {}", args.len()));
+                                    }
+                                    Ty::Array(Box::new(Ty::Str))
+                                }
+                                "env" => {
+                                    if args.len() != 1 {
+                                        self.err(*span, format!("'sys.env' expects 1 argument, got {}", args.len()));
+                                    } else if !self.ty_compatible(&Ty::Str, &arg_tys[0]) {
+                                        self.err(*span, format!("'sys.env' argument must be str, got {:?}", arg_tys[0]));
+                                    }
+                                    Ty::Optional(Box::new(Ty::Str))
+                                }
+                                "exit" => {
+                                    if args.len() != 1 {
+                                        self.err(*span, format!("'sys.exit' expects 1 argument, got {}", args.len()));
+                                    } else if !self.ty_compatible(&Ty::Int, &arg_tys[0]) {
+                                        self.err(*span, format!("'sys.exit' argument must be int, got {:?}", arg_tys[0]));
+                                    }
+                                    Ty::Unit
+                                }
+                                "cwd" => {
+                                    if !args.is_empty() {
+                                        self.err(*span, format!("'sys.cwd' expects 0 arguments, got {}", args.len()));
+                                    }
+                                    Ty::Fallible(Box::new(Ty::Str))
+                                }
+                                "chdir" => {
+                                    if args.len() != 1 {
+                                        self.err(*span, format!("'sys.chdir' expects 1 argument, got {}", args.len()));
+                                    } else if !matches!(arg_tys[0], Ty::Str | Ty::Path | Ty::Unknown) {
+                                        self.err(*span, format!("'sys.chdir' argument must be str or Path, got {:?}", arg_tys[0]));
+                                    }
+                                    Ty::Fallible(Box::new(Ty::Unit))
+                                }
+                                "home" => {
+                                    if !args.is_empty() {
+                                        self.err(*span, format!("'sys.home' expects 0 arguments, got {}", args.len()));
+                                    }
+                                    Ty::Optional(Box::new(Ty::Str))
+                                }
+                                "platform" | "arch" => {
+                                    if !args.is_empty() {
+                                        self.err(*span, format!("'sys.{field}' expects 0 arguments, got {}", args.len()));
+                                    }
+                                    Ty::Str
+                                }
+                                "pid" => {
+                                    if !args.is_empty() {
+                                        self.err(*span, format!("'sys.pid' expects 0 arguments, got {}", args.len()));
+                                    }
+                                    Ty::Int
+                                }
+                                "exec" | "capture" => {
+                                    if args.len() != 2 {
+                                        self.err(*span, format!("'sys.{field}' expects 2 arguments (cmd, args), got {}", args.len()));
+                                    } else {
+                                        if !self.ty_compatible(&Ty::Str, &arg_tys[0]) {
+                                            self.err(*span, format!("'sys.{field}' cmd must be str, got {:?}", arg_tys[0]));
+                                        }
+                                        if !self.ty_compatible(&Ty::Array(Box::new(Ty::Str)), &arg_tys[1]) {
+                                            self.err(*span, format!("'sys.{field}' args must be [str], got {:?}", arg_tys[1]));
+                                        }
+                                    }
+                                    if field == "exec" {
+                                        Ty::Fallible(Box::new(Ty::Int))
+                                    } else {
+                                        Ty::Fallible(Box::new(Ty::Str))
+                                    }
+                                }
+                                _ => {
+                                    self.err(*span, format!("unknown sys function '{field}'"));
+                                    Ty::Unknown
+                                }
+                            };
                         }
-                        if mod_name == "fs" && field == "exists" {
-                            return Ty::Bool;
+                        if mod_name == "io" {
+                            return match field.as_str() {
+                                "readLine" => {
+                                    if !args.is_empty() {
+                                        self.err(*span, format!("'io.readLine' expects 0 arguments, got {}", args.len()));
+                                    }
+                                    Ty::Optional(Box::new(Ty::Str))
+                                }
+                                "readAll" => {
+                                    if !args.is_empty() {
+                                        self.err(*span, format!("'io.readAll' expects 0 arguments, got {}", args.len()));
+                                    }
+                                    Ty::Fallible(Box::new(Ty::Str))
+                                }
+                                "write" | "writeln" | "ewrite" => {
+                                    if args.len() != 1 {
+                                        self.err(*span, format!("'io.{field}' expects 1 argument, got {}", args.len()));
+                                    } else if !self.ty_compatible(&Ty::Str, &arg_tys[0]) {
+                                        self.err(*span, format!("'io.{field}' argument must be str, got {:?}", arg_tys[0]));
+                                    }
+                                    Ty::Unit
+                                }
+                                "flush" => {
+                                    if !args.is_empty() {
+                                        self.err(*span, format!("'io.flush' expects 0 arguments, got {}", args.len()));
+                                    }
+                                    Ty::Unit
+                                }
+                                _ => {
+                                    self.err(*span, format!("unknown io function '{field}'"));
+                                    Ty::Unknown
+                                }
+                            };
                         }
-                        if mod_name == "sys" && field == "args" {
-                            return Ty::Array(Box::new(Ty::Str));
+                        if mod_name == "time" {
+                            return match field.as_str() {
+                                "nowMs" | "nowSecs" | "monotonicNs" => {
+                                    if !args.is_empty() {
+                                        self.err(*span, format!("'time.{field}' expects 0 arguments, got {}", args.len()));
+                                    }
+                                    Ty::Int
+                                }
+                                "sleepMs" => {
+                                    if args.len() != 1 {
+                                        self.err(*span, format!("'time.sleepMs' expects 1 argument, got {}", args.len()));
+                                    } else if !self.ty_compatible(&Ty::Int, &arg_tys[0]) {
+                                        self.err(*span, format!("'time.sleepMs' argument must be int, got {:?}", arg_tys[0]));
+                                    }
+                                    Ty::Unit
+                                }
+                                _ => {
+                                    self.err(*span, format!("unknown time function '{field}'"));
+                                    Ty::Unknown
+                                }
+                            };
                         }
-                        if mod_name == "sys" && field == "env" {
-                            return Ty::Optional(Box::new(Ty::Str));
+                        if mod_name == "rand" {
+                            return match field.as_str() {
+                                "seed" => {
+                                    if args.len() != 1 {
+                                        self.err(*span, format!("'rand.seed' expects 1 argument, got {}", args.len()));
+                                    } else if !self.ty_compatible(&Ty::Int, &arg_tys[0]) {
+                                        self.err(*span, format!("'rand.seed' argument must be int, got {:?}", arg_tys[0]));
+                                    }
+                                    Ty::Unit
+                                }
+                                "int" => {
+                                    if args.len() != 2 {
+                                        self.err(*span, format!("'rand.int' expects 2 arguments (lo, hi), got {}", args.len()));
+                                    } else {
+                                        for (i, t) in arg_tys.iter().enumerate() {
+                                            if !self.ty_compatible(&Ty::Int, t) {
+                                                self.err(*span, format!("'rand.int' argument {} must be int, got {t:?}", i + 1));
+                                            }
+                                        }
+                                    }
+                                    Ty::Int
+                                }
+                                "float" => {
+                                    if !args.is_empty() {
+                                        self.err(*span, format!("'rand.float' expects 0 arguments, got {}", args.len()));
+                                    }
+                                    Ty::Float
+                                }
+                                "bool" => {
+                                    if !args.is_empty() {
+                                        self.err(*span, format!("'rand.bool' expects 0 arguments, got {}", args.len()));
+                                    }
+                                    Ty::Bool
+                                }
+                                _ => {
+                                    self.err(*span, format!("unknown rand function '{field}'"));
+                                    Ty::Unknown
+                                }
+                            };
                         }
-                        if mod_name == "sys" && field == "exit" {
-                            return Ty::Unit;
+                        if mod_name == "ffi" {
+                            let check_arity = |this: &mut Self, n: usize| {
+                                if args.len() != n {
+                                    this.err(*span, format!("'ffi.{field}' expects {n} argument(s), got {}", args.len()));
+                                }
+                            };
+                            let check_int = |this: &mut Self, i: usize| {
+                                if let Some(t) = arg_tys.get(i) {
+                                    if !this.ty_compatible(&Ty::Int, t) {
+                                        this.err(*span, format!("'ffi.{field}' argument {} must be int, got {t:?}", i + 1));
+                                    }
+                                }
+                            };
+                            let check_num = |this: &mut Self, i: usize| {
+                                if let Some(t) = arg_tys.get(i) {
+                                    if !matches!(t, Ty::Int | Ty::Float | Ty::Unknown) {
+                                        this.err(*span, format!("'ffi.{field}' argument {} must be float or int, got {t:?}", i + 1));
+                                    }
+                                }
+                            };
+                            let check_str = |this: &mut Self, i: usize| {
+                                if let Some(t) = arg_tys.get(i) {
+                                    if !this.ty_compatible(&Ty::Str, t) {
+                                        this.err(*span, format!("'ffi.{field}' argument {} must be str, got {t:?}", i + 1));
+                                    }
+                                }
+                            };
+                            return match field.as_str() {
+                                "alloc" => { check_arity(self, 1); check_int(self, 0); Ty::Int }
+                                "free" => { check_arity(self, 1); check_int(self, 0); Ty::Unit }
+                                "readU8" | "readI32" | "readU32" | "readI64" => {
+                                    check_arity(self, 2); check_int(self, 0); check_int(self, 1); Ty::Int
+                                }
+                                "writeU8" | "writeI32" | "writeU32" | "writeI64" => {
+                                    check_arity(self, 3); check_int(self, 0); check_int(self, 1); check_int(self, 2); Ty::Unit
+                                }
+                                "readF32" | "readF64" => {
+                                    check_arity(self, 2); check_int(self, 0); check_int(self, 1); Ty::Float
+                                }
+                                "writeF32" | "writeF64" => {
+                                    check_arity(self, 3); check_int(self, 0); check_int(self, 1); check_num(self, 2); Ty::Unit
+                                }
+                                "readCStr" => { check_arity(self, 1); check_int(self, 0); Ty::Str }
+                                "writeF64Buf" => {
+                                    check_arity(self, 2); check_int(self, 0);
+                                    if let Some(t) = arg_tys.get(1) {
+                                        if !self.ty_compatible(&Ty::Array(Box::new(Ty::Float)), t) {
+                                            self.err(*span, format!("'ffi.writeF64Buf' argument 2 must be [float], got {t:?}"));
+                                        }
+                                    }
+                                    Ty::Unit
+                                }
+                                "readF64Buf" => { check_arity(self, 2); check_int(self, 0); check_int(self, 1); Ty::Array(Box::new(Ty::Float)) }
+                                "writeU32Buf" => {
+                                    check_arity(self, 2); check_int(self, 0);
+                                    if let Some(t) = arg_tys.get(1) {
+                                        if !self.ty_compatible(&Ty::Array(Box::new(Ty::Int)), t) {
+                                            self.err(*span, format!("'ffi.writeU32Buf' argument 2 must be [int], got {t:?}"));
+                                        }
+                                    }
+                                    Ty::Unit
+                                }
+                                "sym" => { check_arity(self, 2); check_str(self, 0); check_str(self, 1); Ty::Fallible(Box::new(Ty::Int)) }
+                                _ => {
+                                    self.err(*span, format!("unknown ffi function '{field}'"));
+                                    Ty::Unknown
+                                }
+                            };
                         }
-                        if mod_name == "io" && field == "readLine" {
-                            return Ty::Optional(Box::new(Ty::Str));
+                        if mod_name == "path" {
+                            let check_str = |this: &mut Self, i: usize| {
+                                if let Some(t) = arg_tys.get(i) {
+                                    if !matches!(t, Ty::Str | Ty::Path | Ty::Unknown) {
+                                        this.err(*span, format!("'path.{field}' argument {} must be str or Path, got {t:?}", i + 1));
+                                    }
+                                }
+                            };
+                            return match field.as_str() {
+                                "join" => {
+                                    if args.len() != 2 {
+                                        self.err(*span, format!("'path.join' expects 2 arguments, got {}", args.len()));
+                                    } else {
+                                        check_str(self, 0);
+                                        check_str(self, 1);
+                                    }
+                                    Ty::Str
+                                }
+                                "dirname" | "basename" | "stem" | "ext" | "normalize" => {
+                                    if args.len() != 1 {
+                                        self.err(*span, format!("'path.{field}' expects 1 argument, got {}", args.len()));
+                                    } else {
+                                        check_str(self, 0);
+                                    }
+                                    Ty::Str
+                                }
+                                "isAbs" => {
+                                    if args.len() != 1 {
+                                        self.err(*span, format!("'path.isAbs' expects 1 argument, got {}", args.len()));
+                                    } else {
+                                        check_str(self, 0);
+                                    }
+                                    Ty::Bool
+                                }
+                                "abs" => {
+                                    if args.len() != 1 {
+                                        self.err(*span, format!("'path.abs' expects 1 argument, got {}", args.len()));
+                                    } else {
+                                        check_str(self, 0);
+                                    }
+                                    Ty::Fallible(Box::new(Ty::Str))
+                                }
+                                _ => {
+                                    self.err(*span, format!("unknown path function '{field}'"));
+                                    Ty::Unknown
+                                }
+                            };
+                        }
+                        if mod_name == "math" {
+                            let check_num = |this: &mut Self, i: usize| {
+                                if let Some(t) = arg_tys.get(i) {
+                                    if !matches!(t, Ty::Int | Ty::Float | Ty::Unknown) {
+                                        this.err(*span, format!("'math.{field}' argument {} must be int or float, got {t:?}", i + 1));
+                                    }
+                                }
+                            };
+                            return match field.as_str() {
+                                "pi" | "e" | "tau" => {
+                                    if !args.is_empty() {
+                                        self.err(*span, format!("'math.{field}' expects 0 arguments, got {}", args.len()));
+                                    }
+                                    Ty::Float
+                                }
+                                "abs" | "sign" => {
+                                    if args.len() != 1 {
+                                        self.err(*span, format!("'math.{field}' expects 1 argument, got {}", args.len()));
+                                    } else {
+                                        check_num(self, 0);
+                                    }
+                                    arg_tys.first().cloned().unwrap_or(Ty::Float)
+                                }
+                                "min" | "max" => {
+                                    if args.len() != 2 {
+                                        self.err(*span, format!("'math.{field}' expects 2 arguments, got {}", args.len()));
+                                    } else {
+                                        check_num(self, 0);
+                                        check_num(self, 1);
+                                    }
+                                    if arg_tys.iter().any(|t| *t == Ty::Float) {
+                                        Ty::Float
+                                    } else {
+                                        arg_tys.first().cloned().unwrap_or(Ty::Int)
+                                    }
+                                }
+                                "clamp" => {
+                                    if args.len() != 3 {
+                                        self.err(*span, format!("'math.clamp' expects 3 arguments, got {}", args.len()));
+                                    } else {
+                                        check_num(self, 0);
+                                        check_num(self, 1);
+                                        check_num(self, 2);
+                                    }
+                                    if arg_tys.iter().any(|t| *t == Ty::Float) {
+                                        Ty::Float
+                                    } else {
+                                        arg_tys.first().cloned().unwrap_or(Ty::Int)
+                                    }
+                                }
+                                "sqrt" | "floor" | "ceil" | "round" | "sin" | "cos"
+                                | "tan" | "log" | "exp" | "log2" | "log10"
+                                | "asin" | "acos" | "atan" | "trunc" | "deg" | "rad" => {
+                                    if args.len() != 1 {
+                                        self.err(*span, format!("'math.{field}' expects 1 argument, got {}", args.len()));
+                                    } else {
+                                        check_num(self, 0);
+                                    }
+                                    Ty::Float
+                                }
+                                "pow" | "atan2" | "hypot" => {
+                                    if args.len() != 2 {
+                                        self.err(*span, format!("'math.{field}' expects 2 arguments, got {}", args.len()));
+                                    } else {
+                                        check_num(self, 0);
+                                        check_num(self, 1);
+                                    }
+                                    Ty::Float
+                                }
+                                _ => {
+                                    const MATH_FNS: &[&str] = &[
+                                        "abs", "min", "max", "clamp", "sqrt", "floor", "ceil",
+                                        "round", "sin", "cos", "tan", "log", "exp", "log2",
+                                        "log10", "asin", "acos", "atan", "trunc", "deg", "rad",
+                                        "pow", "atan2", "hypot", "PI", "E", "TAU", "INF", "NAN",
+                                    ];
+                                    if let Some(sug) = Self::did_you_mean(field, MATH_FNS.iter().copied()) {
+                                        self.err(*span, format!("unknown math function '{field}' (did you mean '{sug}'?)"));
+                                    } else {
+                                        self.err(*span, format!("unknown math function '{field}'"));
+                                    }
+                                    Ty::Unknown
+                                }
+                            };
+                        }
                         }
                     }
                     let obj_ty = self.check_expr(object);
@@ -1281,7 +2218,7 @@ impl Checker {
                                             if !vinfo.is_var {
                                                 self.err(
                                                     *span,
-                                                    format!("cannot call 'var fn {field}' on immutable 'let' variable '{name}'"),
+                                                    format!("cannot call 'var fun {field}' on immutable 'let' variable '{name}'"),
                                                 );
                                             }
                                         }
@@ -1289,30 +2226,39 @@ impl Checker {
                                 }
                                 return self.ret_to_ty(&m.ret);
                             } else {
+                            if let Some(sug) = Self::did_you_mean(field, tdecl.methods.iter().map(|m| m.name.as_str())) {
+                                self.err(*span, format!("trait '{t_name}' has no method '{field}' (did you mean '{sug}'?)"));
+                            } else {
                                 self.err(*span, format!("trait '{t_name}' has no method '{field}'"));
+                            }
                             }
                         }
                         return Ty::Unknown;
                     }
                     // Channel.send requires a transitively sendable value!
-                    if let Ty::Chan(_) = &obj_ty {
+                    if let Ty::Chan(inner) = &obj_ty {
                         if field == "send" {
-                            if let Some(arg) = args.first() {
-                                let arg_ty = self.check_expr(&arg.value);
-                                let mut vis = HashSet::new();
-                                if !self.is_sendable(&arg_ty, &mut vis) {
+                            if args.len() != 1 {
+                                self.err(*span, format!("'Channel.send' expects 1 argument, got {}", args.len()));
+                            } else if let Some(arg_ty) = arg_tys.first() {
+                                if !self.ty_compatible(inner, arg_ty) {
                                     self.err(
                                         *span,
-                                        format!("cannot send non-sendable value of type '{arg_ty:?}' through Channel (mutable field or 'var fn')"),
+                                        format!("'Channel.send' type mismatch: expected {inner:?}, got {arg_ty:?}"),
+                                    );
+                                }
+                                let mut vis = HashSet::new();
+                                if !self.is_sendable(arg_ty, &mut vis) {
+                                    self.err(
+                                        *span,
+                                        format!("cannot send non-sendable value of type '{arg_ty:?}' through Channel (mutable field or 'var fun')"),
                                     );
                                 }
                             }
                             return Ty::Unit;
                         }
                         if field == "recv" {
-                            if let Ty::Chan(inner) = obj_ty {
-                                return Ty::Optional(inner);
-                            }
+                            return Ty::Optional(inner.clone());
                         }
                         if field == "close" {
                             return Ty::Unit;
@@ -1320,19 +2266,46 @@ impl Checker {
                     }
                     if matches!(&obj_ty, Ty::Str) {
                         return match field.as_str() {
-                            "len" => Ty::Int,
-                            "trim" | "strip" | "replace" | "upper" | "lower" => Ty::Str,
-                            "split" => Ty::Array(Box::new(Ty::Str)),
+                            "len" | "count" | "byteAt" | "byteLen" | "u64At" => Ty::Int,
+                            "isEmpty" => Ty::Bool,
+                            "find" | "findFrom" => Ty::Optional(Box::new(Ty::Int)),
+                            "trim" | "strip" | "replace" | "upper" | "lower" | "repeat"
+                            | "reverse" | "slice" | "byteSlice" | "padLeft" | "padRight" => Ty::Str,
+                            "split" | "chars" | "lines" => Ty::Array(Box::new(Ty::Str)),
+                            "bytes" => Ty::Array(Box::new(Ty::Int)),
                             "contains" | "startsWith" | "endsWith" => Ty::Bool,
-                            _ => Ty::Unknown,
+                            _ => {
+                                const STR_METHODS: &[&str] = &[
+                                    "len", "count", "byteAt", "byteLen", "byteSlice", "u64At", "isEmpty", "find", "findFrom",
+                                    "trim", "strip", "replace", "upper", "lower", "repeat",
+                                    "reverse", "slice", "padLeft", "padRight", "split", "chars",
+                                    "lines", "contains", "startsWith", "endsWith",
+                                ];
+                                if let Some(sug) = Self::did_you_mean(field, STR_METHODS.iter().copied()) {
+                                    self.err(*span, format!("unknown str method '{field}' (did you mean '{sug}'?)"));
+                                } else {
+                                    self.err(*span, format!("unknown str method '{field}'"));
+                                }
+                                Ty::Unknown
+                            }
                         };
                     }
-                    // Direct mutation of iterated collection in `for` (append/pop/clear/insert/remove/swap/sort).
+                    // Direct mutation of iterated collection in `for`.
                     if let Expr::Ident(name, _) = object.as_ref() {
                         if self.iterated_collections.contains(name)
                             && matches!(
                                 field.as_str(),
-                                "append" | "pop" | "clear" | "remove" | "insert" | "push" | "swap" | "sort" | "add" | "set"
+                                "append"
+                                    | "pop"
+                                    | "clear"
+                                    | "remove"
+                                    | "insert"
+                                    | "push"
+                                    | "swap"
+                                    | "sort"
+                                    | "reverse"
+                                    | "add"
+                                    | "set"
                             )
                         {
                             self.err(
@@ -1342,7 +2315,54 @@ impl Checker {
                         }
                     }
                     if let Ty::Array(inner) = &obj_ty {
-                        if matches!(field.as_str(), "filter" | "map" | "forEach") {
+                        if field == "reduce" && args.len() == 2 {
+                            match arg_tys.get(1) {
+                                Some(Ty::Fn(params, ret)) => {
+                                    if params.len() != 2 {
+                                        self.err(
+                                            *span,
+                                            format!("'.reduce' closure must take 2 parameters, got {}", params.len()),
+                                        );
+                                    } else if !self.ty_compatible(&arg_tys[0], &params[0])
+                                        || !self.ty_compatible(inner, &params[1])
+                                    {
+                                        self.err(
+                                            *span,
+                                            format!(
+                                                "'.reduce' closure parameter mismatch: expected ({:?}, {inner:?}), got ({:?}, {:?})",
+                                                arg_tys[0], params[0], params[1]
+                                            ),
+                                        );
+                                    }
+                                    if !self.ty_compatible(&arg_tys[0], ret) {
+                                        self.err(
+                                            *span,
+                                            format!(
+                                                "'.reduce' closure must return {:?}, got {ret:?}",
+                                                arg_tys[0]
+                                            ),
+                                        );
+                                    }
+                                    return arg_tys[0].clone();
+                                }
+                                Some(other) => {
+                                    self.err(
+                                        *span,
+                                        format!("'.reduce' expects an inline lambda or fun(...) closure, got {other:?}"),
+                                    );
+                                    return arg_tys[0].clone();
+                                }
+                                None => {}
+                            }
+                        }
+                        if field == "parMap" {
+                            self.err(
+                                *span,
+                                "'.parMap' requires an inline lambda so the compiler can verify all captures are sendable",
+                            );
+                            return Ty::Array(inner.clone());
+                        }
+                        if matches!(field.as_str(), "filter" | "map" | "forEach" | "any" | "all" | "find" | "count") {
                             match arg_tys.first() {
                                 Some(Ty::Fn(params, ret)) => {
                                     if params.len() != 1 {
@@ -1372,6 +2392,33 @@ impl Checker {
                                             }
                                             Ty::Array(inner.clone())
                                         }
+                                        "any" | "all" => {
+                                            if !self.ty_compatible(&Ty::Bool, ret) {
+                                                self.err(
+                                                    *span,
+                                                    format!("'.{field}' predicate must return bool, got {ret:?}"),
+                                                );
+                                            }
+                                            Ty::Bool
+                                        }
+                                        "count" => {
+                                            if !self.ty_compatible(&Ty::Bool, ret) {
+                                                self.err(
+                                                    *span,
+                                                    format!("'.count' predicate must return bool, got {ret:?}"),
+                                                );
+                                            }
+                                            Ty::Int
+                                        }
+                                        "find" => {
+                                            if !self.ty_compatible(&Ty::Bool, ret) {
+                                                self.err(
+                                                    *span,
+                                                    format!("'.find' predicate must return bool, got {ret:?}"),
+                                                );
+                                            }
+                                            Ty::Optional(inner.clone())
+                                        }
                                         "map" => Ty::Array(ret.clone()),
                                         _ => Ty::Unit,
                                     };
@@ -1380,7 +2427,7 @@ impl Checker {
                                     self.err(
                                         *span,
                                         format!(
-                                            "'.{field}' expects an inline lambda or a fn(...) closure, got {other:?}"
+                                            "'.{field}' expects an inline lambda or a fun(...) closure, got {other:?}"
                                         ),
                                     );
                                     return Ty::Unknown;
@@ -1388,8 +2435,14 @@ impl Checker {
                                 None => {}
                             }
                         }
-                        if field == "get" {
+                        if field == "get" || field == "pop" || field == "first" || field == "last" {
                             return Ty::Optional(inner.clone());
+                        }
+                        if field == "indexOf" {
+                            return Ty::Optional(Box::new(Ty::Int));
+                        }
+                        if field == "contains" || field == "isEmpty" {
+                            return Ty::Bool;
                         }
                         if field == "len" {
                             return Ty::Int;
@@ -1397,32 +2450,110 @@ impl Checker {
                         if field == "join" {
                             return Ty::Str;
                         }
-                        if field == "swap" || field == "sort" {
+                        if field == "sort" || field == "sorted" {
+                            if args.len() > 1 {
+                                self.err(
+                                    *span,
+                                    format!("'.{field}' expects 0 or 1 arguments, got {}", args.len()),
+                                );
+                            } else if let Some(Expr::Lambda { params, .. }) = args.first().map(|a| &a.value) {
+                                if params.len() != 2 {
+                                    self.err(
+                                        *span,
+                                        format!("'.{field}' comparator must take 2 parameters, got {}", params.len()),
+                                    );
+                                }
+                            } else if args.len() == 1 {
+                                let at = self.check_expr(&args[0].value);
+                                if !matches!(at, Ty::Fn(..) | Ty::Unknown) {
+                                    self.err(
+                                        *span,
+                                        format!("'.{field}' comparator must be a function, got {at:?}"),
+                                    );
+                                }
+                            }
+                            return if field == "sorted" {
+                                Ty::Array(inner.clone())
+                            } else {
+                                Ty::Unit
+                            };
+                        }
+                        if field == "u64At" {
+                            return Ty::Int;
+                        }
+                        if field == "reserve" || field == "appendU64" {
+                            if args.len() != 1 {
+                                self.err(*span, format!("'.{field}' expects 1 argument, got {}", args.len()));
+                            } else if let Some(at) = arg_tys.first() {
+                                if !self.ty_compatible(&Ty::Int, at) {
+                                    self.err(*span, format!("'.{field}' expects int, got {at:?}"));
+                                }
+                            }
                             return Ty::Unit;
                         }
-                        if field == "sorted" {
+                        if field == "sortPairs" {
+                            if args.len() != 1 {
+                                self.err(*span, format!("'.sortPairs' expects 1 argument, got {}", args.len()));
+                            } else if let Some(at) = arg_tys.first() {
+                                if !self.ty_compatible(&Ty::Array(Box::new(Ty::Int)), at) {
+                                    self.err(*span, format!("'.sortPairs' expects [int], got {at:?}"));
+                                }
+                            }
+                            return Ty::Unit;
+                        }
+                        if field == "swap" || field == "clear" || field == "reverse" || field == "append" {
+                            return Ty::Unit;
+                        }
+                        if field == "reversed" {
                             return Ty::Array(inner.clone());
                         }
+                        if !matches!(field.as_str(), "filter" | "map" | "forEach" | "any" | "all" | "find" | "count" | "reduce" | "parMap") {
+                            const ARR_METHODS: &[&str] = &[
+                                "append", "pop", "len", "isEmpty", "clear", "contains",
+                                "swap", "sort", "sorted", "reverse", "reversed", "slice", "u64At", "sortPairs", "reserve", "appendU64",
+                                "insert", "remove", "clone", "resize", "map", "filter",
+                                "forEach", "any", "all", "find", "count", "reduce", "parMap",
+                            ];
+                            if let Some(sug) = Self::did_you_mean(field, ARR_METHODS.iter().copied()) {
+                                self.err(*span, format!("unknown Array method '{field}' (did you mean '{sug}'?)"));
+                            } else {
+                                self.err(*span, format!("unknown Array method '{field}'"));
+                            }
+                        }
+                        return Ty::Unknown;
                     }
-                    if let Ty::Set(_inner) = &obj_ty {
-                        if field == "add" {
+                    if let Ty::Set(inner) = &obj_ty {
+                        if field == "add" || field == "clear" {
                             return Ty::Unit;
                         }
-                        if field == "remove" || field == "contains" {
+                        if field == "remove" || field == "contains" || field == "isEmpty" {
                             return Ty::Bool;
                         }
                         if field == "len" {
                             return Ty::Int;
                         }
+                        if matches!(field.as_str(), "union" | "intersect" | "diff") {
+                            return Ty::Set(inner.clone());
+                        }
+                        const SET_METHODS: &[&str] = &[
+                            "add", "remove", "has", "clear", "len", "isEmpty",
+                            "union", "intersect", "diff",
+                        ];
+                        if let Some(sug) = Self::did_you_mean(field, SET_METHODS.iter().copied()) {
+                            self.err(*span, format!("unknown Set method '{field}' (did you mean '{sug}'?)"));
+                        } else {
+                            self.err(*span, format!("unknown Set method '{field}'"));
+                        }
+                        return Ty::Unknown;
                     }
                     if let Ty::Map(key_ty, val_ty) = &obj_ty {
                         if field == "get" {
                             return Ty::Optional(val_ty.clone());
                         }
-                        if field == "has" || field == "remove" {
+                        if field == "has" || field == "remove" || field == "isEmpty" {
                             return Ty::Bool;
                         }
-                        if field == "set" {
+                        if field == "set" || field == "clear" {
                             return Ty::Unit;
                         }
                         if field == "len" {
@@ -1431,6 +2562,33 @@ impl Checker {
                         if field == "keys" {
                             return Ty::Array(key_ty.clone());
                         }
+                        if field == "values" {
+                            return Ty::Array(val_ty.clone());
+                        }
+                        const MAP_METHODS: &[&str] = &[
+                            "get", "set", "has", "remove", "clear", "len", "isEmpty",
+                            "keys", "values",
+                        ];
+                        if let Some(sug) = Self::did_you_mean(field, MAP_METHODS.iter().copied()) {
+                            self.err(*span, format!("unknown Map method '{field}' (did you mean '{sug}'?)"));
+                        } else {
+                            self.err(*span, format!("unknown Map method '{field}'"));
+                        }
+                        return Ty::Unknown;
+                    }
+                    if matches!(&obj_ty, Ty::Fallible(_)) {
+                        self.err(
+                            *span,
+                            format!("cannot call method '{field}' on fallible value {obj_ty:?}; unwrap it first with 'or' or handle the error"),
+                        );
+                        return Ty::Unknown;
+                    }
+                    if matches!(&obj_ty, Ty::Optional(_)) {
+                        self.err(
+                            *span,
+                            format!("cannot call method '{field}' on optional value {obj_ty:?}; unwrap it first with 'or' or '??'"),
+                        );
+                        return Ty::Unknown;
                     }
                     if let Ty::Class(cls_name) = &obj_ty {
                         if let Some((Ty::Fn(params, ret), _, _)) = self
@@ -1457,13 +2615,13 @@ impl Checker {
                                     if name == "self" && !self.current_fn_is_var {
                                         self.err(
                                             *span,
-                                            format!("cannot call 'var fn {field}' from non-'var fn' method"),
+                                            format!("cannot call 'var fun {field}' from non-'var fun' method"),
                                         );
                                     } else if let Some(vinfo) = self.lookup(name) {
                                         if !vinfo.is_var {
                                             self.err(
                                                 *span,
-                                                format!("cannot call 'var fn {field}' on immutable 'let' variable '{name}'"),
+                                                format!("cannot call 'var fun {field}' on immutable 'let' variable '{name}'"),
                                             );
                                         }
                                     }
@@ -1545,6 +2703,31 @@ impl Checker {
                         self.check_closure_call(&params, &ret, args, *span);
                         return *ret;
                     }
+                    if name == "assert" {
+                        if args.is_empty() || args.len() > 2 {
+                            self.err(*span, format!("assert expects 1 or 2 arguments, got {}", args.len()));
+                        } else {
+                            let cond_ty = self.check_expr(&args[0].value);
+                            if !self.ty_compatible(&Ty::Bool, &cond_ty) {
+                                self.err(*span, format!("assert condition must be bool, got {cond_ty:?}"));
+                            }
+                            if let Some(m) = args.get(1) {
+                                let mt = self.check_expr(&m.value);
+                                if !self.ty_compatible(&Ty::Str, &mt) {
+                                    self.err(*span, format!("assert message must be str, got {mt:?}"));
+                                }
+                            }
+                        }
+                        return Ty::Unit;
+                    }
+                    if name == "eprint" {
+                        if args.len() != 1 {
+                            self.err(*span, format!("eprint expects 1 argument, got {}", args.len()));
+                        } else {
+                            self.check_expr(&args[0].value);
+                        }
+                        return Ty::Unit;
+                    }
                     if name == "parseInt" {
                         if let Some(a) = args.first() {
                             let at = self.check_expr(&a.value);
@@ -1614,6 +2797,30 @@ impl Checker {
                         }
                         return Ty::Str;
                     }
+                    if name == "spawn" {
+                        if args.len() != 2 && args.len() != 3 {
+                            self.err(
+                                *span,
+                                format!("spawn expects 2 or 3 arguments (worker, ch[, ch2]), got {}", args.len()),
+                            );
+                        } else {
+                            if !matches!(&args[0].value, Expr::Ident(..)) {
+                                self.err(*span, "spawn first argument must be a function name");
+                            } else {
+                                let _ = self.check_expr(&args[0].value);
+                            }
+                            for a in &args[1..] {
+                                let at = self.check_expr(&a.value);
+                                if !matches!(at, Ty::Chan(_) | Ty::Unknown) {
+                                    self.err(
+                                        *span,
+                                        format!("spawn channel argument must be Channel<T>, got {at:?}"),
+                                    );
+                                }
+                            }
+                        }
+                        return Ty::Unknown;
+                    }
                     if name == "openFile" {
                         if args.len() != 1 {
                             self.err(*span, format!("openFile expects 1 argument, got {}", args.len()));
@@ -1624,6 +2831,13 @@ impl Checker {
                             }
                         }
                         return Ty::Fallible(Box::new(Ty::File));
+                    }
+                    if self.class_names.contains(name) {
+                        self.err(
+                            *span,
+                            format!("use 'new {name}(...)' to construct an instance of class '{name}'"),
+                        );
+                        return Ty::Class(name.clone());
                     }
                     if let Some((params, ret)) = self.fns.get(name).cloned() {
                         if args.len() != params.len() {
@@ -1690,12 +2904,33 @@ impl Checker {
                 }
                 Ty::Unknown
             }
-            Expr::Index { object, index, .. } => {
+            Expr::Index { object, index, span } => {
                 let obj_ty = self.check_expr(object);
-                self.check_expr(index);
+                let idx_ty = self.check_expr(index);
                 match obj_ty {
-                    Ty::Array(inner) => *inner,
-                    _ => Ty::Unknown,
+                    Ty::Array(inner) => {
+                        if !self.ty_compatible(&Ty::Int, &idx_ty) {
+                            self.err(*span, format!("array index must be int, got {idx_ty:?}"));
+                        }
+                        *inner
+                    }
+                    Ty::Str => {
+                        if !self.ty_compatible(&Ty::Int, &idx_ty) {
+                            self.err(*span, format!("string index must be int, got {idx_ty:?}"));
+                        }
+                        Ty::Str
+                    }
+                    Ty::Map(k, v) => {
+                        if !self.ty_compatible(&k, &idx_ty) {
+                            self.err(*span, format!("map index type mismatch: expected {k:?}, got {idx_ty:?}"));
+                        }
+                        *v
+                    }
+                    Ty::Unknown => Ty::Unknown,
+                    other => {
+                        self.err(*span, format!("cannot index value of type {other:?}"));
+                        Ty::Unknown
+                    }
                 }
             }
             Expr::Slice { object, start, end, .. } => {
@@ -1713,10 +2948,90 @@ impl Checker {
                 self.check_expr(end);
                 Ty::Array(Box::new(Ty::Int))
             }
-            Expr::Unary { expr: inner, .. } => self.check_expr(inner),
+            Expr::Unary { op, expr: inner, span } => {
+                let t = self.check_expr(inner);
+                match op {
+                    UnaryOp::Not => {
+                        if !self.ty_compatible(&Ty::Bool, &t) {
+                            self.err(*span, format!("unary '!' expects bool operand, got {t:?}"));
+                        }
+                        Ty::Bool
+                    }
+                    UnaryOp::Neg => {
+                        if let Ty::Class(ref cname) = t {
+                            if let Some((_, ret_ty)) = self
+                                .classes
+                                .get(cname)
+                                .and_then(|ci| ci.methods.get("__neg__"))
+                            {
+                                return ret_ty.clone();
+                            }
+                        }
+                        if !matches!(t, Ty::Int | Ty::Float | Ty::Unknown) {
+                            self.err(*span, format!("unary '-' expects int or float operand, got {t:?}"));
+                        }
+                        t
+                    }
+                    UnaryOp::BitNot => {
+                        if !matches!(t, Ty::Int | Ty::Unknown) {
+                            self.err(*span, format!("unary '~' expects int operand, got {t:?}"));
+                        }
+                        Ty::Int
+                    }
+                }
+            }
             Expr::Binary { op, lhs, rhs, span } => {
                 let lt = self.check_expr(lhs);
                 let rt = self.check_expr(rhs);
+                // Operator overloading for user classes (`__add__`, `__sub__`, `__mul__`, `__div__`, `__mod__`, `__eq__`).
+                if let Ty::Class(ref cname) = lt {
+                    let mname = match op {
+                        BinOp::Add => Some("__add__"),
+                        BinOp::Sub => Some("__sub__"),
+                        BinOp::Mul => Some("__mul__"),
+                        BinOp::Div => Some("__div__"),
+                        BinOp::Mod => Some("__mod__"),
+                        BinOp::Eq | BinOp::NotEq => Some("__eq__"),
+                        _ => None,
+                    };
+                    if let Some(m) = mname {
+                        if let Some(ci) = self.classes.get(cname) {
+                            if let Some((_, ret_ty)) = ci.methods.get(m).cloned() {
+                                if let Some(ps) = ci.method_params.get(m).cloned() {
+                                    if ps.len() != 1 {
+                                        self.err(
+                                            *span,
+                                            format!("operator method '{cname}.{m}' must take 1 parameter, got {}", ps.len()),
+                                        );
+                                    } else {
+                                        let exp = Ty::from_type_expr(
+                                            &ps[0].ty,
+                                            &self.enum_names,
+                                            &self.class_names,
+                                            &self.trait_names,
+                                        );
+                                        if !self.ty_compatible(&exp, &rt) {
+                                            self.err(
+                                                *span,
+                                                format!("operator '{cname}.{m}' expects {exp:?}, got {rt:?}"),
+                                            );
+                                        }
+                                    }
+                                }
+                                if matches!(op, BinOp::Eq | BinOp::NotEq) {
+                                    if !self.ty_compatible(&Ty::Bool, &ret_ty) {
+                                        self.err(
+                                            *span,
+                                            format!("operator '{cname}.__eq__' must return bool, got {ret_ty:?}"),
+                                        );
+                                    }
+                                    return Ty::Bool;
+                                }
+                                return ret_ty;
+                            }
+                        }
+                    }
+                }
                 match op {
                     BinOp::And | BinOp::Or => {
                         if !self.ty_compatible(&Ty::Bool, &lt) || !self.ty_compatible(&Ty::Bool, &rt) {
@@ -1728,18 +3043,34 @@ impl Checker {
                         Ty::Bool
                     }
                     BinOp::Eq | BinOp::NotEq | BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq => {
+                        if !self.ty_compatible(&lt, &rt) && !self.ty_compatible(&rt, &lt) {
+                            self.err(
+                                *span,
+                                format!("cannot compare {lt:?} and {rt:?}"),
+                            );
+                        }
                         Ty::Bool
                     }
                     BinOp::In => {
                         match &rt {
-                            Ty::Set(elem) => {
+                            Ty::Set(elem) | Ty::Array(elem) => {
                                 if !self.ty_compatible(elem, &lt) {
-                                    self.err(*span, format!("'in' type mismatch: {lt:?} not compatible with set element {elem:?}"));
+                                    self.err(*span, format!("'in' type mismatch: {lt:?} not compatible with element {elem:?}"));
+                                }
+                            }
+                            Ty::Map(k, _) => {
+                                if !self.ty_compatible(k, &lt) {
+                                    self.err(*span, format!("'in' type mismatch: {lt:?} not compatible with map key {k:?}"));
+                                }
+                            }
+                            Ty::Str => {
+                                if !self.ty_compatible(&Ty::Str, &lt) {
+                                    self.err(*span, format!("'in' on str expects str left-hand side, got {lt:?}"));
                                 }
                             }
                             Ty::Unknown => {}
                             other => {
-                                self.err(*span, format!("right-hand side of 'in' must be a Set, got {other:?}"));
+                                self.err(*span, format!("right-hand side of 'in' must be Set, Array, Map, or str, got {other:?}"));
                             }
                         }
                         Ty::Bool
@@ -1754,7 +3085,9 @@ impl Checker {
                             }
                             Ty::Str
                         } else {
-                            if !self.ty_compatible(&lt, &rt) {
+                            if !matches!(lt, Ty::Int | Ty::Float | Ty::Unknown)
+                                || !self.ty_compatible(&lt, &rt)
+                            {
                                 self.err(
                                     *span,
                                     format!("cannot apply '+' to {lt:?} and {rt:?}"),
@@ -1762,6 +3095,16 @@ impl Checker {
                             }
                             lt
                         }
+                    }
+                    BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor
+                    | BinOp::Shl | BinOp::Shr | BinOp::UShr => {
+                        if !matches!(lt, Ty::Int | Ty::Unknown) || !matches!(rt, Ty::Int | Ty::Unknown) {
+                            self.err(
+                                *span,
+                                format!("bitwise/shift operator expects int operands, got {lt:?} and {rt:?}"),
+                            );
+                        }
+                        Ty::Int
                     }
                     BinOp::Div if matches!(lt, Ty::Path) => {
                         if !matches!(rt, Ty::Str | Ty::Path | Ty::Unknown) {
@@ -1789,14 +3132,24 @@ impl Checker {
                     let cur = self.check_expr(rhs);
                     if matches!(op, BinOp::In) {
                         match &cur {
-                            Ty::Set(elem) => {
+                            Ty::Set(elem) | Ty::Array(elem) => {
                                 if !self.ty_compatible(elem, &prev) {
-                                    self.err(*span, format!("'in' type mismatch: {prev:?} not compatible with set element {elem:?}"));
+                                    self.err(*span, format!("'in' type mismatch: {prev:?} not compatible with element {elem:?}"));
+                                }
+                            }
+                            Ty::Map(k, _) => {
+                                if !self.ty_compatible(k, &prev) {
+                                    self.err(*span, format!("'in' type mismatch: {prev:?} not compatible with map key {k:?}"));
+                                }
+                            }
+                            Ty::Str => {
+                                if !self.ty_compatible(&Ty::Str, &prev) {
+                                    self.err(*span, format!("'in' on str expects str left-hand side, got {prev:?}"));
                                 }
                             }
                             Ty::Unknown => {}
                             other => {
-                                self.err(*span, format!("right-hand side of 'in' must be a Set, got {other:?}"));
+                                self.err(*span, format!("right-hand side of 'in' must be Set, Array, Map, or str, got {other:?}"));
                             }
                         }
                     } else if !matches!(
@@ -1815,20 +3168,39 @@ impl Checker {
                 if matches!(rhs, OrRhs::ErrBlock { .. }) && matches!(lhs_ty, Ty::Optional(_)) {
                     self.err(*span, "'or err { ... }' is forbidden on optional type 'T?'");
                 }
+                let expected_inner = match &lhs_ty {
+                    Ty::Optional(inner) | Ty::Fallible(inner) => (**inner).clone(),
+                    other => other.clone(),
+                };
                 match rhs {
                     OrRhs::Value(v) => {
-                        self.check_expr(v);
+                        let vt = self.check_expr(v);
+                        if !self.ty_compatible(&expected_inner, &vt) && !self.ty_compatible(&vt, &expected_inner) {
+                            self.err(*span, format!("'or' fallback type mismatch: expected {expected_inner:?}, got {vt:?}"));
+                        }
+                    }
+                    OrRhs::Retry(cnt) => {
+                        let ct = self.check_expr(cnt);
+                        if !self.ty_compatible(&Ty::Int, &ct) {
+                            self.err(*span, format!("'or retry' expects int attempt count, got {ct:?}"));
+                        }
                     }
                     OrRhs::Return(opt) => {
                         if let Some(e) = opt {
-                            self.check_expr(e);
+                            let rt = self.check_expr(e);
+                            if !self.ty_compatible(&self.current_ret_ty, &rt) {
+                                self.err(*span, format!("'or return' type mismatch: expected {:?}, got {rt:?}", self.current_ret_ty));
+                            }
                         }
                     }
                     OrRhs::Fail(e) => {
                         if !self.current_ret_fallible {
                             self.err(*span, "'or fail' is only allowed in functions returning '!' or 'T!'");
                         }
-                        self.check_expr(e);
+                        let mt = self.check_expr(e);
+                        if !self.ty_compatible(&Ty::Str, &mt) {
+                            self.err(*span, format!("'or fail' expects str message, got {mt:?}"));
+                        }
                     }
                     OrRhs::Break | OrRhs::Continue => {
                         if self.loop_depth == 0 {
@@ -1898,14 +3270,31 @@ impl Checker {
                             match &arm.pattern {
                                 SwitchPattern::Variant(v) => {
                                     if !variants.contains(v) {
-                                        self.err(
-                                            arm.span,
-                                            format!("unknown variant '.{v}' for enum '{en}'"),
-                                        );
+                                        if let Some(sug) = Self::did_you_mean(v, variants.iter().map(|s| s.as_str())) {
+                                            self.err(
+                                                arm.span,
+                                                format!("unknown variant '.{v}' for enum '{en}' (did you mean '.{sug}'?)"),
+                                            );
+                                        } else {
+                                            self.err(
+                                                arm.span,
+                                                format!("unknown variant '.{v}' for enum '{en}'"),
+                                            );
+                                        }
                                     }
-                                    seen.insert(v.clone());
+                                    if !seen.insert(v.clone()) {
+                                        self.err(arm.span, format!("duplicate switch arm '.{v}'"));
+                                    }
                                 }
-                                SwitchPattern::Default => has_default = true,
+                                SwitchPattern::Default => {
+                                    if has_default {
+                                        self.err(arm.span, "duplicate '_' default arm in switch");
+                                    }
+                                    has_default = true;
+                                }
+                                _ => {
+                                    self.err(arm.span, format!("expected enum variant pattern for '{en}'"));
+                                }
                             }
                         }
                         if !has_default {
@@ -1919,18 +3308,117 @@ impl Checker {
                             }
                         }
                     }
+                } else if matches!(st, Ty::Int | Ty::Str | Ty::Bool) {
+                    let mut has_default = false;
+                    let mut seen_true = false;
+                    let mut seen_false = false;
+                    let mut seen_ints: HashSet<i64> = HashSet::new();
+                    let mut seen_strs: HashSet<String> = HashSet::new();
+                    for arm in arms {
+                        match (&st, &arm.pattern) {
+                            (Ty::Int, SwitchPattern::Int(v)) => {
+                                if !seen_ints.insert(*v) {
+                                    self.err(arm.span, format!("duplicate switch arm '{v}'"));
+                                }
+                            }
+                            (Ty::Str, SwitchPattern::Str(v)) => {
+                                if !seen_strs.insert(v.clone()) {
+                                    self.err(arm.span, format!("duplicate switch arm '{v}'"));
+                                }
+                            }
+                            (Ty::Bool, SwitchPattern::Bool(true)) => {
+                                if seen_true {
+                                    self.err(arm.span, "duplicate switch arm 'true'");
+                                }
+                                seen_true = true;
+                            }
+                            (Ty::Bool, SwitchPattern::Bool(false)) => {
+                                if seen_false {
+                                    self.err(arm.span, "duplicate switch arm 'false'");
+                                }
+                                seen_false = true;
+                            }
+                            (_, SwitchPattern::Default) => {
+                                if has_default {
+                                    self.err(arm.span, "duplicate '_' default arm in switch");
+                                }
+                                has_default = true;
+                            }
+                            (_, pat) => {
+                                self.err(
+                                    arm.span,
+                                    format!("switch pattern {pat:?} does not match scrutinee type {st:?}"),
+                                );
+                            }
+                        }
+                    }
+                    if !has_default && (st != Ty::Bool || !(seen_true && seen_false)) {
+                        self.err(
+                            *span,
+                            format!("non-exhaustive switch on {st:?}: add a '_' default arm"),
+                        );
+                    }
                 }
                 let mut res_ty = Ty::Unknown;
                 for arm in arms {
                     let t = self.check_expr(&arm.body);
-                    if res_ty == Ty::Unknown {
+                    if res_ty == Ty::Unknown
+                        || matches!(&res_ty, Ty::Optional(inner) if **inner == Ty::Unknown)
+                    {
                         res_ty = t;
+                    } else if !self.ty_compatible(&res_ty, &t) && !self.ty_compatible(&t, &res_ty) {
+                        self.err(
+                            arm.span,
+                            format!("switch arm type mismatch: expected {res_ty:?}, got {t:?}"),
+                        );
                     }
                 }
                 res_ty
             }
-            Expr::Lambda { params, ret, body, is_expr, span } => {
-                if params.iter().any(|p| p.ty.is_none()) {
+            Expr::If { cond, then_body, else_body, span } => {
+                let ct = self.check_expr(cond);
+                if !self.ty_compatible(&Ty::Bool, &ct) {
+                    self.err(*span, format!("if expression condition must be bool, got {ct:?}"));
+                }
+                self.push_scope();
+                let mut then_ty = Ty::Unit;
+                for (i, s) in then_body.iter().enumerate() {
+                    if i + 1 == then_body.len() {
+                        if let Stmt::Expr(e, _) = s {
+                            then_ty = self.check_expr(e);
+                            continue;
+                        }
+                    }
+                    self.check_stmt(s);
+                }
+                self.pop_scope();
+                self.push_scope();
+                let mut else_ty = Ty::Unit;
+                for (i, s) in else_body.iter().enumerate() {
+                    if i + 1 == else_body.len() {
+                        if let Stmt::Expr(e, _) = s {
+                            else_ty = self.check_expr(e);
+                            continue;
+                        }
+                    }
+                    self.check_stmt(s);
+                }
+                self.pop_scope();
+                if !self.ty_compatible(&then_ty, &else_ty) && !self.ty_compatible(&else_ty, &then_ty) {
+                    self.err(
+                        *span,
+                        format!("if expression branch type mismatch: {then_ty:?} vs {else_ty:?}"),
+                    );
+                }
+                if matches!(then_ty, Ty::Optional(ref inner) if **inner == Ty::Unknown) {
+                    else_ty
+                } else {
+                    then_ty
+                }
+            }
+            Expr::Lambda { params, ret, ret_fallible, body, is_expr, span } => {
+                let expected_param = self.expected_lambda_param.take();
+                if params.iter().any(|p| p.ty.is_none()) && expected_param.is_none() {
                     self.err(
                         *span,
                         "cannot infer lambda parameter type: add an explicit type, e.g. (x: int) => x + 1",
@@ -1941,6 +3429,7 @@ impl Checker {
                     .map(|p| {
                         p.ty.as_ref()
                             .map(|t| Ty::from_type_expr(t, &self.enum_names, &self.class_names, &self.trait_names))
+                            .or_else(|| expected_param.clone())
                             .unwrap_or(Ty::Unknown)
                     })
                     .collect();
@@ -1949,18 +3438,33 @@ impl Checker {
                         self.err(*span, format!("cannot capture File '{name}' in a closure"));
                     }
                 }
-                let explicit_ret = ret.as_ref().map(|rt| {
-                    Ty::from_type_expr(rt, &self.enum_names, &self.class_names, &self.trait_names)
-                });
+                let explicit_ret = if *ret_fallible {
+                    let inner = ret
+                        .as_ref()
+                        .map(|rt| {
+                            Ty::from_type_expr(rt, &self.enum_names, &self.class_names, &self.trait_names)
+                        })
+                        .unwrap_or(Ty::Unit);
+                    Some(Ty::Fallible(Box::new(inner)))
+                } else {
+                    ret.as_ref().map(|rt| {
+                        Ty::from_type_expr(rt, &self.enum_names, &self.class_names, &self.trait_names)
+                    })
+                };
                 let prev_ret_fallible = self.current_ret_fallible;
                 let prev_ret_ty = self.current_ret_ty.clone();
                 let prev_inferred = self.inferred_lambda_ret.take();
-                self.current_ret_fallible = false;
+                let prev_loop_depth = std::mem::replace(&mut self.loop_depth, 0);
+                self.current_ret_fallible = *ret_fallible;
                 self.current_ret_ty = explicit_ret.clone().unwrap_or(Ty::Unknown);
                 self.lambda_bases.push(self.scopes.len());
                 self.push_scope();
                 for (p, pt) in params.iter().zip(param_tys.iter()) {
+                    self.validate_ty(pt, p.span);
                     self.define(p.name.clone(), pt.clone(), false);
+                }
+                if let Some(et) = &explicit_ret {
+                    self.validate_ty(et, *span);
                 }
                 let mut expr_ret = Ty::Unit;
                 for (i, s) in body.iter().enumerate() {
@@ -1974,6 +3478,7 @@ impl Checker {
                 }
                 self.pop_scope();
                 self.lambda_bases.pop();
+                self.loop_depth = prev_loop_depth;
                 let inferred = self.inferred_lambda_ret.take();
                 self.inferred_lambda_ret = prev_inferred;
                 self.current_ret_fallible = prev_ret_fallible;
