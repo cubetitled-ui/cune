@@ -67,6 +67,8 @@
 | `.join(sep)` для `[str]`, `[int]`, `[float]`, `[bool]` + ошибка для остальных | `runtime/src/lib.rs`, `llvm_codegen/calls.rs`, `sema.rs` | тот же тест |
 | `float.toFixed(precision)` | `runtime/src/lib.rs`, `llvm_codegen/{types,calls}.rs`, `sema.rs` | тот же тест |
 | `io.writeBytes(bytes: [int])` | `runtime/src/lib.rs`, `llvm_codegen/{types,calls,mod}.rs`, `sema.rs` | тот же тест |
+| `format(template, ...)` (`%d`, `%s`, `%f`, `%.Nf`, `%%`) | `lib.rs` (`parse_format_template`), `sema.rs`, `llvm_codegen/{types,calls}.rs` | `e2e_format_builtin_and_io_read_bytes_asan` |
+| `io.readBytes() -> [int]!` | `runtime/src/lib.rs`, `llvm_codegen/{types,calls,mod}.rs`, `sema.rs` | `e2e_format_builtin_and_io_read_bytes_asan` |
 | Мутация элементов через `let`/параметр; guard от мутации во время `for` сохранён | `sema.rs` | `e2e_ergonomics_...` |
 | `[int].u64At`/`.slice` в выводе типов | `llvm_codegen/types.rs` | `e2e_ergonomics_...` |
 | Ошибки компиляции вместо тихого `0`/невалидного IR для неизвестных методов и `print` неподдерживаемых типов | `sema.rs` | `sema_rejects_unprintable_and_unknown_primitive_methods` |
@@ -77,11 +79,11 @@
 
 | Приоритет | Идея | Почему | Стоимость/риск |
 |---|---|---|---|
-| P0 | **Форматирование строк**: `"%.2f"`-подобный `format` или мини-спецификаторы в интерполяции `"{x:.2f}"` | Сейчас есть только `.toFixed`, `.padLeft`; для отчётов всё равно нужны склейки | Средняя; делать без изменения горячего пути интерполяции через fast-path |
+| ~~P0~~ сделано | **`format(template, ...)`** со спецификаторами `%d`, `%s`, `%f`, `%.Nf`, `%%` (parse на этапе компиляции) | Убирает ручные склейки и `+0.5`; для float без уточнения — `cune_fmt_float` | Низкая/средняя; горячий путь интерполяции не тронут |
 | P0 | **Стандартный regex** (или тонкая обёртка над Rust-реализацией в runtime) | Главный барьер для текстовых задач и Benchmarks Game | Средняя/высокая; regex не должен попадать в бинарники без использования (LLVM уже делает dead-strip) |
 | P1 | **Bigint** (`int` расширяемый или `BigInt` в stdlib) | Нужен для криптографии, `pidigits`, точных вычислений | Средняя; отдельный тип, не менять `int` (i64) |
 | P1 | **Байтовое представление строк без 8× раздутия** (`[u8]`/`bytes` view) | `.bytes()` на 10 МБ = 80 МБ; BG reverse-complement RSS 181 МБ | Средняя/высокая; нужен новый тип или view-API |
-| P1 | **Прямой ввод байтов stdin** (`io.readBytes`) и `io.write` без копий | Симметрия с `io.writeBytes`; бинарные протоколы | Низкая |
+| ~~P1~~ сделано | **Прямой ввод байтов stdin** `io.readBytes() -> [int]!` | Симметрия с `io.writeBytes`; бинарные протоколы | Низкая |
 | P1 | **Именованные аргументы с дефолтами для пользовательских функций** | Сейчас есть только позиционные вызовы (кроме классов) | Средняя; изменить вывод/порядок аргументов без потери скорости |
 | P2 | **`str[index]` как байт/быстрый доступ к ASCII** | Сейчас Unicode-семантика; для парсеров это дорого; уже есть `byteAt`, но он медленный | Средняя; нужен явный API вроде `asciiAt` |
 | P2 | **`for i in start..end step k`** и `while let` | Частые циклы | Низкая |
@@ -108,7 +110,7 @@
 
 ## 5. Проверка после изменений
 
-- `compiler`: 155 integration + 1 unit tests (см. итоговый отчёт).
+- `compiler`: 156 integration + 1 unit tests (см. итоговый отчёт).
 - `cune`: 9 unit + 8 CLI tests.
 - `honest_extra` и `polybench-honest` перезапускаются на финальном бинаре; результаты — в
   `NOTES.md` и `README.md`.

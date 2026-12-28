@@ -8368,6 +8368,38 @@ pub extern "C" fn cune_io_read_all_raw(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn cune_io_read_all_bytes_raw(
+    ok: *mut bool,
+    err_out: *mut *const c_char,
+) -> *mut CuneArr {
+    use std::io::Read;
+    let mut bytes: Vec<u8> = Vec::new();
+    match std::io::stdin().read_to_end(&mut bytes) {
+        Ok(_) => {
+            let arr = cune_arr_new_cap(8, bytes.len());
+            unsafe {
+                let buf = &mut *(*arr).buf;
+                let dst = buf.raw_data as *mut i64;
+                for (i, b) in bytes.iter().enumerate() {
+                    *dst.add(i) = *b as i64;
+                }
+                buf.len = bytes.len();
+                buf.sync_data_len();
+                *ok = true;
+            }
+            arr
+        }
+        Err(e) => {
+            unsafe {
+                *ok = false;
+                *err_out = track_string(e.to_string());
+            }
+            ptr::null_mut()
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn cune_io_write(s: *const c_char) {
     let rs = unsafe { cstr_to_str(s) };
     let mut out = std::io::stdout();

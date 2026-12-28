@@ -31,7 +31,7 @@ impl LlvmCodegen {
                     | ("io", "readAll") | ("sys", "cwd") | ("sys", "capture") | ("path", "abs") => {
                         return LTy::Res(Box::new(LTy::Str));
                     }
-                    ("fs", "readBytes") => return LTy::Res(Box::new(LTy::Array(Box::new(LTy::Int)))),
+                    ("fs", "readBytes") | ("io", "readBytes") => return LTy::Res(Box::new(LTy::Array(Box::new(LTy::Int)))),
                     ("fs", "write") | ("fs", "append") | ("fs", "writeBytes") | ("fs", "writeInts") | ("fs", "remove") | ("fs", "removeAll")
                     | ("fs", "mkdir") | ("fs", "copy") | ("fs", "rename") | ("sys", "chdir")
                     | ("fs", "forEachLine") => {
@@ -191,7 +191,7 @@ impl LlvmCodegen {
                     LTy::Res(Box::new(LTy::Float))
                 };
             }
-            if n == "str" { return LTy::Str; }
+            if n == "str" || n == "format" { return LTy::Str; }
             if n == "Path" { return LTy::Path; }
             if n == "openFile" { return LTy::Res(Box::new(LTy::File)); }
             if n == "spawn" { return LTy::Task; }

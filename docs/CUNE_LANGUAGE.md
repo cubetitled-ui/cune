@@ -353,7 +353,7 @@ fun main() {
 
 ## 15. Встроенное и модули
 
-- `print(x)`, `eprint(x)`, `assert(cond)` / `assert(cond, msg)`, `sys.args() -> [str]`, `sys.env(key) -> str?`, `sys.exit(code)`. `print`/`eprint` принимают `int`, `float`, `bool`, `str`, `Path`, `enum`, `class`, `[T]`, `fun`; для `T?`/`T!` сначала нужно распаковать значение (`or`, `?`, `if let`) — иначе ошибка компиляции.
+- `print(x)`, `eprint(x)`, `assert(cond)` / `assert(cond, msg)`, `format(template, ...)`, `sys.args() -> [str]`, `sys.env(key) -> str?`, `sys.exit(code)`. `print`/`eprint` принимают `int`, `float`, `bool`, `str`, `Path`, `enum`, `class`, `[T]`, `fun`; для `T?`/`T!` сначала нужно распаковать значение (`or`, `?`, `if let`) — иначе ошибка компиляции.
 - `math`: `math.abs`, `math.min`, `math.max`, `math.clamp`, `math.sqrt`, `math.pow`, `math.floor`, `math.ceil`, `math.round`, `math.sin`, `math.cos`, `math.tan`, `math.log`, `math.pi()`.
 - Python-подобные преобразования:
   - `int(text) -> int!` — разбор строки (ошибка на нечисле); алиас `parseInt(text)`.
@@ -362,7 +362,7 @@ fun main() {
   - `str(x)` — в строку для `int`, `float`, `bool`, `str`, `enum`, `class`, `[T]`.
 - `import core.fs;` / `core.io;` / `core.json;` / `core.toml;` / `core.csv;` / `core.sys;` / `core.math;` / `core.time;` / `core.rand;` / `core.path;` (неизвестный `core.*` отклоняется при компиляции).
 - `fs`: `read`, `readBytes` (`[int]!`, байты 0..255), `readRaw` (`str!`, сырые байты для `byteLen`/`byteAt`/`u64At`), `write`, `writeBytes(path, bytes: [int])`, `writeInts(path, values: [int])` (8 LE-байт на элемент), `append`, `exists`, `isDir`, `isFile`, `size`, `listDir`, `mkdir`, `copy`, `rename`, `remove`, `removeAll` (принимают `str` или `Path`).
-- `io`: `readLine() -> str?`, `readAll() -> str!`, `write(s)`, `writeln(s)`, `ewrite(s)`, `writeBytes(bytes: [int])` (побайтовая запись в stdout без пути `/dev/stdout`), `flush()`.
+- `io`: `readLine() -> str?`, `readAll() -> str!`, `readBytes() -> [int]!` (все байты stdin, 0..255), `write(s)`, `writeln(s)`, `ewrite(s)`, `writeBytes(bytes: [int])` (побайтовая запись в stdout без пути `/dev/stdout`), `flush()`.
 - `sys`: `args() -> [str]`, `env(key) -> str?`, `home() -> str?`, `cwd() -> str!`, `chdir(p) -> !`, `platform() -> str`, `arch() -> str`, `pid() -> int`, `exec(cmd, args) -> int!`, `capture(cmd, args) -> str!`, `exit(code)`.
 - `math`: `abs`, `sign`, `min`, `max`, `clamp`, `sqrt`, `pow`, `floor`, `ceil`, `round`, `trunc`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `hypot`, `exp`, `log`, `log2`, `log10`, `pi()`, `e()`, `tau()`.
 - `time`: `nowMs() -> int`, `nowSecs() -> int`, `monotonicNs() -> int`, `sleepMs(ms: int)`.
@@ -424,6 +424,7 @@ extern "c" fun c_strlen(s: str) -> usize as "strlen";
 - **Ошибочные функции и лямбды**: типы `fun(T) -> R!` и `fun(T) -> !`, а также лямбды `fun(x: int) -> int! { ... }` и `fun(x: int) -> ! { ... }`. Внутри работают `fail` и `?`.
 - **Блоки `or { ... }` и `or err e { ... }`**: последнее выражение в блоке теперь возвращается как fallback-значение (в т.ч. `let x = f() or err e { print(e); -1 };`).
 - **Строки и математика**: `str.{padLeft(w, pad), padRight(w, pad), count(sub)}`, `math.{deg(rad), rad(deg)}`.
+- **`format(template, ...)`**: printf-подобное форматирование по строковому литералу: `%d` (int), `%s` (любое печатаемое значение), `%f` (float), `%.Nf` (float с N знаками, 0..=20), `%%` (процент). Шаблон должен быть строковым литералом; число и типы аргументов проверяются компилятором, в рантайме шаблон не парсится. Пример: `format("cpu=%.2f ms, n=%d, %%", x, n)`.
 - **Интерактивный REPL**: `cune repl` (поддерживает многострочный ввод, `:help`, `:list`, `:ir`, `:reset`, `:quit`, а также зависимости текущего `cune.toml`).
 - **Перегрузка операторов**: на классах можно определять `__add__`, `__sub__`, `__mul__`, `__div__`, `__mod__`, `__neg__`, `__eq__` (`!=` отрицается автоматически).
 - **`or retry N`**: контекстный повтор падающего выражения `let x = flaky() or retry 3;` (до `N` дополнительных попыток; если все неудачны — ошибка уходит дальше).

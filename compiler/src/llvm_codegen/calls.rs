@@ -71,6 +71,77 @@ impl LlvmCodegen {
         out
     }
 
+    fn format_push_part(&mut self, acc: &mut Option<String>, part: String) {
+        match acc.take() {
+            None => *acc = Some(part),
+            Some(a) => {
+                let r = self.reg();
+                let _ = writeln!(self.body, "  {r} = call ptr @cune_str_cat(ptr {a}, ptr {part})");
+                *acc = Some(r);
+            }
+        }
+    }
+
+    fn emit_format_call(&mut self, args: &[CallArg]) -> String {
+        let template = match &args[0].value {
+            Expr::Str(t, _) => t.clone(),
+            _ => String::new(),
+        };
+        let parts = crate::parse_format_template(&template).unwrap_or_default();
+        let mut acc: Option<String> = None;
+        let mut ai = 1usize;
+        for part in parts {
+            match part {
+                crate::FormatPart::Lit(t) => {
+                    if !t.is_empty() {
+                        let p = self.emit_str_ptr(&t);
+                        self.format_push_part(&mut acc, p);
+                    }
+                }
+                crate::FormatPart::Int => {
+                    let v = self.emit_expr(&args[ai].value, Some(&LTy::Int));
+                    let p = self.reg();
+                    let _ = writeln!(self.body, "  {p} = call ptr @cune_fmt_int(i64 {v})");
+                    self.format_push_part(&mut acc, p);
+                    ai += 1;
+                }
+                crate::FormatPart::Float => {
+                    let v = self.emit_expr(&args[ai].value, Some(&LTy::Float));
+                    let p = self.reg();
+                    let _ = writeln!(self.body, "  {p} = call ptr @cune_fmt_float(double {v})");
+                    self.format_push_part(&mut acc, p);
+                    ai += 1;
+                }
+                crate::FormatPart::FixedFloat(n) => {
+                    let v = self.emit_expr(&args[ai].value, Some(&LTy::Float));
+                    let p = self.reg();
+                    let _ = writeln!(self.body, "  {p} = call ptr @cune_float_to_fixed(double {v}, i64 {n})");
+                    self.format_push_part(&mut acc, p);
+                    ai += 1;
+                }
+                crate::FormatPart::Str => {
+                    let a = &args[ai];
+                    let ty = self.infer_lty(&a.value);
+                    let p = if ty == LTy::Str || ty == LTy::Path {
+                        self.emit_expr(&a.value, None)
+                    } else {
+                        let v = self.emit_expr(&a.value, None);
+                        let mut tmp = String::new();
+                        let fp = self.fmt_value_into(&mut tmp, &v, &ty, false);
+                        self.body.push_str(&tmp);
+                        if Self::is_fresh_arr_expr(&a.value) {
+                            let _ = writeln!(self.body, "  call void @cune_arr_free(ptr {v})");
+                        }
+                        fp
+                    };
+                    self.format_push_part(&mut acc, p);
+                    ai += 1;
+                }
+            }
+        }
+        acc.unwrap_or_else(|| self.emit_str_ptr(""))
+    }
+
     pub(super) fn emit_call(
         &mut self,
         callee: &Expr,
@@ -89,6 +160,9 @@ impl LlvmCodegen {
             return self.emit_closure_call(callee, &params, &ret, args);
         }
         if let Expr::Ident(name, _) = callee {
+            if name == "format" && !args.is_empty() {
+                return self.emit_format_call(args);
+            }
             if name == "assert" && (args.len() == 1 || args.len() == 2) {
                 let cond = self.emit_expr(&args[0].value, Some(&LTy::Bool));
                 let msg = if let Some(ma) = args.get(1) {
@@ -757,6 +831,28 @@ impl LlvmCodegen {
                         if !Self::is_borrowed_class_expr(&args[1].value) {
                             let _ = writeln!(self.body, "  call void @cune_arr_free(ptr {av})");
                         }
+                        let _ = writeln!(self.body, "  {ok} = load i1, ptr {okp}");
+                        let _ = writeln!(self.body, "  {err} = load ptr, ptr {errp}");
+                        let _ = writeln!(self.body, "  {e} = insertvalue %CuneError zeroinitializer, ptr {err}, 0");
+                        let _ = writeln!(self.body, "  {r1} = insertvalue %CuneRes_ptr zeroinitializer, i1 {ok}, 0");
+                        let _ = writeln!(self.body, "  {r2} = insertvalue %CuneRes_ptr {r1}, ptr {s}, 1");
+                        let _ = writeln!(self.body, "  {r3} = insertvalue %CuneRes_ptr {r2}, %CuneError {e}, 2");
+                        return r3;
+                    }
+                    ("io", "readBytes") => {
+                        let okp = self.reg();
+                        let errp = self.reg();
+                        let s = self.reg();
+                        let ok = self.reg();
+                        let err = self.reg();
+                        let e = self.reg();
+                        let r1 = self.reg();
+                        let r2 = self.reg();
+                        let r3 = self.reg();
+                        let _ = writeln!(self.body, "  {okp} = alloca i1");
+                        let _ = writeln!(self.body, "  {errp} = alloca ptr");
+                        let _ = writeln!(self.body, "  store ptr null, ptr {errp}");
+                        let _ = writeln!(self.body, "  {s} = call ptr @cune_io_read_all_bytes_raw(ptr {okp}, ptr {errp})");
                         let _ = writeln!(self.body, "  {ok} = load i1, ptr {okp}");
                         let _ = writeln!(self.body, "  {err} = load ptr, ptr {errp}");
                         let _ = writeln!(self.body, "  {e} = insertvalue %CuneError zeroinitializer, ptr {err}, 0");

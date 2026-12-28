@@ -6282,3 +6282,37 @@ fun main() {
     let err2 = compile_to_c(bad_ty).unwrap_err();
     assert!(err2.contains("constant 'X' declared as Str"), "got:\n{err2}");
 }
+
+#[test]
+fn e2e_format_builtin_and_io_read_bytes_asan() {
+    let src = r#"
+import core.io;
+
+fun main() -> ! {
+    let b = io.readBytes()?;
+    print(format("bytes=%d first=%s %.2f %% last=%d", b.len(), b[0] == 72, 3.14159, b[2]));
+    print(format("no-specs"));
+    print(format("%f", 2.5));
+}
+"#;
+    let (code, stdout, stderr) = run_c_program_asan_stdin("e2e_format_read_bytes", src, "Hi\n");
+    assert_eq!(code, 0, "stderr:\n{stderr}");
+    assert_eq!(
+        stdout.trim(),
+        "bytes=3 first=true 3.14 % last=10\nno-specs\n2.5",
+        "stderr:\n{stderr}"
+    );
+
+    let bad_cases = [
+        ("fun main() { print(format(\"%d %d\", 1)); }\n", "expects 2 argument(s), got 1"),
+        ("fun main() { print(format(\"%q\", 1)); }\n", "unknown format specifier"),
+        ("fun main() { print(format(\"%.21f\", 1.0)); }\n", "too large"),
+        ("fun main() { let t = \"%d\"; print(format(t, 1)); }\n", "must be a string literal"),
+        ("fun main() { print(format(\"%d\", \"x\")); }\n", "format %d expects int"),
+        ("fun main() { print(format(\"%f\", 1)); }\n", "format %f expects float"),
+    ];
+    for (src, needle) in bad_cases {
+        let err = compile_to_c(src).unwrap_err();
+        assert!(err.contains(needle), "source:\n{src}\nexpected '{needle}', got:\n{err}");
+    }
+}

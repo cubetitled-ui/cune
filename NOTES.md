@@ -460,3 +460,15 @@
   - `format`/printf-спецификаторы в интерполяции не реализованы (есть только `.toFixed`).
   - `or` по-прежнему имеет низкий приоритет — задокументировано правило `(opt or 0) == 1`; менять грамматику не стали, чтобы не ломать fallback-выражения.
   - Сравнение `polybench-honest` шумит на текущем хосте; необходимо прогонять на `taskset -c` свободных ядер или без фоновых процессов.
+
+## 2026-12-28 (format + io.readBytes; финальная проверка)
+- **Добавлено**:
+  - `format(template, ...)` — printf-подобное форматирование по строковому литералу: `%d` (int), `%s` (печатаемое значение), `%f` (float), `%.Nf` (фиксированное число знаков, `0 <= N <= 20`), `%%` (процент). Парсер шаблона (`compiler/src/lib.rs::parse_format_template`) и проверка количества/типов аргументов выполняются на этапе компиляции; в рантайме шаблон не парсится, литеральные куски и аргументы склеиваются кодогеном через `cune_str_cat`/`cune_fmt_int`/`cune_fmt_float`/`cune_float_to_fixed`. Неверный спецификатор, нелитеральный шаблон, неверное число или тип аргументов — ошибка компиляции.
+  - `io.readBytes() -> [int]!` — чтение всех байтов stdin (0..255), симметрично `io.writeBytes(bytes: [int])`. Runtime: `cune_io_read_all_bytes_raw` (`compiler/src/llvm_codegen/types.rs`, `calls.rs`, `mod.rs`, `sema.rs`, `runtime/src/lib.rs`).
+- **Документация**: обновлены `docs/CUNE_LANGUAGE.md`, `docs/ERGONOMICS.md`, `README.md`.
+- **Проверено**:
+  - `CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path compiler/Cargo.toml --release -j 1` → **1 unit + 156 integration passed** (0 failed), включая `e2e_format_builtin_and_io_read_bytes_asan` и негативные sema-кейсы (`%d`/`%f` типы, число аргументов, `%q`, `%.21f`, нелитеральный шаблон).
+  - `CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path cune/Cargo.toml --release -j 1` → **9 unit + 8 CLI passed**.
+  - `honest_extra` (`--langs cpp,cune --seeds 1,2 --runs 3`): **0 mismatches, 0 failures, geomean cune/cpp = 0.996×**; худшие: `attn_layernorm` 1.30×, `kmeans_3d` 1.19×, `log_session_agg` 1.13×, `dijkstra_sparse` 1.09×, `bpe_vocab` 1.08×.
+  - `polybench-honest` (small, runs=5, cold-runs=15, `--skip-http`, 7 языков, все 15 задач cune, все checksum совпали): максимум cune/C++ **1.28×** (`cpu-nbody-grid`), ни одной задачи >1.5×. Индексы cune: `IDX-CPU 963`, `IDX-MEM 935`, `IDX-MEM-RSS 1479`, `IDX-IO 1066`, `IDX-CONC-PIPE 963`, `IDX-START 1594`, `IDX-START-RSS 1609`, `IDX-DEV-BUILD 5215`, `IDX-DEV-SIZE 60`. Разброс из-за нагрузки хоста: отдельные прогоны давали max 1.45× и выбросы до 2.42×; повтор `cpu-sieve-primes` — 1.20–1.37×.
+- **Не проверено**: используемые в `format` значения классов/массивов форматируются через существующий `fmt_value_into` (проверено на массиве и bool в тесте); глубоко вложенные `[[T]]` в `%s` отдельным тестом не проверялись.

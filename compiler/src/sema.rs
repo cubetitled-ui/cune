@@ -171,6 +171,23 @@ impl Checker {
         }
     }
 
+    fn is_printable_ty(ty: &Ty) -> bool {
+        matches!(
+            ty,
+            Ty::Int
+                | Ty::Float
+                | Ty::Bool
+                | Ty::Str
+                | Ty::Path
+                | Ty::Enum(_)
+                | Ty::Class(_)
+                | Ty::Array(_)
+                | Ty::Fn(..)
+                | Ty::Unit
+                | Ty::Unknown
+        )
+    }
+
     pub fn check_program(&mut self, prog: &Program) -> Result<(), Vec<SemaError>> {
         // First pass: register declarations.
         for item in &prog.items {
@@ -1114,6 +1131,7 @@ impl Checker {
                             | "int"
                             | "float"
                             | "str"
+                            | "format"
                             | "openFile"
                             | "Path"
                             | "File"
@@ -1929,6 +1947,12 @@ impl Checker {
                                         self.err(*span, format!("'io.readAll' expects 0 arguments, got {}", args.len()));
                                     }
                                     Ty::Fallible(Box::new(Ty::Str))
+                                }
+                                "readBytes" => {
+                                    if !args.is_empty() {
+                                        self.err(*span, format!("'io.readBytes' expects 0 arguments, got {}", args.len()));
+                                    }
+                                    Ty::Fallible(Box::new(Ty::Array(Box::new(Ty::Int))))
                                 }
                                 "write" | "writeln" | "ewrite" => {
                                     if args.len() != 1 {
@@ -2761,6 +2785,76 @@ impl Checker {
                         self.check_closure_call(&params, &ret, args, *span);
                         return *ret;
                     }
+                    if name == "format" {
+                        if args.is_empty() {
+                            self.err(*span, "format expects at least 1 argument");
+                            return Ty::Str;
+                        }
+                        let tpl_ty = self.check_expr(&args[0].value);
+                        if !self.ty_compatible(&Ty::Str, &tpl_ty) {
+                            self.err(args[0].value.span(), format!("format template must be str, got {tpl_ty:?}"));
+                        }
+                        let template = match &args[0].value {
+                            Expr::Str(t, _) => Some(t.clone()),
+                            _ => None,
+                        };
+                        match template {
+                            None => self.err(
+                                args[0].value.span(),
+                                "format template must be a string literal",
+                            ),
+                            Some(t) => match crate::parse_format_template(&t) {
+                                Err(e) => self.err(args[0].value.span(), format!("format: {e}")),
+                                Ok(parts) => {
+                                    let specs: Vec<&crate::FormatPart> = parts
+                                        .iter()
+                                        .filter(|p| !matches!(p, crate::FormatPart::Lit(_)))
+                                        .collect();
+                                    let expected = specs.len();
+                                    let got = args.len() - 1;
+                                    if expected != got {
+                                        self.err(
+                                            *span,
+                                            format!("format template expects {expected} argument(s), got {got}"),
+                                        );
+                                    }
+                                    for (i, spec) in specs.iter().enumerate() {
+                                        let Some(a) = args.get(i + 1) else { break };
+                                        let at = self.check_expr(&a.value);
+                                        match spec {
+                                            crate::FormatPart::Int => {
+                                                if !self.ty_compatible(&Ty::Int, &at) {
+                                                    self.err(
+                                                        a.value.span(),
+                                                        format!("format %d expects int, got {at:?}"),
+                                                    );
+                                                }
+                                            }
+                                            crate::FormatPart::Float
+                                            | crate::FormatPart::FixedFloat(_) => {
+                                                if !self.ty_compatible(&Ty::Float, &at) {
+                                                    self.err(
+                                                        a.value.span(),
+                                                        format!("format %f expects float, got {at:?}"),
+                                                    );
+                                                }
+                                            }
+                                            crate::FormatPart::Str => {
+                                                if !Self::is_printable_ty(&at) {
+                                                    self.err(
+                                                        a.value.span(),
+                                                        format!("format %s does not support {at:?}"),
+                                                    );
+                                                }
+                                            }
+                                            crate::FormatPart::Lit(_) => {}
+                                        }
+                                    }
+                                }
+                            },
+                        }
+                        return Ty::Str;
+                    }
                     if name == "assert" {
                         if args.is_empty() || args.len() > 2 {
                             self.err(*span, format!("assert expects 1 or 2 arguments, got {}", args.len()));
@@ -2783,20 +2877,7 @@ impl Checker {
                             self.err(*span, format!("{name} expects 1 argument, got {}", args.len()));
                         } else {
                             let at = self.check_expr(&args[0].value);
-                            if !matches!(
-                                at,
-                                Ty::Int
-                                    | Ty::Float
-                                    | Ty::Bool
-                                    | Ty::Str
-                                    | Ty::Path
-                                    | Ty::Enum(_)
-                                    | Ty::Class(_)
-                                    | Ty::Array(_)
-                                    | Ty::Fn { .. }
-                                    | Ty::Unit
-                                    | Ty::Unknown
-                            ) {
+                            if !Self::is_printable_ty(&at) {
                                 self.err(*span, format!("{name} does not support {at:?}; unwrap it first with 'or' or '?'"));
                             }
                         }

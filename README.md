@@ -31,7 +31,8 @@
 ## Эргономика (реализовано)
 
 - `const NAME = expr;` и `const NAME: T = expr;` на верхнем уровне (compile-time, zero runtime cost).
-- `Path("...")` наряду с `new Path("...")`; `float.toFixed(digits)`; `io.writeBytes(bytes: [int])`.
+- `Path("...")` наряду с `new Path("...")`; `float.toFixed(digits)`; `io.writeBytes(bytes: [int])`;
+  `io.readBytes() -> [int]!`; `format("... %d %s %.2f", ...)` с проверкой шаблона на этапе компиляции.
 - `.join(sep)` для `[str]`, `[int]`, `[float]`, `[bool]`.
 - Ссылочные коллекции мутируют элементы через `let` и обычные параметры; `var` нужен только для переприсваивания.
 - `while cond { ... }` как алиас условного цикла; научная запись float (`1.5e-03`);
@@ -78,7 +79,7 @@ CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path cune/Cargo.toml --r
 ```
 
 Последняя проверка (2026-12-28):
-- `compiler`: **1 unit + 152 integration tests passed** (ASan/LSan/TSan включены).
+- `compiler`: **1 unit + 156 integration tests passed** (ASan/LSan/TSan включены).
 - `cune`: **9 unit + 8 CLI tests passed**.
 - Примечание: `e2e_channel_shared_immutable_class_tsan` периодически падает с TSan
   data race при параллельном прогоне всего набора; отдельный повтор и последний полный
@@ -92,20 +93,20 @@ CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path cune/Cargo.toml --r
 
 - **`honest_extra`** (11 задач, `--langs cpp,cune --seeds 1,2 --runs 3`,
   `bench/honest_extra/harness/run.py`, финальный прогон 2026-12-28):
-  **0 mismatches, 0 failures, geomean cune/cpp = 0.992×**. Максимальное отношение
-  времени cune/C++ — `attn_layernorm` 1.21×, `kmeans_3d` 1.18×, `bpe_vocab` 1.10×,
-  `log_session_agg` 1.09×, `dijkstra_sparse` 1.05×.
+  **0 mismatches, 0 failures, geomean cune/cpp = 0.996×**. Максимальное отношение
+  времени cune/C++ — `attn_layernorm` 1.30×, `kmeans_3d` 1.19×, `log_session_agg` 1.13×,
+  `dijkstra_sparse` 1.09×, `bpe_vocab` 1.08×.
 - **`polybench-honest`** (small, runs=5, cold-runs=15, `--skip-http`, все 7 языков,
   все 15 задач cune, все checksum совпали; финальный прогон 2026-12-28): максимальное
-  отношение времени cune/C++ — **1.45×** (`mem-kv-churn`), ни одной задачи >1.5×.
-  Индексы cune: `IDX-CPU 940`, `IDX-MEM 898`, `IDX-MEM-RSS 1485`, `IDX-IO 928`,
-  `IDX-CONC-PIPE 975`, `IDX-START 892`, `IDX-START-RSS 1632`,
-  `IDX-DEV-BUILD 4583`, `IDX-DEV-SIZE 60` (C++ = 1000). Как и для Rust, задача
+  отношение времени cune/C++ — **1.28×** (`cpu-nbody-grid`), ни одной задачи >1.5×.
+  Индексы cune: `IDX-CPU 963`, `IDX-MEM 935`, `IDX-MEM-RSS 1479`, `IDX-IO 1066`,
+  `IDX-CONC-PIPE 963`, `IDX-START 1594`, `IDX-START-RSS 1609`,
+  `IDX-DEV-BUILD 5215`, `IDX-DEV-SIZE 60` (C++ = 1000). Как и для Rust, задача
   `str-regex-match` исключена из `IDX-IO` для cune и Blood: у них нет stdlib-regex,
   их реализации используют ручной матчер под фиксированные шаблоны (сырые времена
   остаются в таблице задач). На хосте с фоновой нагрузкой разброс между прогонами
-  заметный: в более тихом прогоне было max 1.26× и `IDX-CPU 988`, в шумном —
-  отдельные выбросы до 2.42×; повтор задачи `cpu-sieve-primes` дал 1.20–1.37×.
+  заметный: отдельные прогоны давали max 1.45× и выбросы до 2.42×; повтор задачи
+  `cpu-sieve-primes` дал 1.20–1.37×.
 - **Benchmarks Game** (10 задач, обычный `cune build --release`; отчёты —
   `bg-bench/compute/README.md`, `bg-bench/strings/README.md`): выводы совпали с C++.
   compute: `binary_trees` 0.67×, `nbody` 1.21×, `spectral_norm` 1.28×,

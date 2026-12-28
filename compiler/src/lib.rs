@@ -10,6 +10,95 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormatPart {
+    Lit(String),
+    Int,
+    Float,
+    FixedFloat(usize),
+    Str,
+}
+
+/// Parse a printf-style template for the built-in `format(template, ...)` function.
+/// Supported specifiers: `%%`, `%d`, `%s`, `%f`, `%.Nf` (0 <= N <= 20).
+pub fn parse_format_template(template: &str) -> Result<Vec<FormatPart>, String> {
+    let chars: Vec<char> = template.chars().collect();
+    let mut parts: Vec<FormatPart> = Vec::new();
+    let mut lit = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch != '%' {
+            lit.push(ch);
+            i += 1;
+            continue;
+        }
+        if i + 1 >= chars.len() {
+            return Err("trailing '%' in format template".to_string());
+        }
+        let next = chars[i + 1];
+        match next {
+            '%' => {
+                lit.push('%');
+                i += 2;
+            }
+            'd' => {
+                if !lit.is_empty() {
+                    parts.push(FormatPart::Lit(std::mem::take(&mut lit)));
+                }
+                parts.push(FormatPart::Int);
+                i += 2;
+            }
+            's' => {
+                if !lit.is_empty() {
+                    parts.push(FormatPart::Lit(std::mem::take(&mut lit)));
+                }
+                parts.push(FormatPart::Str);
+                i += 2;
+            }
+            'f' => {
+                if !lit.is_empty() {
+                    parts.push(FormatPart::Lit(std::mem::take(&mut lit)));
+                }
+                parts.push(FormatPart::Float);
+                i += 2;
+            }
+            '.' => {
+                let mut j = i + 2;
+                let mut digits = String::new();
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    digits.push(chars[j]);
+                    j += 1;
+                }
+                if digits.is_empty() || j >= chars.len() || chars[j] != 'f' {
+                    return Err(format!(
+                        "invalid format specifier starting at '%{}' (expected %.Nf)",
+                        chars[i + 1..].iter().take(6).collect::<String>()
+                    ));
+                }
+                let prec: usize = digits
+                    .parse()
+                    .map_err(|_| "invalid precision in format specifier".to_string())?;
+                if prec > 20 {
+                    return Err(format!("format precision {prec} is too large (max 20)"));
+                }
+                if !lit.is_empty() {
+                    parts.push(FormatPart::Lit(std::mem::take(&mut lit)));
+                }
+                parts.push(FormatPart::FixedFloat(prec));
+                i = j + 1;
+            }
+            other => {
+                return Err(format!("unknown format specifier '%{other}'"));
+            }
+        }
+    }
+    if !lit.is_empty() {
+        parts.push(FormatPart::Lit(lit));
+    }
+    Ok(parts)
+}
+
 pub fn format_diagnostic(source: &str, message: &str) -> String {
     if let Some((loc, _rest)) = message.split_once(": ") {
         if let Some((line_s, col_s)) = loc.split_once(':') {
