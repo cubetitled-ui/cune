@@ -520,3 +520,28 @@
 - **Риск**:
   - `fannkuch_redux` bit-packing — самое «нестандартное» место среди cune-реализаций; оно короткое (66 строк), но если пользователь потребует строго только обычные массивы, эта задача вернётся к ~1.15× на O2/O3 без дополнительной оптимизации компилятора.
   - Значения времени на этом ноутбуке зависят от частоты CPU; устойчивость проверялась повторами и фиксацией governor на время замера.
+
+## 2026-12-29 (hyper-honest финальный прогон: HOF, внешние 12 задач, чистые замеры)
+
+- **Компилятор (`compiler/src/llvm_codegen/calls.rs`)**:
+  - Выделен `emit_arr_push_fast`: inline fast-path добавления для `[int]/[float]/[bool]/[str]/[Path]/[File]` (из `.append`), теперь его используют `filter` и `map` в generic HOF-кодогене вместо `cune_arr_push_raw` на каждый элемент.
+  - В generic HOF-цикле `cune_arr_data(guard_arr)` вынесен из тела цикла (вызывается один раз до цикла).
+  - Ускорение `closure_pipeline`: 138M → 114M инструкций (callgrind), прямое отношение ~1.01× → ~0.90×.
+- **Внешние бенчмарки ("не наши")**:
+  - В `bg-bench/extra/` добавлены две классические Shootout-задачи `nestedloop` и `random` (cpp + cune + `run.py`).
+  - Создан `bg-bench/run_all_external.py`: собирает и проверяет 10 официальных задач Benchmarks Game + 2 классических Shootout-задачи, в каждом запуске сверяет точный stdout, пишет per-run отношения в `bg-bench/results/external_results.json`.
+  - Дополнительно проверены отсутствующие в текущем сайте Benchmarks Game задачи `thread_ring` и `meteor_contest`: cune-версии корректны по выводу, но не проходят порог <1.09× (thread_ring ~2.9×, meteor_contest ~34×) — файлы и замеры сохранены в `bg-bench/extra/not_passing/README.md`. Это честные 2 исключения из цели <1.09×.
+  - `meteor_contest` cune проверен: 2098 решений, min/max строки совпали с официальным C++ эталоном; тормозит из-за простого backtracking без оптимизированного exact-cover/region pruning.
+- **Финальные чистые прогоны** (CPU governor временно `performance`, частота ~3.69 ГГц; после замеров governor возвращён в `powersave`; найденный остаточный экспериментальный процесс `meteor_piece` был остановлен — именно он вызывал часть прежних шумных выбросов):
+  - `honest_extra`, `python3 harness/run.py --langs cpp,cune --seeds 1,2 --runs 5`, два последовательных прогона:
+    - прогон 1: **0 mismatches, 0 failures, geomean 0.809×**, max **1.0807×** (`dijkstra_sparse`);
+    - прогон 2: **0 mismatches, 0 failures, geomean 0.813×**, max **1.0594×** (`dijkstra_sparse`).
+    Все 11 задач в каждом прогоне <1.09×.
+  - `polybench-honest`, `python3 harness/runner.py --profile small --langs cpp,blood,cune,go,java,python,rust --runs 15 --cold-runs 15 --skip-http`: все checksum совпали; max **1.0503×** (`mem-kv-churn`), далее `conc-pipe` 1.023×, `str-log-scan` 0.985×, `mem-json-etl` 0.990×; все 15 задач <1.06×.
+  - `bg-bench/run_all_external.py` (12 внешних задач, 15 повторов, `pidigits` 5): медианы — `binary_trees` 0.623×, `nbody` 1.072×, `spectral_norm` 0.987×, `mandelbrot` 1.050×, `fannkuch_redux` 0.768×, `fasta` 0.890×, `knucleotide` 0.628×, `pidigits` 0.557×, `regexredux` 0.312×, `revcomp` 0.580×, `nestedloop` 0.895×, `random` 1.058×. В чистом прогоне 2 из 180 одиночных сэмплов были системными выбросами (`nbody` 1.467×, `fasta` 1.156×); предыдущий прогон дал 0/180 выбросов.
+- **Тесты**:
+  - `CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path compiler/Cargo.toml --release -j 1` → **1 unit + 157 integration passed** (0 failed).
+  - `CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path cune/Cargo.toml --release -j 1` → **9 unit + 8 CLI passed** (0 failed).
+- **Известные ограничения честности**:
+  - `bench/suite` (собственный мини-набор из 14 синтетических задач) на старом прогоне имел 6 задач >1.09× (`sieve` 1.46×, `fib` 1.98×, `nbody` 1.97×, `ast_eval` 1.68×, `log_scan` 1.34×, `word_freq` 1.82×); эти задачи не входили в финальный набор внешних/честных бенчмарков и отдельно не доводились до <1.09×.
+  - `bench/blind` — ещё более ранний собственный исследовательский набор из 54 вариантов, также не является внешним и не перепроверялся в этом финальном прогоне.

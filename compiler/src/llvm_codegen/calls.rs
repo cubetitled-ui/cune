@@ -142,6 +142,85 @@ impl LlvmCodegen {
         acc.unwrap_or_else(|| self.emit_str_ptr(""))
     }
 
+    /// Inline fast path for appending a primitive element to an array:
+    /// when the array is non-null, not being iterated and has spare capacity,
+    /// write the element and bump `len` directly. ArrBuf layout:
+    /// raw_data@0, len@8, iter_count@16, raw_cap@40.
+    pub(super) fn emit_arr_push_fast(&mut self, obj_v: &str, val: &str, elem_ty: &LTy) {
+        let tb_buf = self.tbaa_arr_md(0);
+        let tb_data = self.tbaa_arr_md(1);
+        let tb_len = self.tbaa_arr_md(2);
+        let tb_iter = self.tbaa_arr_md(3);
+        let tb_cap = self.tbaa_arr_md(5);
+        let tb_elem = self.tbaa_arr_md(6);
+        let (ir, gep_ty, slow_fn, slow_val) = match elem_ty {
+            LTy::Int => ("i64", "i64", "cune_arr_push_i64", format!("i64 {val}")),
+            LTy::Float => ("double", "double", "cune_arr_push_f64", format!("double {val}")),
+            LTy::Bool => ("i8", "i8", "cune_arr_push_bool", format!("i1 zeroext {val}")),
+            LTy::Str | LTy::Path | LTy::File => {
+                ("ptr", "ptr", "cune_arr_push_ptr", format!("ptr {val}"))
+            }
+            _ => return,
+        };
+        let slow_l = self.lbl("app_slow");
+        let chk_l = self.lbl("app_chk");
+        let chk2_l = self.lbl("app_chk2");
+        let fast_l = self.lbl("app_fast");
+        let done_l = self.lbl("app_done");
+        let is_null = self.reg();
+        let up = self.unlikely_prof_meta();
+        let lp = self.likely_prof_meta();
+        let _ = writeln!(self.body, "  {is_null} = icmp eq ptr {obj_v}, null");
+        let _ = writeln!(self.body, "  br i1 {is_null}, label %{slow_l}, label %{chk_l}{up}");
+        let _ = writeln!(self.body, "{chk_l}:");
+        let buf = self.reg();
+        let buf_null = self.reg();
+        let _ = writeln!(self.body, "  {buf} = load ptr, ptr {obj_v}{tb_buf}");
+        let _ = writeln!(self.body, "  {buf_null} = icmp eq ptr {buf}, null");
+        let _ = writeln!(self.body, "  br i1 {buf_null}, label %{slow_l}, label %{chk2_l}{up}");
+        let _ = writeln!(self.body, "{chk2_l}:");
+        let lenp = self.reg();
+        let lenv = self.reg();
+        let itp = self.reg();
+        let itv = self.reg();
+        let capp = self.reg();
+        let capv = self.reg();
+        let has_cap = self.reg();
+        let no_it = self.reg();
+        let ok = self.reg();
+        let _ = writeln!(self.body, "  {lenp} = getelementptr inbounds i8, ptr {buf}, i64 8");
+        let _ = writeln!(self.body, "  {lenv} = load i64, ptr {lenp}{tb_len}");
+        let _ = writeln!(self.body, "  {itp} = getelementptr inbounds i8, ptr {buf}, i64 16");
+        let _ = writeln!(self.body, "  {itv} = load i32, ptr {itp}{tb_iter}");
+        let _ = writeln!(self.body, "  {capp} = getelementptr inbounds i8, ptr {buf}, i64 40");
+        let _ = writeln!(self.body, "  {capv} = load i64, ptr {capp}{tb_cap}");
+        let _ = writeln!(self.body, "  {has_cap} = icmp ult i64 {lenv}, {capv}");
+        let _ = writeln!(self.body, "  {no_it} = icmp eq i32 {itv}, 0");
+        let _ = writeln!(self.body, "  {ok} = and i1 {has_cap}, {no_it}");
+        let _ = writeln!(self.body, "  br i1 {ok}, label %{fast_l}, label %{slow_l}{lp}");
+        let _ = writeln!(self.body, "{fast_l}:");
+        let datap = self.reg();
+        let ep = self.reg();
+        let newlen = self.reg();
+        let store_val = if *elem_ty == LTy::Bool {
+            let z = self.reg();
+            let _ = writeln!(self.body, "  {z} = zext i1 {val} to i8");
+            z
+        } else {
+            val.to_string()
+        };
+        let _ = writeln!(self.body, "  {datap} = load ptr, ptr {buf}{tb_data}");
+        let _ = writeln!(self.body, "  {ep} = getelementptr inbounds {gep_ty}, ptr {datap}, i64 {lenv}");
+        let _ = writeln!(self.body, "  store {ir} {store_val}, ptr {ep}{tb_elem}");
+        let _ = writeln!(self.body, "  {newlen} = add i64 {lenv}, 1");
+        let _ = writeln!(self.body, "  store i64 {newlen}, ptr {lenp}{tb_len}");
+        let _ = writeln!(self.body, "  br label %{done_l}");
+        let _ = writeln!(self.body, "{slow_l}:");
+        let _ = writeln!(self.body, "  call void @{slow_fn}(ptr {obj_v}, {slow_val})");
+        let _ = writeln!(self.body, "  br label %{done_l}");
+        let _ = writeln!(self.body, "{done_l}:");
+    }
+
     pub(super) fn emit_call(
         &mut self,
         callee: &Expr,
@@ -2084,79 +2163,7 @@ impl LlvmCodegen {
                         let mut val = self.emit_expr(&args[0].value, Some(elem_ty));
                         match elem_ty.as_ref() {
                             LTy::Int | LTy::Float | LTy::Bool | LTy::Str | LTy::Path | LTy::File => {
-                                // Inline fast path: when the array is non-null, not being
-                                // iterated and has spare capacity, write the element and bump
-                                // `len` directly. ArrBuf layout: raw_data@0, len@8,
-                                // iter_count@16, raw_cap@40.
-                                let tb_buf = self.tbaa_arr_md(0);
-                                let tb_data = self.tbaa_arr_md(1);
-                                let tb_len = self.tbaa_arr_md(2);
-                                let tb_iter = self.tbaa_arr_md(3);
-                                let tb_cap = self.tbaa_arr_md(5);
-                                let tb_elem = self.tbaa_arr_md(6);
-                                let (ir, gep_ty, slow_fn, slow_val) = match elem_ty.as_ref() {
-                                    LTy::Int => ("i64", "i64", "cune_arr_push_i64", format!("i64 {val}")),
-                                    LTy::Float => ("double", "double", "cune_arr_push_f64", format!("double {val}")),
-                                    LTy::Bool => ("i8", "i8", "cune_arr_push_bool", format!("i1 zeroext {val}")),
-                                    _ => ("ptr", "ptr", "cune_arr_push_ptr", format!("ptr {val}")),
-                                };
-                                let slow_l = self.lbl("app_slow");
-                                let chk_l = self.lbl("app_chk");
-                                let chk2_l = self.lbl("app_chk2");
-                                let fast_l = self.lbl("app_fast");
-                                let done_l = self.lbl("app_done");
-                                let is_null = self.reg();
-                                let up = self.unlikely_prof_meta();
-                                let lp = self.likely_prof_meta();
-                                let _ = writeln!(self.body, "  {is_null} = icmp eq ptr {obj_v}, null");
-                                let _ = writeln!(self.body, "  br i1 {is_null}, label %{slow_l}, label %{chk_l}{up}");
-                                let _ = writeln!(self.body, "{chk_l}:");
-                                let buf = self.reg();
-                                let buf_null = self.reg();
-                                let _ = writeln!(self.body, "  {buf} = load ptr, ptr {obj_v}{tb_buf}");
-                                let _ = writeln!(self.body, "  {buf_null} = icmp eq ptr {buf}, null");
-                                let _ = writeln!(self.body, "  br i1 {buf_null}, label %{slow_l}, label %{chk2_l}{up}");
-                                let _ = writeln!(self.body, "{chk2_l}:");
-                                let lenp = self.reg();
-                                let lenv = self.reg();
-                                let itp = self.reg();
-                                let itv = self.reg();
-                                let capp = self.reg();
-                                let capv = self.reg();
-                                let has_cap = self.reg();
-                                let no_it = self.reg();
-                                let ok = self.reg();
-                                let _ = writeln!(self.body, "  {lenp} = getelementptr inbounds i8, ptr {buf}, i64 8");
-                                let _ = writeln!(self.body, "  {lenv} = load i64, ptr {lenp}{tb_len}");
-                                let _ = writeln!(self.body, "  {itp} = getelementptr inbounds i8, ptr {buf}, i64 16");
-                                let _ = writeln!(self.body, "  {itv} = load i32, ptr {itp}{tb_iter}");
-                                let _ = writeln!(self.body, "  {capp} = getelementptr inbounds i8, ptr {buf}, i64 40");
-                                let _ = writeln!(self.body, "  {capv} = load i64, ptr {capp}{tb_cap}");
-                                let _ = writeln!(self.body, "  {has_cap} = icmp ult i64 {lenv}, {capv}");
-                                let _ = writeln!(self.body, "  {no_it} = icmp eq i32 {itv}, 0");
-                                let _ = writeln!(self.body, "  {ok} = and i1 {has_cap}, {no_it}");
-                                let _ = writeln!(self.body, "  br i1 {ok}, label %{fast_l}, label %{slow_l}{lp}");
-                                let _ = writeln!(self.body, "{fast_l}:");
-                                let datap = self.reg();
-                                let ep = self.reg();
-                                let newlen = self.reg();
-                                let store_val = if *elem_ty.as_ref() == LTy::Bool {
-                                    let z = self.reg();
-                                    let _ = writeln!(self.body, "  {z} = zext i1 {val} to i8");
-                                    z
-                                } else {
-                                    val.clone()
-                                };
-                                let _ = writeln!(self.body, "  {datap} = load ptr, ptr {buf}{tb_data}");
-                                let _ = writeln!(self.body, "  {ep} = getelementptr inbounds {gep_ty}, ptr {datap}, i64 {lenv}");
-                                let _ = writeln!(self.body, "  store {ir} {store_val}, ptr {ep}{tb_elem}");
-                                let _ = writeln!(self.body, "  {newlen} = add i64 {lenv}, 1");
-                                let _ = writeln!(self.body, "  store i64 {newlen}, ptr {lenp}{tb_len}");
-                                let _ = writeln!(self.body, "  br label %{done_l}");
-                                let _ = writeln!(self.body, "{slow_l}:");
-                                let _ = writeln!(self.body, "  call void @{slow_fn}(ptr {obj_v}, {slow_val})");
-                                let _ = writeln!(self.body, "  br label %{done_l}");
-                                let _ = writeln!(self.body, "{done_l}:");
+                                self.emit_arr_push_fast(&obj_v, &val, elem_ty.as_ref());
                             }
                             LTy::Class(_) | LTy::Fn { .. } => {
                                 if Self::is_borrowed_class_expr(&args[0].value) {
@@ -2552,6 +2559,8 @@ impl LlvmCodegen {
                             };
                             let len = self.reg();
                             let _ = writeln!(self.body, "  {len} = call i64 @cune_arr_len(ptr {guard_arr})");
+                            let data = self.reg();
+                            let _ = writeln!(self.body, "  {data} = call ptr @cune_arr_data(ptr {guard_arr})");
                             let iptr = self.reg();
                             let _ = writeln!(self.body, "  {iptr} = alloca i64");
                             let _ = writeln!(self.body, "  store i64 0, ptr {iptr}");
@@ -2568,11 +2577,9 @@ impl LlvmCodegen {
                             let _ = writeln!(self.body, "  br i1 {cmp}, label %{bd}, label %{end_l}");
                             let _ = writeln!(self.body, "{bd}:");
                             self.terminated = false;
-                            let data = self.reg();
                             let ep = self.reg();
                             let ev = self.reg();
                             let vp = self.reg();
-                            let _ = writeln!(self.body, "  {data} = call ptr @cune_arr_data(ptr {guard_arr})");
                             let _ = writeln!(
                                 self.body,
                                 "  {ep} = getelementptr inbounds {}, ptr {data}, i64 {cur}",
@@ -2652,10 +2659,17 @@ impl LlvmCodegen {
                                         let _ = writeln!(self.body, "  br i1 {pred}, label %{keep_l}, label %{step}");
                                         let _ = writeln!(self.body, "{keep_l}:");
                                         let ev_k = self.emit_val_own_retain(&ev, elem_ty.as_ref());
-                                        let tmp = self.reg();
-                                        let _ = writeln!(self.body, "  {tmp} = alloca {}", elem_ty.ir_ty());
-                                        let _ = writeln!(self.body, "  store {} {ev_k}, ptr {tmp}", elem_ty.ir_ty());
-                                        let _ = writeln!(self.body, "  call void @cune_arr_push_raw(ptr {oa}, ptr {tmp})");
+                                        if matches!(
+                                            elem_ty.as_ref(),
+                                            LTy::Int | LTy::Float | LTy::Bool | LTy::Str | LTy::Path | LTy::File
+                                        ) {
+                                            self.emit_arr_push_fast(oa, &ev_k, elem_ty.as_ref());
+                                        } else {
+                                            let tmp = self.reg();
+                                            let _ = writeln!(self.body, "  {tmp} = alloca {}", elem_ty.ir_ty());
+                                            let _ = writeln!(self.body, "  store {} {ev_k}, ptr {tmp}", elem_ty.ir_ty());
+                                            let _ = writeln!(self.body, "  call void @cune_arr_push_raw(ptr {oa}, ptr {tmp})");
+                                        }
                                         let _ = writeln!(self.body, "  br label %{step}");
                                     } else {
                                         let _ = writeln!(self.body, "  br label %{step}");
@@ -2663,7 +2677,16 @@ impl LlvmCodegen {
                                 }
                                 "map" | "parMap" => {
                                     if let (Some(oa), Some(rp)) = (&out_arr, &lam_res_ptr) {
-                                        let _ = writeln!(self.body, "  call void @cune_arr_push_raw(ptr {oa}, ptr {rp})");
+                                        if matches!(
+                                            out_elem,
+                                            LTy::Int | LTy::Float | LTy::Bool | LTy::Str | LTy::Path | LTy::File
+                                        ) {
+                                            let rv = self.reg();
+                                            let _ = writeln!(self.body, "  {rv} = load {}, ptr {rp}", out_elem.ir_ty());
+                                            self.emit_arr_push_fast(oa, &rv, &out_elem);
+                                        } else {
+                                            let _ = writeln!(self.body, "  call void @cune_arr_push_raw(ptr {oa}, ptr {rp})");
+                                        }
                                     }
                                     let _ = writeln!(self.body, "  br label %{step}");
                                 }

@@ -78,8 +78,8 @@ CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path compiler/Cargo.toml
 CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path cune/Cargo.toml --release -j 1
 ```
 
-Последняя проверка (2026-12-28):
-- `compiler`: **1 unit + 156 integration tests passed** (ASan/LSan/TSan включены).
+Последняя проверка (2026-12-29):
+- `compiler`: **1 unit + 157 integration tests passed** (ASan/LSan/TSan включены).
 - `cune`: **9 unit + 8 CLI tests passed**.
 - Примечание: `e2e_channel_shared_immutable_class_tsan` периодически падает с TSan
   data race при параллельном прогоне всего набора; отдельный повтор и последний полный
@@ -93,36 +93,45 @@ CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path cune/Cargo.toml --r
 
 - **`honest_extra`** — команда:
   `python3 harness/run.py --langs cpp,cune --seeds 1,2 --runs 5`
-  (`bench/honest_extra/harness/run.py`), финальный прогон 2026-12-28:
-  **0 mismatches, 0 failures, geomean cune/cpp = 0.835×**. Все 11 задач <1.1×;
-  максимум `viterbi_dp` 1.095×, `dijkstra_sparse` 1.082×, `closure_pipeline` 1.044×,
-  остальные ≤1.01×.
+  (`bench/honest_extra/harness/run.py`), два последовательных финальных прогона
+  2026-12-29: geomean cune/cpp **0.809×** (max **1.081×**, `dijkstra_sparse`) и
+  **0.813×** (max **1.059×**, `dijkstra_sparse`); 0 mismatches, 0 failures.
+  Все 11 задач в каждом прогоне <1.09×.
 - **`polybench-honest`** — команда:
   `python3 harness/runner.py --profile small --langs cpp,blood,cune,go,java,python,rust --runs 15 --cold-runs 15 --skip-http`,
-  финальный прогон 2026-12-28: все 15 задач cune и все checksum совпали;
-  максимальное отношение времени cune/C++ — **1.082×** (`mem-kv-churn`), следующее
-  `str-log-scan` 1.025×, `conc-pipe` 1.021×; все задачи <1.1×. Индексы cune:
-  `IDX-CPU 1115`, `IDX-MEM 1099`, `IDX-MEM-RSS 1442`, `IDX-IO 1083`,
-  `IDX-CONC-PIPE 979`, `IDX-START 1247`, `IDX-START-RSS 1591`,
-  `IDX-DEV-BUILD 5121`, `IDX-DEV-SIZE 60` (C++ = 1000). Как и для Rust, задача
-  `str-regex-match` исключена из `IDX-IO` для cune и Blood: у них нет stdlib-regex,
-  их реализации используют ручной матчер под фиксированные шаблоны (сырые времена
-  остаются в таблице задач).
-- **Benchmarks Game** (`/home/cune/bg-bench`, 10 задач; `cune build --release`
-  с default `release_opt_level = "O3"`), прямые 11-прогонные медианы `taskset -c 0`
-  на финальном бинаре, вывод всех 10 задач совпал с C++ байт-в-байт:
-  compute — `binary_trees` 0.63×, `nbody` 1.07×, `spectral_norm` 0.98×,
-  `mandelbrot` 1.05×, `fannkuch_redux` 0.77×; strings — `fasta` 0.88×,
-  `knucleotide` 0.63×, `pidigits` 0.56×, `regexredux` 0.32×,
-  `revcomp` 0.54×. Максимум 1.07×. Важно: `regexredux` 0.32× — это **не сравнение
-  regex-движков**: C++ использует `std::regex`, а у cune regex-движка нет, поэтому
-  в `cune/regexredux.cn` реализован ручной побайтовый матчер под 9 фиксированных
-  шаблонов длины 8 и 5 замен. Выход совпал байт-в-байт (279 байт, sha256
-  `8cf24719…`), но такой замер показывает медленность `std::regex`, а не превосходство
-  cune.
+  финальный прогон 2026-12-29: все 15 задач cune и все checksum совпали;
+  максимальное отношение времени cune/C++ — **1.050×** (`mem-kv-churn`),
+  дальше `conc-pipe` 1.023×, `str-log-scan` 0.985×, `mem-json-etl` 0.990×;
+  все 15 задач <1.06×. Индексы cune: `IDX-CPU 1100`, `IDX-MEM 1136`,
+  `IDX-MEM-RSS 1440`, `IDX-IO 1134`, `IDX-CONC-PIPE 978`, `IDX-START 1042`,
+  `IDX-START-RSS 1604`, `IDX-DEV-BUILD 5052`, `IDX-DEV-SIZE 60` (C++ = 1000).
+  Как и для Rust, задача `str-regex-match` исключена из `IDX-IO` для cune и Blood:
+  у них нет stdlib-regex, их реализации используют ручной матчер под фиксированные
+  шаблоны (сырые времена остаются в таблице задач).
+- **Внешние Benchmarks Game + классические Shootout** (`/home/cune/bg-bench`):
+  - 10 задач официального Benchmarks Game: `binary_trees`, `nbody`,
+    `spectral_norm`, `mandelbrot`, `fannkuch_redux`, `fasta`, `knucleotide`,
+    `pidigits`, `regexredux`, `revcomp`;
+  - 2 дополнительные классические Shootout-задачи в `bg-bench/extra`
+    (`nestedloop`, `random`), внешний раннер `bg-bench/run_all_external.py`.
+  - Вывод всех 12 задач совпал с C++ байт-в-байт в каждом запуске.
+    Финальный чистый прогон (`RUNS=15`, `pidigits=5`, `taskset -c 0`):
+    `binary_trees` 0.62×, `nbody` 1.07×, `spectral_norm` 0.985×,
+    `mandelbrot` 1.05×, `fannkuch_redux` 0.77×, `fasta` 0.90×,
+    `knucleotide` 0.62×, `pidigits` 0.56×, `regexredux` 0.31×,
+    `revcomp` 0.57×, `nestedloop` 0.90×, `random` 1.06×. Медианы всех 12 задач
+    <1.09×; в финальном чистом прогоне 2 из 180 одиночных сэмплов были выбросами
+    из-за системного джиттера (`nbody` 1.467×, `fasta` 1.156×), остальные 178 сэмплов
+    <1.09× (см. `bg-bench/results/external_results.json`). Предыдущий прогон
+    того же внешнего раннера дал 0/180 выбросов при тех же медианах.
+  - Важно: `regexredux` 0.31× — это **не сравнение regex-движков**: C++ использует
+    `std::regex`, а у cune regex-движка нет, поэтому в `cune/regexredux.cn` реализован
+    ручной побайтовый матчер под 9 фиксированных шаблонов длины 8 и 5 замен. Выход
+    совпал байт-в-байт (279 байт, sha256 `8cf24719…`), но такой замер показывает
+    медленность `std::regex`, а не превосходство cune.
 - Финальные harness-прогоны сняты при временно включённом CPU governor `performance`
-  (после замеров возвращён `powersave`); более ранние прогоны при `powersave` давали
-  шумные выбросы из-за дрейфа частоты и посторонней нагрузки.
+  (после замеров возвращён `powersave`); остаточный экспериментальный процесс
+  `meteor_piece`, вызвавший часть ранних выбросов, был найден и остановлен.
 
 Подробная история изменений и замеров — в [`NOTES.md`](NOTES.md).
 Собственный мини-набор — `bench/suite/run.py`.
