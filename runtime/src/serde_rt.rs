@@ -1,17 +1,26 @@
 //! Pure-Rust JSON/TOML/CSV field parsing helpers for LLVM-generated serializers.
 
 use std::ffi::{c_char, c_void};
-use crate::{cstr_to_str, track_string, CuneArr, cune_arr_new, cune_arr_push_raw};
+use crate::{cstr_to_str, track_cstr_bytes, track_string, CuneArr, cune_arr_new_cap, cune_arr_push_ptr};
 
 pub struct CuneParser {
     bytes: Vec<u8>,
     pos: usize,
+    eof_err: bool,
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cune_parser_new(s: *const c_char) -> *mut CuneParser {
     let rs = unsafe { cstr_to_str(s) };
-    Box::into_raw(Box::new(CuneParser { bytes: rs.as_bytes().to_vec(), pos: 0 }))
+    Box::into_raw(Box::new(CuneParser { bytes: rs.as_bytes().to_vec(), pos: 0, eof_err: false }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cune_parser_had_error(p: *mut CuneParser) -> bool {
+    if p.is_null() {
+        return true;
+    }
+    unsafe { (*p).eof_err }
 }
 
 #[unsafe(no_mangle)]
@@ -48,14 +57,21 @@ pub extern "C" fn cune_json_at_obj_end(p: *mut CuneParser) -> bool {
     let p = unsafe { &mut *p };
     skip_ws(p);
     if p.pos >= p.bytes.len() {
+        p.eof_err = true;
         return true;
     }
     if p.bytes[p.pos] == b',' {
         p.pos += 1;
         skip_ws(p);
-    }
-    if p.pos >= p.bytes.len() {
-        return true;
+        if p.pos >= p.bytes.len() {
+            p.eof_err = true;
+            return true;
+        }
+        if p.bytes[p.pos] == b'}' {
+            p.eof_err = true;
+            p.pos += 1;
+            return true;
+        }
     }
     if p.bytes[p.pos] == b'}' {
         p.pos += 1;
@@ -76,6 +92,14 @@ pub extern "C" fn cune_json_expect_colon(p: *mut CuneParser) -> bool {
     } else {
         false
     }
+}
+
+fn parse_hex4(bytes: &[u8], pos: usize) -> Option<u16> {
+    if pos + 4 > bytes.len() {
+        return None;
+    }
+    let s = std::str::from_utf8(&bytes[pos..pos + 4]).ok()?;
+    u16::from_str_radix(s, 16).ok()
 }
 
 #[unsafe(no_mangle)]
@@ -99,7 +123,47 @@ pub extern "C" fn cune_json_parse_str(p: *mut CuneParser, ok: *mut bool) -> *con
                 b'n' => out.push(b'\n'),
                 b'r' => out.push(b'\r'),
                 b't' => out.push(b'\t'),
-                b => out.push(b),
+                b'b' => out.push(0x08),
+                b'f' => out.push(0x0C),
+                b'"' => out.push(b'"'),
+                b'\\' => out.push(b'\\'),
+                b'/' => out.push(b'/'),
+                b'u' => {
+                    let Some(u1) = parse_hex4(&p.bytes, p.pos + 1) else {
+                        unsafe { *ok = false };
+                        return std::ptr::null();
+                    };
+                    p.pos += 4;
+                    let ch = if (0xD800..=0xDBFF).contains(&u1) {
+                        if p.pos + 2 >= p.bytes.len() || p.bytes[p.pos + 1] != b'\\' || p.bytes[p.pos + 2] != b'u' {
+                            unsafe { *ok = false };
+                            return std::ptr::null();
+                        }
+                        let Some(u2) = parse_hex4(&p.bytes, p.pos + 3) else {
+                            unsafe { *ok = false };
+                            return std::ptr::null();
+                        };
+                        if !(0xDC00..=0xDFFF).contains(&u2) {
+                            unsafe { *ok = false };
+                            return std::ptr::null();
+                        }
+                        p.pos += 6;
+                        let cp = 0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                        char::from_u32(cp)
+                    } else {
+                        char::from_u32(u1 as u32)
+                    };
+                    let Some(c) = ch else {
+                        unsafe { *ok = false };
+                        return std::ptr::null();
+                    };
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                }
+                _ => {
+                    unsafe { *ok = false };
+                    return std::ptr::null();
+                }
             }
         } else {
             out.push(p.bytes[p.pos]);
@@ -210,12 +274,11 @@ pub extern "C" fn cune_json_skip_value(p: *mut CuneParser, ok: *mut bool) -> *co
             unsafe { *ok = sub_ok };
         }
         b'{' | b'[' => {
-            let open = p.bytes[p.pos];
-            let close = if open == b'{' { b'}' } else { b']' };
-            let mut depth = 1usize;
+            let mut stack: Vec<u8> = vec![if p.bytes[p.pos] == b'{' { b'}' } else { b']' }];
             p.pos += 1;
-            while p.pos < p.bytes.len() && depth > 0 {
-                if p.bytes[p.pos] == b'"' {
+            while p.pos < p.bytes.len() && !stack.is_empty() {
+                let b = p.bytes[p.pos];
+                if b == b'"' {
                     let mut sub_ok = false;
                     let _ = cune_json_parse_str(p, &mut sub_ok);
                     if !sub_ok {
@@ -224,14 +287,19 @@ pub extern "C" fn cune_json_skip_value(p: *mut CuneParser, ok: *mut bool) -> *co
                     }
                     continue;
                 }
-                if p.bytes[p.pos] == open {
-                    depth += 1;
-                } else if p.bytes[p.pos] == close {
-                    depth -= 1;
+                if b == b'{' {
+                    stack.push(b'}');
+                } else if b == b'[' {
+                    stack.push(b']');
+                } else if b == b'}' || b == b']' {
+                    if stack.pop() != Some(b) {
+                        unsafe { *ok = false };
+                        return std::ptr::null();
+                    }
                 }
                 p.pos += 1;
             }
-            unsafe { *ok = depth == 0 };
+            unsafe { *ok = stack.is_empty() };
         }
         _ => {
             while p.pos < p.bytes.len() && !is_delim(p.bytes[p.pos]) {
@@ -261,13 +329,21 @@ pub extern "C" fn cune_json_at_arr_end(p: *mut CuneParser) -> bool {
     let p = unsafe { &mut *p };
     skip_ws(p);
     if p.pos >= p.bytes.len() {
+        p.eof_err = true;
         return true;
     }
     if p.bytes[p.pos] == b',' {
         p.pos += 1;
         skip_ws(p);
+        if p.pos >= p.bytes.len() || p.bytes[p.pos] == b']' {
+            p.eof_err = true;
+            if p.pos < p.bytes.len() {
+                p.pos += 1;
+            }
+            return true;
+        }
     }
-    if p.pos < p.bytes.len() && p.bytes[p.pos] == b']' {
+    if p.bytes[p.pos] == b']' {
         p.pos += 1;
         true
     } else {
@@ -287,49 +363,76 @@ pub extern "C" fn cune_csv_parse_row(p: *mut CuneParser, ok: *mut bool) -> *mut 
         unsafe { *ok = true };
         return std::ptr::null_mut();
     }
-    let arr = cune_arr_new(std::mem::size_of::<*const c_char>());
+    let arr = cune_arr_new_cap(std::mem::size_of::<*const c_char>(), 8);
+    let bytes = &p.bytes;
+    let blen = bytes.len();
     loop {
-        let mut field = Vec::new();
-        if p.pos < p.bytes.len() && p.bytes[p.pos] == b'"' {
+        let s: *const c_char;
+        if p.pos < blen && bytes[p.pos] == b'"' {
             p.pos += 1;
-            while p.pos < p.bytes.len() {
-                if p.bytes[p.pos] == b'"' {
-                    if p.pos + 1 < p.bytes.len() && p.bytes[p.pos + 1] == b'"' {
-                        field.push(b'"');
+            let start = p.pos;
+            let mut has_escape = false;
+            let mut closed = false;
+            let mut end = start;
+            while p.pos < blen {
+                if bytes[p.pos] == b'"' {
+                    if p.pos + 1 < blen && bytes[p.pos + 1] == b'"' {
+                        has_escape = true;
                         p.pos += 2;
                     } else {
+                        end = p.pos;
                         p.pos += 1;
+                        closed = true;
                         break;
                     }
                 } else {
-                    field.push(p.bytes[p.pos]);
                     p.pos += 1;
                 }
             }
+            if !closed {
+                unsafe { *ok = false };
+                return std::ptr::null_mut();
+            }
+            if !has_escape {
+                s = track_cstr_bytes(&bytes[start..end]);
+            } else {
+                let mut field = Vec::with_capacity(end - start);
+                let mut i = start;
+                while i < end {
+                    if bytes[i] == b'"' && i + 1 < end && bytes[i + 1] == b'"' {
+                        field.push(b'"');
+                        i += 2;
+                    } else {
+                        field.push(bytes[i]);
+                        i += 1;
+                    }
+                }
+                s = track_cstr_bytes(&field);
+            }
         } else {
-            while p.pos < p.bytes.len()
-                && p.bytes[p.pos] != b','
-                && p.bytes[p.pos] != b'\r'
-                && p.bytes[p.pos] != b'\n'
+            let start = p.pos;
+            while p.pos < blen
+                && bytes[p.pos] != b','
+                && bytes[p.pos] != b'\r'
+                && bytes[p.pos] != b'\n'
             {
-                field.push(p.bytes[p.pos]);
                 p.pos += 1;
             }
+            s = track_cstr_bytes(&bytes[start..p.pos]);
         }
-        let s = track_string(String::from_utf8_lossy(&field).into_owned());
-        cune_arr_push_raw(arr, (&s as *const *const c_char).cast());
-        if p.pos >= p.bytes.len() {
+        cune_arr_push_ptr(arr, s as usize);
+        if p.pos >= blen {
             break;
         }
-        if p.bytes[p.pos] == b',' {
+        if bytes[p.pos] == b',' {
             p.pos += 1;
-        } else if p.bytes[p.pos] == b'\r' {
+        } else if bytes[p.pos] == b'\r' {
             p.pos += 1;
-            if p.pos < p.bytes.len() && p.bytes[p.pos] == b'\n' {
+            if p.pos < blen && bytes[p.pos] == b'\n' {
                 p.pos += 1;
             }
             break;
-        } else if p.bytes[p.pos] == b'\n' {
+        } else if bytes[p.pos] == b'\n' {
             p.pos += 1;
             break;
         } else {
