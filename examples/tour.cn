@@ -27,7 +27,7 @@ pub enum Status {
 
 // ---------------------------------------------------------------- trait
 pub trait Describe {
-    fn describe() -> str;
+    fun describe() -> str;
 }
 
 // ---------------------------------------------------------------- класс + trait
@@ -40,17 +40,17 @@ pub class Task(
 ) : Describe {
     pub var status: Status = .Ready;
 
-    pub fn isDone() -> bool {
+    pub fun isDone() -> bool {
         return self.status == .Done;
     }
 
     // trait-метод
-    pub fn describe() -> str {
+    pub fun describe() -> str {
         return "Task({self.title}, {self.minutes} min, {self.status})";
     }
 
-    // var fn может мутировать объект; int! = int или ошибка
-    pub var fn spend(amount: int, limit: int) -> int! {
+    // var fun может мутировать объект; int! = int или ошибка
+    pub var fun spend(amount: int, limit: int) -> int! {
         if !(0 < amount <= limit) {
             fail "Invalid amount: {amount} (limit {limit})";
         }
@@ -77,18 +77,18 @@ class RawTask(
 );
 
 // ---------------------------------------------------------------- функции
-fn add(a: int, b: int) -> int {
+fun add(a: int, b: int) -> int {
     return a + b;
 }
 
-fn maybe(flag: bool) -> int? {
+fun maybe(flag: bool) -> int? {
     if flag {
         return 7;
     }
     return null;
 }
 
-fn parsePositive(text: str) -> int! {
+fun parsePositive(text: str) -> int! {
     let n = int(text) or fail "not a number: {text}";
     if n <= 0 {
         fail "not positive: {n}";
@@ -97,31 +97,33 @@ fn parsePositive(text: str) -> int! {
 }
 
 // `?` пробрасывает ошибку из parsePositive без ручного `or fail`
-fn parseTwice(text: str) -> int! {
+fun parseTwice(text: str) -> int! {
     let n = parsePositive(text)?;
     return n * 2;
 }
 
-fn makeAdder(n: int) -> fn(int) -> int {
+fun makeAdder(n: int) -> fun(int) -> int {
     return (x: int) => x + n;
 }
 
-fn applyFn(f: fn(int) -> int, x: int) -> int {
+fun square(x: int) -> int => x * x;
+
+fun applyFn(f: fun(int) -> int, x: int) -> int {
     return f(x);
 }
 
 // ---------------------------------------------------------------- generics + trait bound
-fn describeAny<T: Describe>(x: T) -> str {
+fun describeAny<T: Describe>(x: T) -> str {
     return "<{x.describe()}>";
 }
 
 // trait как тип = fat pointer / динамическая диспетчеризация
-fn describeDyn(x: Describe) -> str {
+fun describeDyn(x: Describe) -> str {
     return "dyn:" + x.describe();
 }
 
 // ---------------------------------------------------------------- задача/канал
-fn worker(ch: Channel<int>) {
+fun worker(ch: Channel<int>) {
     var sum = 0;
     for true {
         let x = ch.recv() or break;
@@ -130,7 +132,7 @@ fn worker(ch: Channel<int>) {
     print("worker sum={sum}");
 }
 
-fn sortByTime(var items: [Task]) {
+fun sortByTime(var items: [Task]) {
     let n = items.len();
     for i in 0..n {
         var swapped = false;
@@ -146,7 +148,7 @@ fn sortByTime(var items: [Task]) {
     }
 }
 
-fn main() -> ! {
+fun main() -> ! {
     defer print("tour finished");
 
     // ------------------------------------------------------------ переменные и типы
@@ -162,8 +164,20 @@ fn main() -> ! {
     print("{count=} {pi=} {ok=} {p=}");   // {x=} — отладочная форма
 
     // ------------------------------------------------------------ операторы
-    print("arith: {7 + 3} {7 - 3} {7 * 3} {7 / 2} {7 % 3}");
+    print("arith: {7 + 3} {7 - 3} {7 * 3} {7 / 2} {7 % 3} sq={square(6)}");
+    var acc = 6;
+    acc *= 5;
+    acc /= 3;
+    acc %= 4;
+    assert(acc == 2);
     let x = 5;
+    let sign = if x > 0 { "positive" } else if x < 0 { "negative" } else { "zero" };
+    let http = switch 200 {
+        200 -> "OK",
+        404 -> "Not Found",
+        _ -> "Other",
+    };
+    print("if-expr={sign} value-switch={http}");
     print("compare: {0 < x <= 10} {x == 5} {x != 6} {x >= 5} {x < 0}");
     print("logic: {x > 0 && x < 10} {!(x == 0)}");
     print("concat: " + "a" + "b");
@@ -175,6 +189,9 @@ fn main() -> ! {
     print("trim: [{"  spaced  ".strip()}] upper={"abc".upper()} lower={"ABC".lower()}");
     print("split={ "a,b,c".split(",").len() } replace={"foo bar".replace("bar", "baz")}");
     print("contains={"abc".contains("b")} starts={"abc".startsWith("a")} ends={"abc".endsWith("c")} len={"abc".len()}");
+    let ru = "привет";
+    print("utf8: {ru[0]}..{ru[-1]} slice={ru[1..4]} rev={ru.reverse()} find={ru.find("ив") or -1} in={"ив" in ru}");
+    print("repeat={"ha".repeat(3)} lines={"a\nb".lines().len()} math={math.sqrt(16.0)} clamp={math.clamp(99, 0, 10)}");
 
     // ------------------------------------------------------------ if / for / switch
     if x > 0 {
@@ -286,7 +303,12 @@ fn main() -> ! {
     nums.forEach(n => { total += n; });
     let evensText = evens.map(n => str(n)).join(",");
     let doubledText = doubled.map(n => str(n)).join(",");
-    print("evens={evensText} doubled={doubledText} total={total}");
+    let sum = nums.reduce(0, (a, b) => a + b);
+    let hasBig = nums.any(n => n > 50);
+    let firstEven = evens.first() or -1;
+    let parScale = 2;
+    let parSq = [1, 2, 3, 4].parMap(n => n * n * parScale);
+    print("evens={evensText} doubled={doubledText} total={total} reduce={sum} anyBig={hasBig} firstEven={firstEven} par={parSq.map(n => str(n)).join(",")}");
 
     let addTen = makeAdder(10);
     print("closure: addTen(5)={addTen(5)} applyFn={applyFn(addTen, 7)}");
@@ -295,7 +317,8 @@ fn main() -> ! {
     var set: {int} = {1, 2, 3};
     set.add(4);
     set.remove(2);
-    print("set len={set.len()} has4={4 in set} has2={2 in set}");
+    let other: {int} = {3, 4, 5};
+    print("set len={set.len()} has4={4 in set} has2={2 in set} union={set.union(other).len()} inter={set.intersect(other).len()} diff={set.diff(other).len()}");
     var setSum = 0;
     for v in set {
         setSum += v;
@@ -306,9 +329,15 @@ fn main() -> ! {
     var scores: Map<str, int> = Map.new();
     scores.set("lexer", 30);
     scores.set("parser", 60);
-    print("map parser={scores.get("parser") or 0} has={scores.has("lexer")} len={scores.len()}");
+    var scoreTotal = 0;
+    for k, v in scores {
+        scoreTotal += v;
+    }
+    print("map parser={scores.get("parser") or 0} has={scores.has("lexer")} len={scores.len()} kvSum={scoreTotal}");
     var lit: [str: int] = ["x": 10, "y": 20];
-    print("map literal y={lit.get("y") or 0}");
+    print("map literal y={lit.get("y") or 0} in={"x" in lit}");
+    var taskMap: Map<str, Task> = ["main": task];
+    print("taskMap={taskMap.get("main") or task}");
     let removed = scores.remove("parser");
     print("map removed={removed} has parser={scores.has("parser")}");
 

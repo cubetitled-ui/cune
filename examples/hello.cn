@@ -11,11 +11,11 @@ class Task(
     pub var status: Status = .Ready;
     pub var minutes: int = 0;
 
-    pub fn isDone() -> bool {
+    pub fun isDone() -> bool {
         return self.status == .Done;
     }
 
-    pub var fn spend(m: int) -> int! {
+    pub var fun spend(m: int) -> int! {
         if m <= 0 {
             fail "minutes must be positive";
         }
@@ -27,7 +27,7 @@ class Task(
     }
 }
 
-fn main() -> ! {
+fun main() -> ! {
     defer print("done!");
     var t = new Task("build compiler", "internal-note");
     print("{t=}");

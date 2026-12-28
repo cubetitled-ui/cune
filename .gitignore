@@ -29,6 +29,14 @@
 /bench/v2_o2
 /bench/v2_verify
 
+# Benchmark corpora, caches and build output (external task sources are never committed)
+/bench/blind/
+/bench/honest_extra/
+/bench/suite/__pycache__/
+
+# Local demo packages and their build output
+/packages/
+
 # Editor / OS noise
 *.swp
 *~

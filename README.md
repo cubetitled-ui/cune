@@ -1,67 +1,121 @@
-# cune language & `cunec` compiler (Rust + LLVM 21)
+# cune — язык программирования и компилятор `cunec`
 
-Compiled programming language implemented in **100% Rust** (`edition 2024`, zero external crates) with a native **LLVM 21 IR backend** and a pure-Rust static runtime (`libcune_rt.a`). Zero C11 code generation and zero C runtime code.
+**cune** (проект **cubetitled**) — компилируемый язык программирования, реализованный
+полностью на Rust (`edition 2024`, без внешних крейтов), с нативным бэкендом
+**LLVM 21 IR** и чистым Rust-рантаймом (`libcune_rt.a`). Ноль кода на C11:
+ни кодогенерации C, ни C-рантайма.
 
-## Architecture
+## Архитектура
 
-- **`compiler/` (`cunec`)**: lexer, AST, parser, semantic checker (`sema.rs`), and direct opaque-pointer LLVM 21 IR emitter (`llvm_codegen.rs`).
-- **`runtime/` (`cune_rt`)**: pure-Rust `staticlib` (`libcune_rt.a`) exporting a C ABI for:
-  - 8-byte `#[repr(C)]` object header (`rc`, `icnt_flags`), thread-local 64KB slab allocator with per-size freelists, thread-local `rc > icnt` incremental cycle collector with O(1) `HashMap` descriptor lookup and resurrection barrier during `Reclaim`.
-  - Atomic RC (`FLAG_SHARED`) for deeply immutable classes with `type_id` packed into unused `icnt` bits.
-  - Reference-counted mutable collections without CoW: arrays (`CuneArr` with runtime iteration guard panicking on alias mutation during `for`, `.swap(i, j)`, `.join(sep)`) and `Map<str, V>` / `Map<int, V>` (`Rc<RefCell<HashMap>>`), pure-Rust `Mutex`+`Condvar` `Channel<T>` and `std::thread::spawn` tasks.
-  - Tracked thread-local string pool, string operations (`.trim()`/`.strip()`, `.upper()`, `.lower()`, `.split()`, `.replace()`, `.contains()`, `.startsWith()`, `.endsWith()`, `.len()`), `std::fs` / `std::env` / `std::process`, and JSON/TOML/CSV parsing helpers.
-- **`cune/` (`cune`)**: zero-dependency cargo-like project tool: `cune.toml` manifest, fingerprint build cache, debug/release profiles, commands `new/init/build/run/check/emit-ll/test/clean/info/doctor`.
-- **Compilation pipeline**:
-  `cunec` (Rust) → **LLVM 21 IR (`.ll`)** → **`opt-21 -passes=default<O2>`** → **`llc-21 -O2 -filetype=obj -relocation-model=pic`** → **`clang-21 -fuse-ld=lld`** + `libcune_rt.a` → native ELF binary.
+- **`compiler/` (`cunec`)** — лексер, AST, парсер, семантический анализ (`sema.rs`) и
+  генератор LLVM 21 IR (`llvm_codegen/`, 10 подмодулей, см. `docs/codegen_map.md`).
+- **`runtime/` (`cune_rt`)** — pure-Rust `staticlib` (`libcune_rt.a`) с C ABI:
+  - 24-байтный `#[repr(C)]` заголовок объекта (`rc`, `icnt_flags`, `slot`, `desc`),
+    thread-local 64KB slab-аллокатор и инкрементальный cycle collector `rc > icnt`.
+  - Выборочное отслеживание циклов (`needs_gc` вычисляется компилятором); ацикличные
+    классы освобождаются сразу по RC.
+  - Атомарный RC (`FLAG_SHARED`) для глубоко неизменяемых классов.
+  - Ссылочные коллекции без CoW: массивы `CuneArr` (с runtime-guard от мутации во
+    время `for`), `I64Map`/`Map<str, V>`, `Set<T>`, каналы `Channel<T>`.
+  - Строковый пул, `StrBuf`, специализированный кэш длин/ASCII, строковые методы,
+    `fs.readBytes`/`readRaw`/`writeBytes`/`writeInts`/`forEachLine`, JSON/TOML/CSV,
+    `core.math`, `core.time`, `core.sys`.
+- **`cune/` (`cune`)** — проектная утилита в стиле cargo: `cune.toml`, кэш сборки,
+  профили debug/release, команды `new/init/build/run/check/emit-ll/fmt/test/clean/info/doctor/doc/repl`.
+- **Конвейер компиляции**:
+  `cunec` → **LLVM 21 IR (`.ll`)** → `opt-21 -passes=default<O2>` →
+  `llc-21 -O2 -filetype=obj -relocation-model=pic` →
+  `clang-21 -fuse-ld=lld` + `libcune_rt.a` → нативный ELF.
+  Финальная линковка использует `-Wl,--gc-sections -Wl,--icf=all -Wl,--strip-all -Wl,-O2`.
 
-## Quick start
+## Быстрый старт
 
 ```bash
-# 1. Build pure-Rust runtime staticlib
-cd /home/cune/lang-research/runtime
-cargo build --release
+# 1. Рантайм (статическая библиотека)
+cd runtime  && cargo build --release
 
-# 2. Build Rust + LLVM 21 compiler
-cd /home/cune/lang-research/compiler
-cargo build --release
+# 2. Компилятор cunec
+cd ../compiler && cargo build --release
 
-# 3. Run examples / inspect LLVM IR
+# 3. Запуск примеров / просмотр IR
 ./target/release/cunec run ../examples/hello.cn
 ./target/release/cunec run ../examples/planner.cn
 ./target/release/cunec run ../examples/task_cli.cn -- ../examples/tasks.csv
 ./target/release/cunec emit-ll ../examples/hello.cn
 
-# 4. Project tool `cune` (cargo-like): new/init/build/run/check/emit-ll/test/clean/info/doctor/doc
-cd /home/cune/lang-research/cune
-cargo build --release
-install -m 755 target/release/cune ~/.local/bin/cune   # once, so `cune` is on PATH
+# 4. Проектная утилита cune
+cd ../cune && cargo build --release
+install -m 755 target/release/cune ~/.local/bin/cune
 cune new demo && cd demo && cune run
 cune doc
 ```
 
-Language reference: `docs/CUNE_LANGUAGE.md`.
+Справочник языка: [`docs/CUNE_LANGUAGE.md`](docs/CUNE_LANGUAGE.md).
 
-Requires `rustc`/`cargo` (tested `1.96.1`) and LLVM 21 (`opt-21`, `llc-21`, `clang-21`, `lld-21`; tested `21.1.8`).
+Требуется `rustc`/`cargo` (проверено на `1.96.1`) и LLVM 21 (`opt-21`, `llc-21`,
+`clang-21`, `lld-21`; проверено на `21.1.8`). На машинах с малым объёмом RAM сборку
+можно ограничить `CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo build --release -j 1`.
 
-## Tests
+## Тесты
 
 ```bash
-cd /home/cune/lang-research/compiler && cargo test
+CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path compiler/Cargo.toml --release -j 1
+CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path cune/Cargo.toml --release -j 1
 ```
 
-Latest verified run: **96/96 integration tests + 1 unit test passed**, including real LLVM 21 `opt-21 -passes=asan` / `opt-21 -passes=tsan` runs (`asan_canary_actually_catches_oob` verifies ASan catches a deliberate stack-buffer-overflow), `e2e_user_demo_snippet_asan` (the full mini-design demo compiled and executed verbatim under ASan + LeakSanitizer), `e2e_opt_class_field_reassign_link_asan`, `e2e_trait_local_retain_release_asan`, `e2e_opt_trait_asan`, `e2e_drop_unlinks_child_eagerly_asan`, `e2e_set_operations_and_ref_semantics_asan`, `e2e_float_set_operations_and_ref_semantics_asan`, `e2e_class_set_identity_and_gc_asan`, `e2e_map_iter_and_alias_panic_asan`, `e2e_map_literal_and_type_syntax_asan`, `e2e_cycle_owning_array_released_on_sweep_asan`, `e2e_trait_bounds_on_generics_asan`, `e2e_str_pool_loop_flat_asan`, `e2e_lambdas_filter_map_foreach_asan`, and `e2e_chained_cmp_caches_middle_operand_asan`.
+Последняя проверка (2026-12-28):
+- `compiler`: **1 unit + 152 integration tests passed** (ASan/LSan/TSan включены).
+- `cune`: **9 unit + 8 CLI tests passed**.
+- Примечание: `e2e_channel_shared_immutable_class_tsan` периодически падает с TSan
+  data race при параллельном прогоне всего набора; отдельный повтор и последний полный
+  прогон — passed. Это не скрывается и является известным нестабильным тестом.
 
-## Known limitations
+## Бенчмарки (честно, воспроизводимо)
 
-- **TSan + stable `rustc` runtime**: `libcune_rt.a` is built with stable `rustc` without `-Zsanitizer=thread`. TSan therefore cannot observe `std::sync::Mutex`'s Linux `futex` happens-before edges directly:
-  - `run_c_program_tsan` uses a targeted `tsan.supp` suppressing only `race:cune_chan_{send,recv}_{raw,str}` (so internal `memcpy`/`malloc` inside those Mutex-protected functions do not false-positive).
-  - For TSan builds only, `inject_tsan_chan_happens_before` emits `__tsan_release` / `__tsan_acquire` on `cune_chan_sync_token(ch)` (`Arc::as_ptr`) around channel send/recv so user code reading received objects is genuinely verified without suppressing user functions.
-  - Replacing `std::sync::Mutex`+`Condvar` with raw POSIX `pthread_mutex_t`+`pthread_cond_t` FFI was tested and abandoned because `libtsan` reproducibly hung in `futex(..., FUTEX_WAIT_BITSET...)` on glibc 2.43.
-- **Traits scope**: both `class Name(...) : Trait1, Trait2` and `impl Trait for Class` are supported with compile-time signature verification and fat-pointer (`{ obj_ptr, vtable_ptr }`) dynamic dispatch for trait-typed parameters/locals (no trait bounds on generic type params yet). Trait-typed locals and `Trait?` optionals call `cune_retain`/`cune_release` (including retain-before-release on reassignment, releasing fresh temporary call arguments after user `fn` calls, and `T!` fallible trait returns via `%CuneRes_trait`).
-- **Temporary string lifetime**: pure `print(...)` statement expressions (`is_pure_str_pool_expr`) are bracketed with `cune_str_pool_mark()`/`cune_str_pool_reset(mark)` (verified flat over 50,000 iterations in `e2e_str_pool_loop_flat_asan`). General string temporaries outside those `print(...)` statements remain in `STR_POOL` until thread/process shutdown.
-- **Staticlib size**: `runtime/target/release/libcune_rt.a` is `22M` (`cunec` release binary is `1.5M`) because `libcune_rt.a` includes Rust `std` unstripped (final linked binaries only pull referenced symbols).
-- **Set & Map scope**: reference `Set` (`{T}`, no CoW) supports `{int}`, `{float}`, `{str}` and `{Class}` (literals, empty `{}`, `.add()`, `.remove()`, `.contains()`, `.len()`, `in`, `for x in set` with alias mutation panic, local reassignment release; class elements use pointer identity). `[K: V]` map literal/type syntax is supported (`Map` with `int`/`str` keys). `Map` values are restricted to value types (`int`, `float`, `bool`, `str`, `enum`) because the runtime stores raw bytes without retain/release; `Map<str, Class>` / nested collection values are rejected at compile time.
-- **Closures**: first-class closures are supported — typed lambdas (`(x: int) => x + 1`, `fn(x: int) -> int { ... }`) can be stored in variables, passed to functions, returned, stored in class fields and arrays, and used as `.filter`/`.map`/`.forEach` callbacks. Function types use `fn(T1, T2) -> R`. Captures are by value; captured heap references are retained/cloned and released when the closure object is dropped. Inline lambdas (`n => ...`) still infer their parameter type from the array element. Bare `|` lambdas are rejected to keep `lex_rejects_union_pipe`.
-- **Error propagation**: postfix `?` unwraps `T!` in functions returning `!`/`T!` (propagating the error message) and `T?` in functions returning `T?` (propagating `null`).
-- **Not implemented yet (relative to the mini-design sketch)**: `par for`, async scheduler.
-- **Optional class field cleanup**: `cune_link_field` updates `*slot` before calling `release_header(old_val, true)`, and `%{Class}_drop` calls `cune_unlink_release`, so owned acyclic children are reclaimed eagerly on `p.opt = null`, field reassignment, and parent scope exit (`e2e_drop_unlinks_child_eagerly_asan`). Cyclic graphs remain handled by the incremental `rc > icnt` cycle collector.
+Методика: одинаковые входные данные, одинаковые checksum/вывод, один и тот же хост,
+замеры последовательно, без параллельной нагрузки. Задачи сторонних наборов не
+входят в репозиторий.
+
+- **`honest_extra`** (11 задач, `--langs cpp,cune --seeds 1,2 --runs 3`,
+  `bench/honest_extra/harness/run.py`): **0 mismatches, 0 failures, geomean cune/cpp = 0.99×**.
+  Максимальное отношение времени cune/C++ — `kmeans_3d` 1.24×, `log_session_agg` 1.16×,
+  `bpe_vocab` 1.10×, `dijkstra_sparse` 1.10×.
+- **`polybench-honest`** (small, runs=5, cold-runs=15, `--skip-http`, все 7 языков,
+  все 15 задач cune, все checksum совпали): максимальное отношение времени cune/C++ —
+  **1.26×** (`mem-kv-churn`), ни одной задачи >1.5×. Индексы cune:
+  `IDX-CPU 1002`, `IDX-MEM 966`, `IDX-MEM-RSS 1464`, `IDX-IO 1819`,
+  `IDX-CONC-PIPE 986`, `IDX-START 1341`, `IDX-START-RSS 1601`,
+  `IDX-DEV-BUILD 5127`, `IDX-DEV-SIZE 60` (C++ = 1000).
+- **Benchmarks Game** (10 задач, обычный `cune build --release`; отчёты —
+  `bg-bench/compute/README.md`, `bg-bench/strings/README.md`): выводы совпали с C++.
+  compute: `binary_trees` 0.67×, `nbody` 1.21×, `spectral_norm` 1.28×,
+  `mandelbrot` 1.04×, `fannkuch_redux` 1.31×. strings: `fasta` 1.92×,
+  `k-nucleotide` 1.46×, `pidigits` 1.16×, `regex-redux` 0.38×,
+  `reverse-complement` 1.96×. Строковые числа сняты до финальных правок кодогена
+  и требуют перепроверки на финальном бинаре.
+
+Подробная история изменений и замеров — в [`NOTES.md`](NOTES.md).
+Собственный мини-набор — `bench/suite/run.py`.
+
+## Известные ограничения
+
+- **TSan + стабильный `rustc`**: `libcune_rt.a` собран стабильным `rustc` без
+  `-Zsanitizer=thread`, поэтому TSan не видит happens-before через `std::sync::Mutex`.
+  В TSan-сборках вокруг каналов вставляются `__tsan_release`/`__tsan_acquire`, а
+  `tsan.supp` подавляет только `race:cune_chan_{send,recv}_{raw,str}`.
+- **Строковые временные значения**: пул сбрасывается для чистых `print/eprint/assert/io.*`
+  и безопасных тел циклов; общие временные строки живут в `STR_POOL` до сброса/выхода.
+- **Размер staticlib**: `runtime/target/release/libcune_rt.a` ≈ 22 МБ из-за Rust `std`
+  (в итоговый бинарник попадают только используемые символы; типичный бинарник ≈ 0.44 МБ).
+- **Язык**: пока нет `const` верхнего уровня, форматирования float по шаблону (`%.3f`),
+  встроенного regex-движка и bigint; `.bytes()` материализует каждый байт как `i64`.
+  `async`-планировщик не реализован.
+- **Память**: мутабельные классы task-local; между задачами можно передавать только
+  sendable-значения (проверяется компилятором транзитивно).
+
+## Правила для контрибьюторов и агентов
+
+Строгие правила — в [`CONTRIBUTING.md`](CONTRIBUTING.md) и [`AGENTS.md`](AGENTS.md).
+Коротко: сначала читать спецификацию и карту кода, не трогать чужие исходники задач
+бенчмарков, не выдумывать числа, собирать с `-j 1`, запускать бенчмарки последовательно,
+каждое изменение подтверждать тестами/замером.

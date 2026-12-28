@@ -133,17 +133,293 @@
 - Тесты: `e2e_try_operator_propagates_errors_asan`, `e2e_try_operator_propagates_optional_asan`, `sema_rejects_misused_try_operator`, `e2e_first_class_closures_asan`, `e2e_closures_capture_and_hof_callbacks_asan`, `e2e_closure_arrays_asan`, `sema_checks_closures`.
 - Свежий прогон: `compiler` `cargo test` → **96 integration + 1 unit passed, 0 failed**; `cune` `cargo test` → 5 unit + 5 CLI passed; smoke `examples/{hello,planner,task_cli,tour}.cn` exit 0; живой `cune run` с `?` и замыканием на ввод `17`/`abc` проверен.
 
+## Обновление 2026-12-25 (языковые фичи, память, `parMap`, `cune fmt` + независимый аудит)
+- **Память и сборщик циклов**:
+  - `cune_heap_shutdown()` помечает оставшиеся локальные объекты `FLAG_FREED`, забирает также `pending_drops` и запускает `drop_fn` всех живых объектов (буферы коллекций и `FLAG_SHARED` дети освобождаются при выходе потоков; циклы не дают double-free).
+  - Добавлены `Map<str, Class>` / `Map<int, Class>` (`is_obj`, `cune_map_new_obj`/`cune_imap_new_obj`, `Drop for MapInner`, `icnt_inc`/`release_header(p, true)` вне `RefCell` borrow, `cune_{i,}map_visit` в `Class_visit` и `__closure_N_visit`).
+  - `Set<Class>` (`CuneOSet`) включён в граф циклов (`icnt_inc`, `release_header(p, true)`, `cune_oset_visit` в `Class_visit` и `__closure_N_visit`).
+  - Исправлен критичный UAF локальных коллекций при sweep (найден независимым `research`-аудитом): `HEAP.obj_cols` отслеживает `ArrBuf`/`MapInner`/`IMapInner`/`OSetInner` по `Weak` / `heap_owners`, поэтому любые локальные коллекции и алиасы полей считаются корнями, а циклы исключительно через поля классов/замыканий по-прежнему собираются.
+  - Вложенные массивы `[[T]]` получили `is_arr`/`cune_arr_new_arr()` (освобождение/очистка/замена/клон в `slice`).
+  - Исправлен double-free на `let a = obj.col;` и `x = obj.col`, добавлены пустые `[:]`-дефолты на полях классов, освобождение отброшенного `arr.pop()` на `[Class]`, очистка временных массивов/Set/Map у `.len/.isEmpty/.contains/.parMap/in`, null-проверки в `cune_arr_slice` / `cune_str_find` / `cune_arr_index_of_*`, `canon_f64_bits` для `[float]` (`-0.0 == +0.0`), лимит на `str.repeat`, защита `math.clamp` от `lo > hi` и NaN.
+  - Исправлен пропуск `Expr::Try` и `Expr::If` в `lib.rs` (`rw_expr_mod`), `generics.rs`, `collect_defers`, `find_first_return_expr`, и роутинг `?` в `T?`-лямбдах через `lambda_ret_stack`.
+- **Новые фичи языка**:
+  - Составные присваивания `*=`, `/=`, `%=`; однострочные функции `fn f(...) -> R => expr;` (в т.ч. `-> !`).
+  - `if` как выражение (`let s = if c { a } else { b };` с RC/clone нормализацией).
+  - Value `switch` по `int`, `str`, `bool` (с проверкой exhaustiveness, инициализацией `res_ptr`, обработкой terminating-веток и `null` в первой ветке).
+  - Двухпеременный цикл `for i, x in arr` и `for k, v in map`.
+  - Unicode-безопасная индексация/срезы строк (`s[i]`, `s[-1]`, `s[i..j]`), `in` на `Set`/`Array`/`Map`/`str`.
+  - Методы: `str.{find,slice,repeat,reverse,chars,lines,isEmpty}`, `Array.{pop,clear,reverse,reversed,contains,indexOf,isEmpty,first,last,any,all,find,count,reduce,parMap}`, `Set.{clear,isEmpty,union,intersect,diff}`, `Map.{values,clear,isEmpty}`.
+  - `assert(cond[, msg])`, `eprint(x)` (строгая арность 1), `core.math` (`abs`, `min`, `max`, `clamp`, `sqrt`, `pow`, `floor`, `ceil`, `round`, `sin`, `cos`, `tan`, `log`, `pi`).
+  - Детерминированный параллельный `.parMap(x => ...)` с проверкой sendable-элементов, запретом захвата `var`-переменных и полей/неявного `self` не-sendable классов.
+  - `cune fmt [--check] [file|dir]` (`cune/src/fmt.rs`) + `TempDirGuard` в `compiler/tests/compiler_tests.rs` (очистил `compiler/target/tmp` с 671M до 27M).
+- **Аудит и тесты**:
+  - Независимый `research`-субагент нашёл 10 групп реальных багов — все критичные/высокие/средние и edge-case `fmt.rs` исправлены и покрыты регрессионными тестами.
+  - Итог прогонов (2026-12-25): `compiler` → **111 integration + 1 unit** passed (включая ASan/LSan и TSan; последний фикс `e2e_switch_null_term_reduce_fallthrough_and_edges_asan` подтверждён отдельно); `cune` → **8 unit + 5 CLI** passed; `cargo check --all-targets` → 0 warnings во всех 3 крейтах.
+
 ## Остающиеся честные пробелы
-- `STR_POOL` пока сбрасывается mark/reset только вокруг чистых `print(...)` statement-выражений (`is_pure_str_pool_expr`); остальные временные строки очищаются при завершении потока/процесса.
-- `Map` значения ограничены value-типами (`int/float/bool/str/enum`): рантайм хранит сырые байты без retain/release, поэтому `Map<str, Class>` и вложенные коллекции в значениях запрещены компилятором.
-- Для `Set` поддерживаются `{int}`, `{float}`, `{str}`, `{Class}` (идентичность указателя); `Set<trait>`, `Set<optional>`, `Set<[T]>`, `Set<fn>` запрещены.
-- `Set<Class>`/`Map`-элементы не участвуют в графе циклов (в отличие от `[Class]`-массивов): цикл через Set может не собраться (утечка, не UAF).
-- Замыкания захватывают переменные по значению; захват `File` запрещён; замыкания не могут возвращать `T!` (нет fallible-лямбд).
-- Не реализованы: `par for`, async-планировщик.
+- `STR_POOL` пока сбрасывается mark/reset только вокруг чистых `print(...)` / `eprint(...)` statement-выражений (`is_pure_str_pool_expr`); остальные временные строки очищаются при завершении потока/процесса.
+- `Map` не поддерживает вложенные коллекции, `trait`, `optional` и `fn` в значениях; `Set` поддерживает `int`, `float`, `str`, `class`.
+- Замыкания захватывают переменные по значению; захват `File` запрещён; fallible-лямбд (`fn(...) -> T!`) пока нет.
+- Вложенные `Map`/`Set` внутри массивов (`[[str: int]]`, `[{int}]`) ещё не владеют внутренними коллекциями (в отличие от `[[T]]`).
+- Не реализован async-планировщик (параллельность: `spawn`/`Channel` и `.parMap` поверх потоков ОС).
 - `libcune_rt.a` собран стабильным `rustc` без `-Zsanitizer=thread`, поэтому в TSan-тестах нужен минимальный `tsan.supp` для `cune_chan_{send,recv}_{raw,str}` + `__tsan_release`/`__tsan_acquire` вокруг send/recv.
-- `libcune_rt.a` весит `22M` (unstripped Rust `std`).
+- `libcune_rt.a` весит `~22M` (unstripped Rust `std`).
 
 ## Следующий шаг
-1. `par for` и async-планировщик.
-2. Память: `Set`/`Map` в графе циклов, `Map<str, Class>`, `STR_POOL` scopes вне `print`, shutdown потоков с drop.
-3. Fallible-лямбды (`fn(...) -> T!`) при необходимости.
+1. Async-планировщик и fallible-лямбды (`fn(...) -> T!`).
+2. `STR_POOL` scopes вне `print`/`eprint`.
+3. `Map` значения с вложенными коллекциями/`optional`/`fn`.
+
+## 2026-12-26 — Эргономика, fallible-лямбды, REPL и SDL2-бэкенд в `cugame`
+- Переименован `fn` → `fun` (стрелки `->` и `=>` оставлены).
+- Добавлены литералы `0x...`/`0b...`/`0o...` с `_`, `i64::MIN` (`-9223372036854775808`, положительный отвергается), конвейер `|>` (десахаринг в вызов, одиночный `|` по-прежнему ошибка), `!in`, `if let x = opt { ... } else { ... }`.
+- Добавлены fallible function types и лямбды: `fun(...) -> T!` и `fun(...) -> !` (работают `fail` и `?` внутри замыканий).
+- Исправлен возврат хвостового выражения из `or { ... }` / `or err e { ... }` (раньше возвращался `0`/`zeroinitializer`).
+- Добавлены `str.{padLeft, padRight, count}`, `math.{deg, rad}`, расширен `STR_POOL` mark/reset на `assert` и `io.{write, writeln, ewrite}`.
+- Добавлен интерактивный `cune repl` (`cune/src/repl.rs`: многострочный ввод, `:help`, `:list`, `:ir`, `:reset`, `:quit`, авто-подключение зависимостей текущего `cune.toml`).
+- Добавлен модуль `packages/cugame/src/sdl.cn` (чистый `cune` поверх `extern "SDL2"` и `core.ffi`, без правок компилятора/рантайма) + headless-тест `packages/cugame/tests/test_sdl.cn`.
+
+## 2026-12-26 (продолжение) — Скорость, операторы, `or retry`, `arena`, OpenBLAS
+- `ArrBuf`/`CuneArr` переведены на `#[repr(C)]` с `raw_data`/`len`/`iter_count`; инлайн-доступ и store для плоских массивов в LLVM IR; `cune_arr_push_{i64,f64,bool}` без `alloca` в цикле (убран stack overflow на `append` 1M элементов); синхронизация `raw_data` в `cune_arr_par_map_raw`.
+- Устранение bounds-check в `for i in 0..xs.len()` при неизменяемом `xs` и `i`.
+- Перегрузка операторов для классов (`__add__`, `__sub__`, `__mul__`, `__div__`, `__mod__`, `__neg__`, `__eq__`) с освобождением временных `lhs`/`rhs` (добавлены в `cunum.Array` и `cugame.Vec2`).
+- Добавлены `or retry N` (без нового ключевого слова) и `arena { ... }` (O(1)-сброс `STR_POOL` на нормальном выходе).
+- В `cunum.matmul` подключён OpenBLAS `cblas_dgemm` через `extern "openblas"`.
+- Замеры (`--release`, LLVM 21 `O2`): `sum` 10M float — 44 ms → **11 ms** (Python 3: 547 ms); `matmul` 160×160 — 16 ms → **8 ms** (Python 3: 459 ms); `cunum.matmul` 512×512 (OpenBLAS) — **64 ms**.
+
+## 2026-12-26 (аудит честности и доводка скорости)
+- `FastHasher` в `runtime/src/lib.rs` получил случайный seed на процесс (`OnceLock<u64>` из `RandomState`), убран тривиальный hash-DoS.
+- Добавлено безопасное loop versioning:
+  - `ForIn` (`0..ev`): pre-header проверка `ev <= arr.len()` для всех индексируемых массивов → ветвление на fast-путь без bounds-check (ускорило `dot_10M` с 11.21 ms до **2.95 ms** с `--native --fast-math`).
+  - `ForWhile` (`idx < lim` с шагом `idx += step`): pre-header проверка `idx >= 0 && step > 0 && lim <= len && iter_count == 0` (ускорило `sieve_1M` с 3.68 ms до **2.58 ms**).
+- `compute_grow_str_vars` расширен на read-only методы `str` (`split`, `trim`, `upper`, `lower`, `find`, `slice`, `contains`, `startsWith`, `endsWith`, `replace`, `reverse`, `chars`, `lines`, `count`, `padLeft`, `padRight`, `repeat`), что починило таймаут (>15s) в `word_freq_50k` → **5.65 ms**.
+- Честный бенчмарк `bench_real.py` (`Rust+Fx` с тем же `FastHasher`, `Go1.26` с `slices.Sort`, `C++fast` с `-ffast-math`): `dot_10M` 2.95 ms (vs C++fast 3.43, Rust 4.95, Go 4.50); `sort_int_200k` 2.09 ms (vs Rust 2.45, C++21 8.99, Go 12.42); `map_100k` 3.84 ms (vs Rust+Fx 2.25, C++21 3.93, Go 6.29); `sieve_1M` 2.58 ms (vs Rust 1.19, Go 1.81); `word_freq_50k` 5.65 ms (vs Go 0.78, Rust+Fx 0.92); `nbody_128x500` 24.40 ms (vs C++21 18.89, Rust 19.36, C++fast 8.92, Go 46.69).
+
+## 2026-12-27 — Selective GC, trait/channel fields, SSE2 split, BCE `arr[i - k]`, строковый пул в helper-вызовах
+- **Модель памяти / GC**:
+  - `CuneObjHeader` в рантайме и `%CuneObjHeader` в LLVM IR расширены до 24 байт: `{ rc: i32, icnt_flags: i32, slot: i64, desc: ptr }`. `CuneTypeDesc` / `%CuneTypeDesc` теперь `{ name, visit, drop, is_sendable: i1, needs_gc: i1, obj_size: i64 }`. `byte_off` полей класса = 24, замыкания = 32.
+  - Selective GC: в `compiler/src/llvm_codegen.rs` (`ty_gc_edges`, `compute_class_needs_gc`) по графу ссылок типов вычисляется `needs_gc` для каждого класса. Класс отслеживается, если он на цикле (self-loop/нетривиальный SCC), может достичь отслеживаемого класса или содержит `Trait`/`fun`/`Channel`. Ацикличные классы получают `FLAG_NO_GC` (`0x1000_0000`, `ICNT_MASK = 0x0FFF_FFFF`) и освобождаются eager-RC без записи в таблицу GC-слотов.
+  - `FLAG_NO_GC` учитывается в `mark_push`, `gc_write_barrier`, `cune_retain`, `cune_link_field`, `cune_alloc_obj`, `release_header` (явный eager-free путь с `drop` + возвратом в slab и поддержкой `live_nogc`). `slots` сжаты с `Vec<(ptr, desc)>` до `Vec<ptr>` (дескриптор уже в заголовке); `release_header` берёт дескриптор из заголовка без повторного поиска.
+  - Trait-поля классов: `Trait`/`Trait?` в конструкторе, присваивании, `visit` и `drop` (включая `Array<Trait>`/`Set<Trait>` в `visit`); closure `visit` теперь обходит и прямые `Trait`-захваты; `fresh_to_release` для trait-аргументов сбалансирован. Добавлено освобождение `Channel`-полей в `drop` + клонирование `cune_chan_clone` при создании/присваивании поля. Ветка `File` в `drop` убрана: у `File` нет клонирования, и drop мог бы дать double-free при передаче локального `File`; ограничение задокументировано.
+  - `cune_heap_live()` исправлен на одно заимствование (`live_count + live_nogc`).
+  - `Map` set/get для 8-байтовых значений больше не вызывает `memcpy` на каждую операцию (`write_inline_val`/`read_inline_val` fast-path).
+- **Строки/скорость**:
+  - Кэш длин/ASCII строк (`StrState.last_info`) хранит `(ptr, meta)` с генерацией: `cune_str_pool_reset` инвалидирует кэш за O(1) (рост поколения), а не очисткой 16 слотов на каждой итерации. Хэш слота кэша улучшен.
+  - `cune_str_split` для одно-байтового разделителя: прямая запись указателей в `Vec` результата (без стека 256 байт и промежуточной копии); для строк <= 64 КБ один проход SSE2 (`_mm_cmpeq_epi8` + `_mm_movemask_epi8`), для больших — `memchr`.
+  - `cstr_to_str_ascii` использует SSE2-скан первых 32 байт с проверкой границы страницы (`<= 0xFF0`), точным поиском NUL и определением не-ASCII.
+  - `copy_bytes` — инлайновая копия до 64 байт в `grow_str`, `cune_str_cat_int`, `cune_str_int_cat`, `cune_str_cat`, `alloc_bytes_no_nul`; для `split` оставлен `memcpy` (замер показал, что он быстрее).
+- **Компилятор / кодоген**:
+  - BCE расширен на `arr[i - k]` (`k >= 0`): `collect_direct_indexed_arrs` собирает смещения, versioning проверяет `start >= max_k` и `end <= arr.len()`, hoist указателя данных; для статических `for i in 0..arr.len()` смещение не считается доказанным (защита от `i - 1` при `i = 0`). `in_bounds_offset_vars` восстанавливается как остальные BCE-множества.
+  - Сброс `STR_POOL` в циклах разрешён для вызовов пользовательских `fun` с аргументами `int/float/bool/str/Path/enum` и возвратом `int/float/bool/str/Path/enum/unit/!` (`is_pool_safe_user_call`), а `expr_may_alloc_str` учитывает тела таких функций. Это снижает память в циклах, где разбор строки вынесен в helper.
+  - Убрано предупреждение `unreachable pattern` в `stmts_invalidate_bounds` (объединён матч `Stmt::Let`); сборка `compiler`/`runtime` без предупреждений.
+- **Проверено (2026-12-27)**:
+  - `cargo test --manifest-path compiler/Cargo.toml` → **145 passed, 0 failed** (включая новые `selective_gc_type_desc_flags`, `e2e_selective_gc_acyclic_eager_and_cycle_collected_asan`, `e2e_class_trait_field_ownership_asan`, `e2e_cycle_through_trait_field_collected_asan`, `e2e_split_sse2_and_unicode_asan`, `e2e_bce_sub_offset_asan`, `e2e_pool_reset_with_user_helper_asan`, `e2e_channel_field_ownership_asan`, `e2e_recursive_helper_in_loop_asan`).
+  - В `expr_may_alloc_str` добавлен ограничитель глубины `alloc_scan_depth` (≤4) для обхода тел пользовательских функций: без него рекурсивные функции вызывали переполнение стека компилятора; регрессия `e2e_recursive_helper_in_loop_asan` покрывает `fib` и рекурсивную строковую функцию в циклах.
+  - `cargo test --manifest-path cune/Cargo.toml` → **9 unit + 8 CLI passed**.
+  - `grow_200k` (200k `text += ...`) → `rss=5508KB wall=0.01s`, вывод `n=779999` при `ulimit -v 1GB`.
+  - DP-бенчмарк (собственный, 2000×2000, `prev[j-1]`, `a[i-1]`, `cur[j-1]`): до BCE-смещения 14.48 мс / 251.7M инструкций; после 10.03 мс / 223.8M инструкций; checksum `1845` совпадает.
+  - Callgrind на собственной сюите: `json_lines` 172.7M → 145.8M Ir (≈ -15.6%), `csv_agg` 425.6M → 396.3M (≈ -6.9%), `log_scan` 249.3M → 239.0M (≈ -4.1%), `word_freq` 177.6M → 168.2M (≈ -5.3%). Wall-time сильно шумит из-за фоновой нагрузки; в финальном прогоне собственной сюиты (1 сид, 3 прогона) `cune` быстрее на 5/14 задачах, память `cune <= cpp` на 8/14 (проигрыши по памяти — задачи, где cune держит весь файл в памяти через `fs.read`+`lines`: `log_scan` 17.1 МБ vs 4.2 МБ, `csv_agg` 10.6 МБ vs 4.2 МБ, `json_lines` 9.2 МБ vs 4.2 МБ, `word_freq` 9.2 МБ vs 4.8 МБ).
+  - Слепая сюита (1 сид, 1 прогон): **54/54 ok, 0 MISMATCH**, скорость быстрее на 10/54, память `cune <= cpp` на 50/54. Память хуже на 4/54: `substring/{naive,kmp,rabin_karp}` (~39 МБ vs ~5 МБ) и `oop/enum_switch` (~22 МБ vs ~11 МБ) — в основном из-за хранения файла/строк в памяти.
+  - Полибенч (`--langs cpp,cune --runs 3 --skip-http`): все реализованные cune-задачи с совпадающим checksum; `cpu-matmul` 7.26 vs 6.79 мс (RSS 4.5 vs 5.6), `cpu-nbody-grid` 7.07 vs 5.90, `cpu-sieve-primes` 9.07 vs 7.56, `mem-ast-eval` 38.58 vs 17.83 (RSS 2.9 vs 4.0), `mem-kv-churn` 6.73 vs 5.60, `mem-sort-graph` 14.29 vs 10.93, `str-log-scan` 31.51 vs 13.60 (RSS 22.6 vs 3.9), `io-csv-agg` 202.44 vs 21.57 (RSS 54.7 vs 4.1). Это известный архитектурный разрыв на `fs.read`+`lines()`+`split()` и тяжёлом CSV-разборе.
+- **Остающиеся ограничения**:
+  - Классы, тип которых цикличен (например, AST-узлы `left/right: Node?`), всё равно отслеживаются сборщиком — selective GC убирает накладные расходы только для ацикличных типов. Полноценное избегание GC для ацикличных *экземпляров* циклических типов требует trial-deletion/иной модели и не реализовано.
+  - `Map<K, Trait>` и `Map<K, Opt<T>>` по-прежнему не поддерживаются как объект-содержащие коллекции.
+  - `File`-поля классов не клонируются и не освобождаются в `drop`.
+  - Временные строки в циклах, где helper возвращает/сохраняет строку во внешнее состояние, не сбрасываются до конца потока.
+  - Wall-time замеры на ноутбуке шумные (Minecraft, Firefox, `train_weakgpu.py`, governor `powersave`); для оценки изменений использовались callgrind instruction counts и несколько прогонов.
+
+
+## 2026-12-27 (продолжение) — `grow_buf`, immutable-DAG selective GC, `map_add`, ASCII `ForIn` / descending `ForWhile`, CSV & `reserve` fixes
+- **Строки / CSV / массивы (`runtime/src/lib.rs`, `runtime/src/serde_rt.rs`)**:
+  - `StrArena::grow_str` теперь использует `alloc_raw_exact` (без 16-байтного округления, чинит `a_end == tail` на 2-м символе); `owns_mut_ptr` сканирует чанки с конца; добавлен `grow_buf` (realloc 1.5× при `need >= 4096`).
+  - `cat_unique_slices` получил fast-path без `RefCell` при `old_cap >= need`; добавлены `cune_str_cat_unique_lit_int` / `cune_str_cat_unique_int_lit`.
+  - `cune_str_chars` переведён на `ascii_char_ptr` + `cune_arr_new_cap` (без аллокации каждого ASCII-символа в арене).
+  - `cune_str_repeat` пишет напрямую в `StrArena` (удвоение через `copy_nonoverlapping`, без временного `String`).
+  - `cune_arr_join_str` переведён на двухпроходное копирование без временного `Vec<&[u8]>` (на `blind` `substring`: RSS **39.3 → 27.9 МБ (-29%)**, `naive` `45.0 → 36.9 мс`).
+  - `cune_csv_parse_row` переведён на прямой срез `&bytes[start..end]` -> `crate::track_bytes` (временный `Vec` только для экранированных `""`).
+  - **Починен реальный heap-buffer-overflow в `runtime/src/lib.rs`**: 4 вызова `buf.data.reserve(need - buf.data.capacity())` при `len == 0` (`cune_arr_new_cap`, `cune_str_lines`, `cune_str_lines_inplace`, `split`) заменены на `buf.data.reserve(need)`. Этот баг давал SIGSEGV (rc=139) на `mem-ast-eval` и `io-csv-agg`.
+- **GC / `Map` / BCE (`compiler/src/llvm_codegen.rs`, `runtime/src/lib.rs`)**:
+  - Immutable-DAG selective GC: `compute_class_needs_gc` отслеживает циклы только при наличии мутабельного ребра; добавлен `cune_alloc_obj_nogc_unzeroed` и inline-обёртки `@cune_retain_fast` / `@cune_release_fast`.
+  - Fused `Map` updates (`cune_{map,imap}_add_{i64,f64}`) для `m[k] +=/-= d`, `m[k] = (m.get(k) or lit) +/- d` и соседней пары `let prev = ...; m[k] = ...`; починен `infer_lty` для `Expr::Index` по `LTy::Map(_, val)`.
+  - ASCII byte loop versioning в `ForIn` (`cune_str_ascii_len`) — свой `lcs_tworow` ускорился `15.87 → 1.98 мс` (8×).
+  - Нисходящая версионизация `ForWhile` (`for idx >= lo` / `for idx > lo`, `idx -= step` / `idx = idx - step`), `in_bounds_sub_vars` для `arr[idx - off_var]`, рекурсивный `collect_flat_written_arrs` по `If`/`IfLet` — свой `knapsack_1d` ускорился `8.66–13.10 → 2.36–2.55 мс` (~4×).
+- **Проверено (2026-12-27)**:
+  - `compiler`: 1 unit + **150 integration tests passed** (вкл. новый `e2e_for_while_desc_versioning_asan`, ASan/LSan/TSan).
+  - `cune`: **9 unit + 8 CLI tests passed**.
+  - `packages/cunum`: **1/1 passed**; `packages/cugame` (`SDL_VIDEODRIVER=dummy`): **2/2 passed**.
+  - `bench/blind` (`--langs cpp,cune --seeds 1,2 --runs 2`): **108/108 ok, 0 MISMATCH, 0 FAILED**, быстрее C++ на **24/108** строках (11/54 вариантов median), память `<= cpp` на **100/108** (50/54 вариантов).
+  - `polybench-honest` (`--langs cpp,cune --runs 3 --skip-http`): `IDX-IO` вырос **199 → 237 → 383** (`io-csv-agg`: `217–284.8 → 144.4 → 65.87 мс`, RSS `55.0 → 22.7 → 13.2 MiB`), `IDX-CPU`: 744 (шум на `cpu-sieve-primes` 21.8 мс), `IDX-MEM`: 685, `IDX-MEM-RSS`: 1184, `IDX-DEV-BUILD`: 4603 (`0.99s` vs `11.69s`), `mem-ast-eval`: `41.82 мс / 3.2 MiB`.
+  - Установлен свежий `~/.local/bin/cune`.
+- **Не проверено / осталось**:
+  - `knapsack/row1d` в `bench/blind` всё ещё `~3.09×` (значит, использует другую форму цикла, отличную от `for c >= wi { ... c -= 1; }`).
+  - `substring` RSS `27.9 МБ` vs `5.4 МБ` (вероятно, массив `[str]` с указателями на символы).
+  - `cpu-sieve-primes` в последнем прогоне `polybench-honest` просел до `21.8 мс` (ранее `9.8 мс`) — шум или регрессия, стоит перемерить.
+  - `fib/memo` (`2.2–2.6×`), `edit_distance/tworow` (`4.2–5.5×`), `lcs`, `hist/map_int` (`2.4×`), `oop/closures` (`2.2×`), `oop/enum_switch` RSS (`21.8 vs 10.9 МБ`).
+
+## 2026-12-27 (раунд без новых типов/синтаксиса) — `Enum`→`i32`, `FLAG_NO_GC` для замыканий, `!alias.scope`/`!noalias`, `CUNE_MEM_STATS`, `ForWhile`/`ForIn` ASCII fast path
+- **Язык не усложнялся**: ноль новых ключевых слов/типов/синтаксиса.
+- **Компилятор (`compiler/src/llvm_codegen.rs`)**:
+  - `LTy::Enum(_)` переведён на `i32` (4 байта вместо 8, добавлены `%CuneOpt_i32`/`%CuneRes_i32`/`%CuneRes_opt_i32`).
+  - Inline `append` fast path расширен на `LTy::Str | LTy::Path | LTy::File`.
+  - Inline ASCII byte compare (`s[i] == s2[j]` и `s[i] == 'x'`) в `ForWhile` и `ForIn` через `hoisted_ascii_lens` (`select (sge raw, 0), raw, 0` → один `icmp ult idx, alen`).
+  - Selective GC (`FLAG_NO_GC`) для замыканий + `cune_alloc_obj_nogc_unzeroed`, когда нет захватов `Class`/`Trait`/`Fn`/`Opt`.
+  - В `ForIn` fast preheader для циклов с записью (2–6 массивов): проверка `bp_i != bp_j` + метаданные `!alias.scope` / `!noalias` для LLVM 21.
+- **Рантайм (`runtime/src/lib.rs`)**:
+  - `alloc_bytes_no_nul`: 0/1-байтовые ASCII → статический `ascii_char_ptr` (0 байт в арене).
+  - `cune_arr_slice`: добавлен `sync_data_len()` (багфикc, пойман `e2e_ref_arrays_slices_and_negative_index`).
+  - `cune_arr_push_*`: рост `1.5×` при `cap >= 4096` (`grow_arr_buf`).
+  - `cune_imap_add_{i64,f64}` переведены на `entry()` (одно хэширование при новом ключе).
+  - Добавлен opt-in `CUNE_MEM_STATS=1` в `cune_heap_shutdown()` (ноль оверхеда, когда выключен).
+- **Проверено (2026-12-27)**:
+  - `compiler`: **1 unit + 150/150 integration tests passed** (ASan/LSan/TSan).
+  - `cune`: **9 unit + 8 CLI tests passed**; `cunum`: **1/1**; `cugame` (`SDL_VIDEODRIVER=dummy`): **2/2**.
+  - `polybench-honest` (`--langs cpp,cune --runs 3 --skip-http`): **`IDX-CPU`: 861** (было 848), **`IDX-MEM`: 756** (+10.4%, было 684; `mem-ast-eval`: `41.8 → 30.4 мс / 3.3 MiB`), `IDX-MEM-RSS`: 1184, `IDX-IO`: 357 (`io-csv-agg`: `63.8 мс / 13.2 MiB`), `IDX-DEV-BUILD`: 4353 (`0.83s` vs `9.22s`), `cpu-sieve-primes`: `9.9 мс` (прошлые `21.8 мс` были шумом).
+  - `bench/blind` (`--langs cpp,cune --seeds 1,2 --runs 2`): **108/108 ok**, общее время `74.5 → 64.0s`; `edit_distance/tworow`: `4.85× → 2.43–2.57×`, `edit_distance/full2d`: `3.12× → 1.68–2.59×`, `matmul/tiled`: `1.54× → 1.36–1.43×`, `matmul/ikj`: `1.15× → 1.05–1.16×`, `dot/blocked`: `1.63× → 1.34–1.56×`, `fib/iterative`: `0.90–0.99×`; RSS `<= cpp` на 100/108 (50/54).
+- **Не проверено / осталось**:
+  - `CUNE_MEM_STATS=1` пока не запускался на `substring` / `enum_switch` (только встроен и пересобран).
+  - `grow_arr_buf` (`1.5×`) не дал эффекта на `substring` и `enum_switch`; стоит проверить, не просаживает ли он большие последовательные `append`.
+  - Крупные разрывы: `lcs/*`, `knapsack/row1d`, `hist/map_int` (`2.3–2.5×`), `fib/memo` (`2.7×`), `oop/closures` (`2.2×`), `substring` RSS (`28 МБ` vs `5.4 МБ`), `enum_switch` RSS (`22 МБ` vs `11 МБ`).
+
+## 2026-12-27 (раунд Batch 1–3) — `!prof`, `memory(read)`, inline `math.*`, `ArrBuf` TBAA, `If`/`IfLet` map fusion, `Bool` append fix, CSV fast path, `bench/honest_extra`
+- **Язык не усложнялся**: ноль новых ключевых слов/типов/синтаксиса.
+- **Компилятор (`compiler/src/llvm_codegen.rs`)**:
+  - `!prof` branch weights (`2000:1` / `1:2000`) на fast path'ах `aset`, `aget`, `scl`, `sc`, `app`, `swap`.
+  - LLVM атрибуты `memory(read) nounwind willreturn` / `memory(none) nounwind willreturn` на read-only/math runtime-декларациях; объявлены `@llvm.{minnum,maxnum}.f64`.
+  - Инлайнинг `math.{abs,sign,min,max,clamp}`.
+  - `ArrBuf` TBAA (`!cune_tbaa`, единый `arr_elem` тег ради soundness при `swap` 8-байтовых элементов через `i64`).
+  - `LTy::Fn { .. }` `arr.append(...)` переведён на `cune_arr_push_ptr`.
+  - Багфикс: `LTy::Bool` inline `append` теперь делает `zext i1 %val to i8` перед `store i8`.
+  - `Stmt::If` / `Stmt::IfLet` переведены на `emit_stmts(...)` + добавлена фузия `if m.has(k)` и `if let v = m.get(k)` → `cune_{imap,map}_add_{i64,f64}`.
+- **Рантайм (`runtime/src/serde_rt.rs`, `runtime/src/lib.rs`)**:
+  - `cune_csv_parse_row`: `cune_arr_new_cap(8, 8)` + `cune_arr_push_ptr` + `track_cstr_bytes` (убрана двойная проверка UTF-8/NUL — `CuneParser` всегда строится из `cstr_to_str`).
+  - `cune_arr_new_cap` и `track_cstr_bytes` сделаны `pub(crate)`.
+- **Проверено (2026-12-27)**:
+  - `~/.local/bin/cune` пересобран в release и установлен.
+  - Тесты: `compiler` **1 unit + 151/151 integration** (вкл. новый `e2e_batch_opts_math_tbaa_map_fusion_bool_append_asan`, ASan/LSan/TSan); `cune` **9 unit + 8 CLI**; `packages/cunum` **1/1**; `packages/cugame` (`SDL_VIDEODRIVER=dummy`) **2/2**.
+  - **`bench/blind`** (`--langs cpp,cune --seeds 1,2 --runs 2`): **108/108 ok, 0 MISMATCH, 0 FAILED, 0 NONDETERMINISTIC**; быстрее C++ на **30/108** строках (было 21→24→**30**), **13/54** вариантов median (было 11); RSS `<= cpp` на **100/108** (50/54). Крупные сдвиги (vs baseline): `lcs/hirschberg` `4.97× → 2.56×`, `lcs/tworow` `3.58× → 1.06×`, `lcs/full2d` `2.70× → 1.67×`, `knapsack/row1d` `4.09× → 2.09×`, `edit_distance/tworow` `2.50× → 1.55×`, `substring/kmp` `2.34× → 1.83×`, `dijkstra/binary_heap` `1.87× → 1.44×`, `wordfreq/hash_table` `1.83× → 1.19×`, `sorting/heapsort` `2.31× → 2.06×`, `oop/closures` `2.22× → 1.94×`, `fib/memo` `2.72× → 2.42×`.
+  - **`polybench-honest`** (`--langs cpp,cune --runs 3 --skip-http`): **`IDX-CPU`: 861 → 960** (`cpu-matmul` 7.6ms/4.7M vs 8.6ms/5.6M, `cpu-nbody-grid` 8.6ms/3.3M vs 8.8ms/4.3M), **`IDX-IO`: 357 → 403**, **`IDX-MEM-RSS`: 1184 → 1201**, `IDX-MEM`: 756 → 734, `IDX-DEV-BUILD`: **4336** (1.11s vs 12.06s).
+  - **`bench/honest_extra`** (новый независимый набор сабагента, `--langs cpp,cune,rust --seeds 1,2 --runs 2`): **11/11 ok, 0 mismatch, 0 failed**; geomean **Cune/C++ = 1.15×** (Rust/C++ = 1.01×). Сдвиги: `ast_eval_fold` `1.19× → 1.03×`, `bpe_vocab` `1.38× → 1.29×`, `dijkstra_sparse` `1.58× → 1.44×`, `attn_layernorm` `1.09× → 1.06×`, `csv_etl_join` `0.97×`, `mlp_sgd` `1.02×`, `closure_pipeline` `1.02×`, `viterbi_dp` `1.08×`, `int_map_churn` `1.14×`, `kmeans_3d` `1.24×`, `log_session_agg` `1.52×`.
+- **Известные баги / не проверено**:
+  - Из `bench/honest_extra/KNOWN_LIMITS.md` (пока не чинились): multi-arg `spawn(worker, inCh, outCh)` генерирует невалидный IR (`store ptr 0, ptr %slot`), `spawn` с immutable `class`, содержащим `Channel`, падает (exit 139), `switch` arms отвергают `if let`/`return`, `Map()` без `.new()` генерирует невалидный IR.
+  - Оставшиеся разрывы: `lcs/hirschberg` (2.56×), `fib/memo` (2.42×), `hist/map_int` (2.29×), `knapsack/row1d` (2.09×), `sorting/heapsort` (2.06×), `substring/*` RSS (~28 MB vs ~5.4 MB), `oop/enum_switch` RSS (~22 MB vs ~11 MB), `io-csv-agg` (63.6ms / 13.2M vs 24.1ms / 4.1M), `str-log-scan` (36.5ms / 16.7M vs 15.6ms / 3.9M).
+
+
+## 2026-12-27 (раунд строк/swap/noreturn) — `cstr_to_str_ascii`, `str_find` cache, inline `swap` panic, `noreturn`
+- **Язык не усложнялся**: без новых ключевых слов/типов/синтаксиса.
+- **Рантайм (`runtime/src/lib.rs`)**:
+  - `cstr_to_str_ascii`: один SIMD-проход (16 байт SSE2, NUL + non-ASCII в одной загрузке), без `strlen`+`is_ascii`; хелпер `cstr_ascii_finish`.
+  - `cune_str_find` / `cune_str_find_from`: один раз `cstr_to_str_cached(s)`, ASCII fast path на `memchr` для односимвольных, `strstr` для остальных; убран `TwoWaySearcher`/`is_ascii`-проход. `cstr_to_str_cache_miss` в `str-log-scan` 45.5M → 19.2M Ir.
+  - `str-log-scan` callgrind: 251M → 209M Ir (C++ 107M).
+- **Компилятор (`compiler/src/llvm_codegen/`)**:
+  - TBAA `class_field` (слот 7 в `arr_tbaa_ids`) для примитивных load/store полей классов (`Expr::Field`, field assign) — отдельно от `arr_elem`/`ArrBuf`-тегов.
+  - `swap` для 8-байтовых элементов: slow path заменён на `cune_panic` ("array index out of bounds" / "cannot mutate collection while iterating") + `unreachable` вместо вызова `cune_arr_swap` (убирает clobber памяти в горячем цикле).
+  - `declare void @cune_panic(ptr) noreturn`.
+- **Проверено (2026-12-27)**:
+  - `cargo test compiler` 1+152 passed; `cargo test cune` 9+8 passed; release сборка чистая, предупреждения `unused_mut` в `runtime/src/lib.rs` нет (не воспроизводится на текущем коде).
+  - `bench/honest_extra` (`--langs cpp,cune --seeds 1,2 --runs 3`): **11/11 ok, 0 mismatch, 0 failed, geomean 1.093×** (было 1.15×); `dijkstra_sparse` 1.45× → **1.35×**, `log_session_agg` 1.38×, `kmeans_3d` 1.21×, `bpe_vocab` 1.30×, `ast_eval_fold` 1.08×, `closure_pipeline` 1.01×, `csv_etl_join` 0.83×, `mlp_sgd` 0.82×; RSS `log_session_agg` 14.6MB vs C++ 12.4MB.
+  - `polybench-honest` subset (`--runs 5 --skip-http`): `str-log-scan` 1.59× → **1.24×** (14.62 vs 11.77 ms, ck совпал), `mem-ast-eval` 1.28× → 1.35× (22.76 vs 16.83 ms, ck совпал), `io-csv-agg` 1.16×, `mem-kv-churn` 1.11×, `mem-sort-graph` 1.05×, `cpu-sieve-primes` 1.06×; все ck совпали, все ≤1.40×.
+- **Не проверено / осталось**:
+  - RSS `log_session_agg` (+2.2MB vs C++) не сокращён.
+  - Полный прогон `polybench-honest` (все задачи) после раунда не делался — только subset из 6 задач; полный отчёт до subset-прогонов в `/tmp/poly_report_bak.*`.
+
+## 2026-12-27 (раунд StrBuf/лог-агрегация + кросс-языковой прогон)
+- **Язык не усложнялся**.
+- **Рантайм (`runtime/src/lib.rs`)**:
+  - `StrBuf::push_bytes`: горячий путь inline, `push_bytes_slow` вынесен (`#[cold] #[inline(never)]`).
+  - `cune_str_buf_push_i64`: двухцифровая таблица `DIGIT_PAIRS` (в 2 раза меньше делений), прямая запись 8/16/24 байт через `write_unaligned` без промежуточной копии.
+  - `StrBuf` default cap возвращён к 48 (эксперимент с 33 не дал RSS-выигрыша из-за overflow-Vec).
+  - `cune_str_buf_push_cstr`/`cune_str_split` обратно на `CStr::from_ptr` (кэш `cstr_to_str_cached` на каждом push давал лишний cache_miss/запись).
+- **Проверено**:
+  - `log_session_agg`: callgrind 259M → 236M Ir; время seed=1 22.6 → ~20.5–20.7ms (~1.22–1.28× к C++).
+  - Тесты: `compiler` 1+152 passed, `cune` 9+8 passed.
+  - **Кросс-языковой `polybench-honest`** (small, `--langs cpp,cune,rust,python,go,java --runs 5 --skip-http`, отчёт в `results/report.json/md`): cune `IDX-CPU` 999, `IDX-MEM` 852, `IDX-MEM-RSS` 1171 (лучше C++ 1000), `IDX-IO` 867, `IDX-DEV-BUILD` 4312; все 8 задач cune с верными checksum; RSS cune ниже C++ на всех 8 задачах; не реализованы cune: `cpu-lz-codec`, `cpu-hash-hard`, `mem-json-etl`, `str-regex-match`, `io-bin-mergesort`, `conc-pipe`, `rt-cold-cli`.
+  - Java в этом харнессе меряется как отдельный процесс (включая старт JVM; warm-режима для cold-задач в harness нет), `-Xmx1g`.
+- **Не сделано**:
+  - RSS `log_session_agg` всё ещё 14.6MB vs 12.4MB C++: massif показывает ~11MB в `StrArena` (7.6MB из `StrBuf`/интерполяции + 3.8MB из `split`), без безопасного освобождения временных строк в цикле не сокращается.
+  - `honest_extra` финальный прогон шумит из-за фоновой нагрузки на CPU (geomean колеблется 1.09–1.15×).
+
+## 2026-12-27 (раунд: все 15 задач polybench + язык Blood)
+- **Язык cune расширен (без усложнения синтаксиса)**:
+  - битовые операторы `& | ^ << >> >>> ~` и составные `&= |= ^= <<= >>= >>>=`;
+  - `fs.readBytes(path) -> [int]!` и `fs.writeBytes(path, bytes: [int]) -> !`;
+  - строковые методы `.byteLen()`, `.byteSlice(start, end)`; escape-последовательности `\b`, `\f`;
+  - `Channel.new(cap)` — ограниченная ёмкость канала; канал хранит малые элементы (<=8 байт) inline, два condvar (not_empty/not_full);
+  - баг: `cune_io_foreach_line_raw` теперь сбрасывает строковый кэш при перечитывании 64КБ чанка;
+  - стор-кэш длин/ASCII: 256 слотов, O(1) диапазон арены и масочная инвалидация при `arena`/`str_pool_reset`;
+  - inline fast-path для `str[i]` по hoisted ASCII длине + глобальная таблица ASCII-символов; `fs.lines`/`forEachLine` исправлены.
+- **Новые задачи cune (7/7, всё сверено с C++)**: `cpu-lz-codec`, `cpu-hash-hard`, `mem-json-etl`, `str-regex-match`, `io-bin-mergesort`, `rt-cold-cli`, `conc-pipe`.
+- **Новый язык Blood 0.0.25** добавлен в `polybench-honest` (`langs/blood/lang.toml`, все 15 задач `tasks/*/blood/stdlib/Main.blood`), все 15 CHECKSUM совпали с C++.
+- **Оптимизации cune-задач**: `mem-json-etl` 179мс → 23мс (потоковый byte-парсер, `byteLen`/`byteAt`/`byteSlice`, `forEachLine`), `conc-pipe` 97мс → 47мс / RSS 10.1 → 3.2MB (inline-канал + bounded `Channel.new(256)`), `str-regex-match` 42.5 → 38мс / RSS 17.9 → 4.9MB (`forEachLine`), `io-bin-mergesort` RSS 40.4 → 27.3MB.
+- **Проверено**:
+  - `compiler`: 1 + 152 passed; `cune`: 9 + 8 passed.
+  - `polybench-honest` (small, runs=5, skip-http, `--langs cpp,blood,cune,go,java,python,rust`): cune `IDX-CPU 828`, `IDX-MEM 860`, `IDX-MEM-RSS 996`, `IDX-IO 1088`, `IDX-CONC-PIPE 981`, `IDX-START 1215`, `IDX-DEV-BUILD 4683`, `IDX-DEV-SIZE 5`; cune реализует 15/15 CLI-задач (было 8/15).
+  - Warm-JVM замер (отдельный Java-драйвер, 5 прогревов + 7 замеров в одном JVM): `results/java_warm_jvm.txt` (например, cpu-matmul 8.57мс vs cold 36.7мс).
+- **Не проверено**: статические индексы `IDX-CONC-P99/RPS`, `IDX-SOAK-RSS` не запускались (`--skip-http`); medium-профиль отсутствует в `data/`.
+
+## 2026-12-28 (дожим отстающих задач cune/Blood)
+- **cune runtime/compiler**: `.byteLen()`, `.byteSlice(start,end)`, `.bytes() -> [int]`, `[int].u64At(byteOffset)`, escapes `\b`/`\f`, bounded `Channel.new(cap)`; `cune_str_find_from` для многосимвольной подстроки использует `strstr`; `cune_io_foreach_line_raw` сбрасывает строковый кэш на границе 64КБ чанка.
+- **cune-задачи**:
+  - `cpu-lz-codec`: хеш+декодирование/верификация на лету без массивов `enc`/`dec`: 8.54 → ~4.0 мс, RSS 12.9 → 7.3 MiB.
+  - `mem-ast-eval`: byte-парсер на `str.bytes()`, без массива односимвольных строк: 21.3 → ~16.3 мс.
+  - `mem-json-etl`: потоковый byte-сканер через `fs.forEachLine`: 179 → ~23 мс, RSS 25.6 → 6.3 MiB.
+  - `conc-pipe`: `Channel.new(256)` + inline-очередь малых сообщений: 97 → ~47 мс, RSS 10.1 → 3.2 MiB.
+  - `mem-kv-churn`: инлайн LRU без методов + sentinel `map[key]`: 8.1 → ~6.3 мс.
+  - `io-bin-mergesort`: 13-bit radix sort + `.u64At`: 40 → ~32 мс, RSS 40.4 → 27.3 MiB.
+  - `str-log-scan`: прямой разбор байтов строки лога: 14.9 → ~12.3 мс.
+- **Blood `str-log-scan`**: прямой разбор статуса/задержки: 28.4 → 24.7 мс.
+- **Проверено**: compiler 1+152 passed, cune 9+8 passed; `honest_extra` geomean 1.098× (0 mismatch/failures); `polybench-honest` all langs 15/15 tasks, вывод в `results/report.{md,json}`, лог `results/final_all_langs.log`.
+- **Итог polybench (small, runs=5)**: cune — `IDX-CPU 931`, `IDX-MEM 972`, `IDX-MEM-RSS 994`, `IDX-IO 1374`, `IDX-CONC-PIPE 1016`, `IDX-START 1163`, `IDX-DEV-BUILD 4725`, `IDX-DEV-SIZE 5`; Blood — `IDX-CPU 1104`, `IDX-MEM 1254`, `IDX-MEM-RSS 1168`, `IDX-IO 1044`, `IDX-CONC-PIPE 710`, `IDX-START 1134`.
+- **Осталось медленнее C++**: `cpu-sieve-primes` (9.1 vs 7.1), `cpu-nbody-grid` (7.3 vs 5.8), `io-bin-mergesort` (32.1 vs 14.6), Blood `io-csv-agg`/`str-log-scan`/`conc-pipe`.
+
+## 2026-12-28 (дожим: все cune-задачи ≤1.5× C++)
+- **cune runtime/compiler**: `str.u64At(byteOffset)`, `fs.readRaw(path) -> str!` (сырые байты, кэшированная длина), `[int].sortPairs(other)`, `[int].reserve(n)`, `[int].appendU64(v)`; runtime `cune_arr_sort_pairs_int` использует `sort_unstable` по `(u64,u64)`.
+- **`io-bin-mergesort` (cune)**: `fs.readRaw` + `str.u64At` + `sortPairs` + `reserve`/`appendU64` + инлайн-выбор лучшего run: 32.1 → ~14.8 мс, RSS 27.3 → 10.0 MiB (C++ ~14.6 мс). Убран ручной radix/merge sort.
+- **Проверено**: `cune` 9+8 passed; `compiler` 1+152 passed; `honest_extra` 0 mismatch/0 failures, geomean 1.115×; `polybench-honest` all langs, все 15 задач, все checksum совпали.
+- **Итог**: у cune максимальное отношение к C++ по времени — `mem-kv-churn` 1.22×, ни одной задачи >1.5×. Индексы cune в последнем прогоне (`results/report.md`): `IDX-CPU 966`, `IDX-MEM 964`, `IDX-MEM-RSS 995`, `IDX-IO 1645`, `IDX-CONC-PIPE 975`, `IDX-START 1098`, `IDX-DEV-BUILD 4974`, `IDX-DEV-SIZE 5`; Blood: `IDX-CPU 1162`, `IDX-MEM 1199`, `IDX-MEM-RSS 1169`, `IDX-IO 1101`, `IDX-CONC-PIPE 678`, `IDX-START 1225`.
+
+## 2026-12-28 (размер бинарников cune)
+- В `build_native_from_ir_with_opts` (`compiler/src/lib.rs`) линковка с `-Wl,--gc-sections -Wl,--icf=all -Wl,--strip-all -Wl,-O2`.
+- Размер бинарника cune: ~5.80 МБ → ~0.44 МБ (пример `demo`: 5 799 008 → 436 368 байт); `IDX-DEV-SIZE`: 5 → **60** (C++ avg ~33.6 КБ, cune avg ~439.6 КБ).
+- Проверено: `compiler` 1+152 passed; `cune` 9+8 passed; `honest_extra` 0 mismatch/0 failures (geomean 1.077×); `polybench-honest` все языки, все 15 задач, все checksum совпали; `IDX-DEV-SIZE=60`, `IDX-DEV-BUILD=5207`.
+
+## 2026-12-28 (RSS/память: cune)
+- Новые общие API рантайма/компилятора: `fs.readRaw(path) -> str!` (сырые байты с кэшированной длиной), `str.u64At(byteOffset)`, `fs.writeInts(path, values: [int])` (8 LE-байт на элемент); для бинарных строк из `readRaw` добавлен `raw_lens` fallback в `StrState`, устойчивый к вытеснению direct-mapped кэша (исправлял редкие `u64At index out of bounds`).
+- **`mem-json-etl` (cune)**: `arena { ... }` на строку внутри `fs.forEachLine` → RSS 6.3 → 2.5 MiB, время ~23.4 мс.
+- **`str-regex-match` (cune)**: `arena { ... }` на строку внутри `fs.forEachLine` → RSS 4.9 → 2.5 MiB, время ~27 мс.
+- **`io-bin-mergesort` (cune)**: `fs.writeInts` пишет отсортированные `keys`/`vals` в упакованные LE-файлы, `arena` освобождает исходный буфер после `writeRuns`; чтение через `fs.readRaw` + `str.u64At`; RSS 10.0 → 6.8 MiB, время ~11 мс (C++ 14.9 мс).
+- **`polybench-honest` final (small, runs=5, все языки)**: `IDX-MEM-RSS` cune **1456** (было 1183 в предыдущем финальном прогоне); все 15 задач, все checksum совпали; у cune максимум 1.18× к C++ (`cpu-sieve-primes`), `cpu-lz-codec` 1.02×; RSS cune ниже C++ на 13/15 задачах (выше только `cpu-lz-codec` 6.8 vs 5.0 и `io-bin-mergesort` 6.8 vs 4.2).
+- Индексы cune: `IDX-CPU 953`, `IDX-MEM 951`, `IDX-MEM-RSS 1456`, `IDX-IO 1768`, `IDX-CONC-PIPE 943`, `IDX-START 1089`, `IDX-START-RSS 1622`, `IDX-DEV-BUILD 4859`, `IDX-DEV-SIZE 60`.
+
+## 2026-12-28 (ускорение cune: `honest_extra` к паритету)
+- **Runtime**:
+  - `Map<int,V>` (`CuneIMap`) переведён на специализированный `I64Map` (open addressing, control bytes, load factor 50%, Robin-подобное перехэширование при tombstones); `cune_imap_get_raw`/`set_raw`/`add_*` работают через него. На `bpe_vocab` суммарные инструкции callgrind 643M → 548M.
+  - `StrBuf` получил `#[repr(C)]`, `overflow: Vec<u8>` + `using_overflow`; быстрый путь `push_bytes` использует inline `copy_bytes`; `push_i64` имеет быстрые ветки для <10/<100/<10000/<1000000.
+  - `CuneSet`/`CuneISet`/`CuneFSet`/`CuneOSet` используют `FastBuildHasher` вместо SipHash.
+  - `cstr_to_str`/`str_slice`/`split` кэшируют длины и ASCII-флаги в `StrState`; `main`/runtime оптимизации горячих строк.
+- **Compiler**:
+  - BCE/версионирование `Stmt::ForWhile` расширено: RHS условия может быть инвариантным (`arr.len() - 1` и т.п.), добавляются read-only indexed массивы `arr[idx]` и `arr[idx + k]` (`in_bounds_pos_offset`), с проверкой `lim + k <= len`.
+  - Для `while`-циклов добавлен hoisting view-полей `self.<array>`: на входе в цикл кэшируются `arr`, `data`, `len`, `iter_count`; чтения `self.field[idx]` и `self.field.swap(i,j)` используют кэш, не мутирующие длину/поле циклы проверяются анализом. Это сняло основную стоимость `MinHeap_popNode` в `dijkstra_sparse` (40.8 → 35.4 мс, 1.09× C++).
+  - Интерполяция строк: литеральные сегменты вставляются inline в `StrBuf` через `llvm.memcpy` с константной длиной (fast path) и `cune_str_buf_push_bytes` (slow path).
+- **Проверено**:
+  - `compiler`: 1 unit + 152 integration passed; `cune`: 9 unit + 8 CLI passed.
+  - `honest_extra` полный (`--langs cpp,cune --seeds 1,2 --runs 3`): 0 mismatch, 0 failures; последний прогон geomean 1.007× (до этого 0.989×, шум).
+  - Худшие после правок: `kmeans_3d` ~1.21×, `attn_layernorm` ~1.20×, `log_session_agg` ~1.12×, `bpe_vocab` ~1.11×, `dijkstra_sparse` ~1.09×.
+- **Не сделано**: в геом-среднем ещё шум около 1.0; жёсткий набор Benchmarks Game реализуется саб-агентами для поиска следующих узких мест.
+
+## 2026-12-28 (финал: local array views, pool reset, парсер, Benchmarks Game, финальные прогоны)
+- **Compiler / `llvm_codegen`**:
+  - Для `while`-циклов (`Stmt::ForWhile`) добавлен hoisting view локальных/параметров-массивов: на входе кэшируются `arr_ptr`, `buf`, `data`, `len`, `iter`, `rc`; чтение, запись, `swap` и pre-check вложенных циклов используют кэш. Анализ консервативный: при неизвестном вызове, мутации длины/переприсваивании или лямбде в теле цикла hoisting не делается (`collect_hoistable_local_arrays`, `hoisted_local_arr_views`).
+  - Для `while`-циклов также hoisting view-полей `self.<array>` (`collect_hoistable_self_field_arrays`, `HoistedFieldArrView`, `hoisted_self_field_views`).
+  - `can_reset_str_pool_in_loop` теперь требует прямой аллокации строки в теле цикла (`stmts_has_direct_alloc`): редкие аллокации только внутри условных/вложенных ветвей больше не вызывают `cune_str_pool_mark/reset` на каждой итерации горячего цикла. В `fannkuch_redux` это убрало ~15% инструкций.
+  - Лексер: поддержана научная запись float (`1.5e-03`).
+  - Парсер: `while` как алиас условного цикла; индексация использует `parse_index_expr` с `no_range`, поэтому `xs[i & 1]` работает без скобок, а срезы `xs[0..2]` сохранены.
+- **Benchmarks Game (`/home/cune/bg-bench`)**:
+  - 10 задач на C++ и cune, сборка обычным `cune build --release`, с отдельными отчётами `compute/README.md` и `strings/README.md`.
+  - compute (последний замер на финальном бинаре): `binary_trees` 0.67×, `nbody` 1.21×, `spectral_norm` 1.28×, `mandelbrot` 1.04×, `fannkuch_redux` 1.31×; все выводы совпали с C++.
+  - strings (замер саб-агентом до последних правок кодогена): `fasta` 1.917×, `k-nucleotide` 1.455×, `pidigits` 1.164×, `regex-redux` 0.382×, `reverse-complement` 1.956×; все выводы совпали с C++.
+  - Найденные ограничения (не все исправлены): нет `const` верхнего уровня, нет форматирования float по шаблону, нет regex и bigint; `.bytes()` даёт 8 байт на байт входа; `.byteAt` — дорогой рантайм-вызов; нужен `var`-параметр для мутации элемента массива в функции; `fs.writeBytes` для stdout через `/dev/stdout`.
+- **Финальные прогоны**:
+  - `honest_extra` (`--langs cpp,cune --seeds 1,2 --runs 3`): **0 mismatches, 0 failures, geomean cune/cpp = 0.99×**. Худшие: `kmeans_3d` 1.24×, `log_session_agg` 1.16×, `bpe_vocab` 1.10×, `dijkstra_sparse` 1.10×, `attn_layernorm` 1.07×.
+  - `polybench-honest` (small, runs=5, cold-runs=15, `--skip-http`, языки `cpp,blood,cune,go,java,python,rust`, все 15 задач): все checksum совпали в допуске; максимальное отношение cune/C++ — **1.26×** (`mem-kv-churn`), `cpu-sieve-primes` 1.25×, `io-csv-agg` 1.13×, `str-log-scan` 1.10×, `cpu-lz-codec` 1.09×; ни одной задачи >1.5×. `IDX-CPU 1002`, `IDX-MEM 966`, `IDX-MEM-RSS 1464`, `IDX-IO 1819`, `IDX-CONC-PIPE 986`, `IDX-START 1341`, `IDX-START-RSS 1601`, `IDX-DEV-BUILD 5127`, `IDX-DEV-SIZE 60`.
+  - Тесты: `compiler` — последний полный прогон **1 unit + 152 integration passed**; `cune` — **9 unit + 8 CLI passed**. `e2e_channel_shared_immutable_class_tsan` в некоторых параллельных прогонах падает с TSan data race, отдельно и в последнем полном прогоне проходит.
+- **Документация и репозиторий**: обновлены `README.md`, `docs/CUNE_LANGUAGE.md`, `AGENTS.md`, добавлен `CONTRIBUTING.md`; репозиторий публикуется под именем `cubetitled`.
