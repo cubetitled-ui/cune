@@ -28,6 +28,20 @@
   `clang-21 -fuse-ld=lld` + `libcune_rt.a` → нативный ELF.
   Финальная линковка использует `-Wl,--gc-sections -Wl,--icf=all -Wl,--strip-all -Wl,-O2`.
 
+## Эргономика (реализовано)
+
+- `const NAME = expr;` и `const NAME: T = expr;` на верхнем уровне (compile-time, zero runtime cost).
+- `Path("...")` наряду с `new Path("...")`; `float.toFixed(digits)`; `io.writeBytes(bytes: [int])`.
+- `.join(sep)` для `[str]`, `[int]`, `[float]`, `[bool]`.
+- Ссылочные коллекции мутируют элементы через `let` и обычные параметры; `var` нужен только для переприсваивания.
+- `while cond { ... }` как алиас условного цикла; научная запись float (`1.5e-03`);
+  битовые операторы `& | ^ << >> >>> ~`; индексация без скобок вокруг `&`.
+- Понятные ошибки компиляции вместо невалидного LLVM IR: вызов неизвестного метода у примитива,
+  печать `Optional`/`Fallible` без распаковки.
+
+Полный список возможностей и ограничений: [`docs/CUNE_LANGUAGE.md`](docs/CUNE_LANGUAGE.md).
+Исследование эргономики и roadmap: [`docs/ERGONOMICS.md`](docs/ERGONOMICS.md).
+
 ## Быстрый старт
 
 ```bash
@@ -77,18 +91,21 @@ CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path cune/Cargo.toml --r
 входят в репозиторий.
 
 - **`honest_extra`** (11 задач, `--langs cpp,cune --seeds 1,2 --runs 3`,
-  `bench/honest_extra/harness/run.py`): **0 mismatches, 0 failures, geomean cune/cpp = 0.99×**.
-  Максимальное отношение времени cune/C++ — `kmeans_3d` 1.24×, `log_session_agg` 1.16×,
-  `bpe_vocab` 1.10×, `dijkstra_sparse` 1.10×.
+  `bench/honest_extra/harness/run.py`, финальный прогон 2026-12-28):
+  **0 mismatches, 0 failures, geomean cune/cpp = 0.992×**. Максимальное отношение
+  времени cune/C++ — `attn_layernorm` 1.21×, `kmeans_3d` 1.18×, `bpe_vocab` 1.10×,
+  `log_session_agg` 1.09×, `dijkstra_sparse` 1.05×.
 - **`polybench-honest`** (small, runs=5, cold-runs=15, `--skip-http`, все 7 языков,
-  все 15 задач cune, все checksum совпали): максимальное отношение времени cune/C++ —
-  **1.26×** (`cpu-sieve-primes`), ни одной задачи >1.5×. Индексы cune:
-  `IDX-CPU 988`, `IDX-MEM 982`, `IDX-MEM-RSS 1461`, `IDX-IO 1050`,
-  `IDX-CONC-PIPE 975`, `IDX-START 1322`, `IDX-START-RSS 1609`,
-  `IDX-DEV-BUILD 5210`, `IDX-DEV-SIZE 60` (C++ = 1000). Как и для Rust, задача
+  все 15 задач cune, все checksum совпали; финальный прогон 2026-12-28): максимальное
+  отношение времени cune/C++ — **1.45×** (`mem-kv-churn`), ни одной задачи >1.5×.
+  Индексы cune: `IDX-CPU 940`, `IDX-MEM 898`, `IDX-MEM-RSS 1485`, `IDX-IO 928`,
+  `IDX-CONC-PIPE 975`, `IDX-START 892`, `IDX-START-RSS 1632`,
+  `IDX-DEV-BUILD 4583`, `IDX-DEV-SIZE 60` (C++ = 1000). Как и для Rust, задача
   `str-regex-match` исключена из `IDX-IO` для cune и Blood: у них нет stdlib-regex,
   их реализации используют ручной матчер под фиксированные шаблоны (сырые времена
-  остаются в таблице задач).
+  остаются в таблице задач). На хосте с фоновой нагрузкой разброс между прогонами
+  заметный: в более тихом прогоне было max 1.26× и `IDX-CPU 988`, в шумном —
+  отдельные выбросы до 2.42×; повтор задачи `cpu-sieve-primes` дал 1.20–1.37×.
 - **Benchmarks Game** (10 задач, обычный `cune build --release`; отчёты —
   `bg-bench/compute/README.md`, `bg-bench/strings/README.md`): выводы совпали с C++.
   compute: `binary_trees` 0.67×, `nbody` 1.21×, `spectral_norm` 1.28×,
@@ -115,9 +132,9 @@ CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path cune/Cargo.toml --r
   и безопасных тел циклов; общие временные строки живут в `STR_POOL` до сброса/выхода.
 - **Размер staticlib**: `runtime/target/release/libcune_rt.a` ≈ 22 МБ из-за Rust `std`
   (в итоговый бинарник попадают только используемые символы; типичный бинарник ≈ 0.44 МБ).
-- **Язык**: пока нет `const` верхнего уровня, форматирования float по шаблону (`%.3f`),
-  встроенного regex-движка и bigint; `.bytes()` материализует каждый байт как `i64`.
-  `async`-планировщик не реализован.
+- **Язык**: нет printf-форматирования (`%.3f`) — для float используется `.toFixed(n)`;
+  нет встроенного regex-движка и bigint; `.bytes()` материализует каждый байт как `i64`.
+  `const` поддерживается только на верхнем уровне. `async`-планировщик не реализован.
 - **Память**: мутабельные классы task-local; между задачами можно передавать только
   sendable-значения (проверяется компилятором транзитивно).
 

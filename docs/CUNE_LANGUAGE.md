@@ -1,6 +1,6 @@
 # Язык cune — справочник
 
-> Статус: v1-прототип (2026-12-24). Компилятор `cunec` (Rust + LLVM 21), рантайм `libcune_rt.a` (Rust).
+> Статус: v1-прототип (2026-12-28). Компилятор `cunec` (Rust + LLVM 21), рантайм `libcune_rt.a` (Rust).
 > Этот документ описывает **реализованное** подмножество, а не задумку. Ограничения перечислены в конце.
 
 ## 1. Запуск
@@ -22,10 +22,10 @@ cune doc            # полный мануал по командам и cune.to
 
 ## 2. Структура программы
 
-- Файл `.cn` состоит из `import core.x;`, объявлений (`fun`, `class`, `enum`, `trait`, `impl`) и `fun main()`.
+- Файл `.cn` состоит из `import core.x;`, объявлений (`const`, `fun`, `class`, `enum`, `trait`, `impl`) и `fun main()`.
 - Точка входа: `fun main()` (exit code 0) или `fun main() -> !` для ошибок.
 - Комментарии: `// строка` и `/* блок */`.
-- Инструкции разделяются переводами строк; `;` не обязательна.
+- `;` обязательна после обычных инструкций (`let`, `var`, выражение, `return`, `const` и т.п.). После блочных выражений (`if`, `switch`, `or { ... }`, `or err { ... }`) `;` можно опустить.
 
 ```cune
 import core.fs;
@@ -70,6 +70,21 @@ count %= 5;
 ```
 
 `let`-переменная класса всё равно позволяет мутировать объект через поля (`var`-поля), но не переприсвоить саму ссылку.
+Массивы, `Set` и `Map` — ссылочные коллекции: изменять их элементы и вызывать мутирующие методы можно и через `let`-переменную или обычный параметр функции; `var` нужен только для переприсваивания самой переменной.
+
+### Константы
+
+```cune
+const LIMIT = 10;
+const NAME: str = "cune";
+const GREETING = "hi " + NAME;
+
+fun main() {
+    print("{GREETING}: {LIMIT}");
+}
+```
+
+`const` объявляется на верхнем уровне, вычисляется во время компиляции (LLVM сворачивает выражение) и не создаёт накладных расходов в рантайме. Константа может ссылаться на литералы и ранее объявленные константы; `pub const` доступна при импорте модуля. Тип можно указать явно (`const X: int = 1;`).
 
 ## 5. Операторы
 
@@ -91,8 +106,9 @@ print("{who=}");              // who=world  (отладочная форма)
 ```
 
 Строковые методы: `.trim()`, `.strip()`, `.upper()`, `.lower()`, `.split(sep)`, `.replace(from, to)`,
-`.contains(sub)`, `.startsWith(p)`, `.endsWith(s)`, `.len()`, `.byteLen()`, `.byteAt(i)`, `.byteSlice(start, end)`, `.u64At(byteOffset)`, `.bytes() -> [int]`, `.isEmpty()`, `.find(sub) -> int?`,
+`.contains(sub)`, `.startsWith(p)`, `.endsWith(s)`, `.len()`, `.byteLen()`, `.byteAt(i)`, `.byteSlice(start, end)`, `.u64At(byteOffset)`, `.bytes() -> [int]`, `.isEmpty()`, `.find(sub) -> int?`, `.findFrom(sub, start) -> int?`,
 `.slice(start, end)`, `.repeat(n)`, `.reverse()`, `.chars() -> [str]`, `.lines() -> [str]`.
+У `float` есть `.toFixed(digits: int) -> str` — фиксированное число знаков после точки, например `(3.14159).toFixed(2)` → `"3.14"`.
 Индексация `s[i]`, `s[-1]` и срез `s[i..j]` работают по Unicode-символам (UTF-8 безопасно).
 Оператор `in` работает для `{T}`, `[T]`, `Map` (по ключам) и `str` (подстрока).
 
@@ -185,6 +201,7 @@ fun main() -> ! {
 ```
 
 `?` на `T!` требует, чтобы объемлющая функция возвращала `!` или `T!`; `?` на `T?` требует возврата `T?`.
+Оператор `or` имеет низкий приоритет: в сравнении результат нужно брать в скобки — `(m.get(k) or 0) == 1`, иначе `0` сравнение уйдёт в правую часть `or`.
 
 ## 9. Функции
 
@@ -306,7 +323,7 @@ var d: [str: int] = ["a": 1, "b": 2];
 
 Методы массивов: `.len()`, `.isEmpty()`, `.append(x)`, `.pop() -> T?`, `.clear()`, `.first() -> T?`, `.last() -> T?`, `.u64At(byteOffset)` (LE u64 из массива байт `[int]`), `.sortPairs(vals)` (параллельная сортировка двух `[int]` по `(key, val)` как беззнаковые), `.reserve(n)`, `.appendU64(v)` (дописывает 8 LE-байт в `[int]`),
 `.get(i) -> T?`, `.contains(x)`, `.indexOf(x) -> int?`, `.swap(i, j)`, `.reverse()`, `.reversed()`, `.sort()`, `.sorted()`,
-`.join(sep)`, `.filter`, `.map`, `.forEach`, `.any`, `.all`, `.find`, `.count`, `.reduce`, `.parMap`.
+`.join(sep)` (для `[str]`, `[int]`, `[float]`, `[bool]`), `.filter`, `.map`, `.forEach`, `.any`, `.all`, `.find`, `.count`, `.reduce`, `.parMap`.
 Методы `Set`: `.add(x)`, `.remove(x)`, `.contains(x)`, `.len()`, `.isEmpty()`, `.clear()`, `.union(other)`, `.intersect(other)`, `.diff(other)`.
 Методы `Map`: `.set(k, v)`, `.get(k) -> V?`, `.has(k)`, `.remove(k)`, `.len()`, `.isEmpty()`, `.clear()`, `.keys()`, `.values()`.
 
@@ -336,7 +353,7 @@ fun main() {
 
 ## 15. Встроенное и модули
 
-- `print(x)`, `eprint(x)`, `assert(cond)` / `assert(cond, msg)`, `sys.args() -> [str]`, `sys.env(key) -> str?`, `sys.exit(code)`.
+- `print(x)`, `eprint(x)`, `assert(cond)` / `assert(cond, msg)`, `sys.args() -> [str]`, `sys.env(key) -> str?`, `sys.exit(code)`. `print`/`eprint` принимают `int`, `float`, `bool`, `str`, `Path`, `enum`, `class`, `[T]`, `fun`; для `T?`/`T!` сначала нужно распаковать значение (`or`, `?`, `if let`) — иначе ошибка компиляции.
 - `math`: `math.abs`, `math.min`, `math.max`, `math.clamp`, `math.sqrt`, `math.pow`, `math.floor`, `math.ceil`, `math.round`, `math.sin`, `math.cos`, `math.tan`, `math.log`, `math.pi()`.
 - Python-подобные преобразования:
   - `int(text) -> int!` — разбор строки (ошибка на нечисле); алиас `parseInt(text)`.
@@ -345,13 +362,13 @@ fun main() {
   - `str(x)` — в строку для `int`, `float`, `bool`, `str`, `enum`, `class`, `[T]`.
 - `import core.fs;` / `core.io;` / `core.json;` / `core.toml;` / `core.csv;` / `core.sys;` / `core.math;` / `core.time;` / `core.rand;` / `core.path;` (неизвестный `core.*` отклоняется при компиляции).
 - `fs`: `read`, `readBytes` (`[int]!`, байты 0..255), `readRaw` (`str!`, сырые байты для `byteLen`/`byteAt`/`u64At`), `write`, `writeBytes(path, bytes: [int])`, `writeInts(path, values: [int])` (8 LE-байт на элемент), `append`, `exists`, `isDir`, `isFile`, `size`, `listDir`, `mkdir`, `copy`, `rename`, `remove`, `removeAll` (принимают `str` или `Path`).
-- `io`: `readLine() -> str?`, `readAll() -> str!`, `write(s)`, `writeln(s)`, `ewrite(s)`, `flush()`.
+- `io`: `readLine() -> str?`, `readAll() -> str!`, `write(s)`, `writeln(s)`, `ewrite(s)`, `writeBytes(bytes: [int])` (побайтовая запись в stdout без пути `/dev/stdout`), `flush()`.
 - `sys`: `args() -> [str]`, `env(key) -> str?`, `home() -> str?`, `cwd() -> str!`, `chdir(p) -> !`, `platform() -> str`, `arch() -> str`, `pid() -> int`, `exec(cmd, args) -> int!`, `capture(cmd, args) -> str!`, `exit(code)`.
 - `math`: `abs`, `sign`, `min`, `max`, `clamp`, `sqrt`, `pow`, `floor`, `ceil`, `round`, `trunc`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `hypot`, `exp`, `log`, `log2`, `log10`, `pi()`, `e()`, `tau()`.
 - `time`: `nowMs() -> int`, `nowSecs() -> int`, `monotonicNs() -> int`, `sleepMs(ms: int)`.
 - `rand`: `seed(s: int)`, `int(lo: int, hi: int) -> int`, `float() -> float`, `bool() -> bool`.
 - `path`: `join(a, b)`, `dirname(p)`, `basename(p)`, `stem(p)`, `ext(p)`, `normalize(p)`, `isAbs(p) -> bool`, `abs(p) -> str!`.
-- `Path("...")` для путей.
+- `Path("...")` или `new Path("...")` для путей (`Path` — неизменяемое строковое значение; методы `.exists()`, `.readText() -> str!`, `.writeText(text) -> !`).
 - JSON/TOML/CSV: парсинг в классы и сериализация (`json.read<T>(text)`, `json.write(obj)` и т.п. — см. `examples/planner.cn`).
 
 ## 15a. Пакетный менеджер (`cune`)
@@ -464,6 +481,10 @@ fun main() {
 ## 17. Ограничения (честно)
 
 - Нет async-планировщика; задача = поток ОС (параллельный `.parMap` реализован поверх потоков ОС с проверкой sendable-захватов).
+- Нет встроенного regex-движка, bigint и printf-форматирования (`printf("%.3f")`); для float есть `.toFixed(n)`, для строк — `.padLeft`/`.padRight`/интерполяция.
+- Нет `const` внутри функций — только top-level `const`; константа может ссылаться только на литералы и ранее объявленные константы.
+- `print`/`str` не форматируют `Optional`/`Fallible`/`Set`/`Map`/`Channel`/`File`; для них нужно распаковать/преобразовать значение.
+- `.bytes()` материализует каждый байт как `i64` (8 байт на байт входа) — для больших данных предпочтительны `byteLen`/`byteAt`/`byteSlice`/`u64At`/`readRaw`.
 - Замыкания захватывают переменные по значению (не по ссылке); захват `File` запрещён.
 - `Set` поддерживает `int`, `float`, `str`, `class`; `Map` не поддерживает вложенные коллекции, `trait`, `optional` и `fun` в значениях.
 - Временные строки вне чистых `print`/`eprint`/`assert`/`io.*` и циклов с доказанным не-убеганием живут до конца потока.

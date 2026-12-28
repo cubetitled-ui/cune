@@ -425,3 +425,38 @@
   - В `polybench-honest` задача `str-regex-match` исключена из `IDX-IO` не только для Rust (у которого `std` без regex), но и для cune и Blood: их реализации, как и Rust-реализация, используют ручной матчер под фиксированные шаблоны задачи, а не regex-движок. Сырые времена задачи остаются в таблице; после исправления `IDX-IO` cune = 1050 (ранее 1819 из-за завышения от `str-regex-match`), Blood = 574.
   - Тесты: `compiler` — последний полный прогон **1 unit + 152 integration passed**; `cune` — **9 unit + 8 CLI passed**. `e2e_channel_shared_immutable_class_tsan` в некоторых параллельных прогонах падает с TSan data race, отдельно и в последнем полном прогоне проходит.
 - **Документация и репозиторий**: обновлены `README.md`, `docs/CUNE_LANGUAGE.md`, `AGENTS.md`, добавлен `CONTRIBUTING.md`; репозиторий публикуется под именем `cubetitled`.
+
+## 2026-12-28 (аудит честности + эргономика: const, Path, форматирование, join, writeBytes)
+- **Найденные и исправленные расхождения (docs vs реальность)**:
+  - `[int].u64At(i)` не был в `infer_call_raw_lty` (`types.rs`): в `print`/`assert`/`let` тип выводился как `void` или печатался `0`. Исправлено (`u64At -> Int`, `slice -> [T]`).
+  - `[int].join`, `[float].join`, `[bool].join` вызывали `cune_arr_join_str`, который трактовал элементы как `char*` и падал. Добавлены runtime-функции `cune_arr_join_{int,float,bool}`; для неподдерживаемых типов — ошибка компиляции.
+  - `Path("...")` из документации не работал без `new` (сема/кодоген понимали только `new Path`). Теперь обе формы работают.
+  - `print` неподдерживаемого типа (`int?`, `T!`, `xs.get(9)`) печатал пустую строку или генерировал невалидный LLVM IR. Теперь `print`/`eprint` проверяют тип в sema и дают ошибку с подсказкой распаковать через `or`/`?`.
+  - Неизвестный метод у примитива (`(7).toFixed(1)`) молча давал `0`. Теперь sema сообщает `unknown method '...' on value of type ...`.
+  - В `docs/CUNE_LANGUAGE.md` было написано «`;` не обязательна», но парсер требует `;` после обычных инструкций. Документ исправлен.
+  - `let xs = [1,2]; xs[0] = 9;` и мутация элемента через обычный параметр были запрещены, хотя `.append()` на `let` разрешён, а коллекции ссылочные без CoW. Проверка `is_var` для `Expr::Index` убрана; запрет мутации во время `for` сохранён.
+- **Новый функционал**:
+  - Top-level `const NAME = expr;`, `const NAME: T = expr;`, `pub const ...`; константы встраиваются в LLVM IR на этапе кодогена и сворачиваются `opt-21 -O2` (без глобалов и накладных расходов в рантайме). Ссылаться можно на литералы и ранее объявленные константы; forward/self-reference — ошибка компиляции.
+  - `float.toFixed(digits) -> str` (`runtime::cune_float_to_fixed`, `format!("{v:.p$}")`, precision clamp 0..=20).
+  - `io.writeBytes(bytes: [int])` — бинарная запись в stdout через `runtime::cune_io_write_bytes` (вместо `fs.writeBytes("/dev/stdout", ...)`).
+  - `Path("...")` как сахар для `new Path("...")`.
+  - `.join(sep)` работает для `[str]`, `[int]`, `[float]`, `[bool]`.
+- **Почему это не замедляет язык**: `const` — compile-time подстановка; `Path`, `.toFixed`, `.join`, `io.writeBytes` — статический выбор конкретной runtime-функции без динамической диспетчеризации; изменения sema не трогают IR горячих циклов; новые runtime-функции не используются бенчмарками и вырезаются линкером (`--gc-sections`).
+- **Веб-исследование (LangSearch)**:
+  - Stack Overflow Developer Survey 2025 (через Garber Consulting / Physical AI News): Rust 72% most admired, Gleam 70%, Elixir 66%, Zig 64%; Gleam ценят за минимальный синтаксис и tooling.
+  - Stack Overflow Blog 2024: Rust 83% admiration; Python наиболее популярен для обучения; важны type safety и инструменты.
+  - Go Developer Survey 2024 H2: 93% удовлетворены Go; сильные стороны — простота, быстрый цикл разработки и встроенные инструменты.
+  - Rust Project Goals 2025H1: эргономика, компилятор и tooling — непрерывный процесс.
+  - «Zero Cost Abstractions» (without.boats): абстракция не должна нагружать неиспользующий её код, должна генерировать оптимальный код и улучшать UX.
+  - Подробный разбор, таблицы «добавить / убрать / заменить / упростить» и приоритеты — в `docs/ERGONOMICS.md`.
+- **Проверено**:
+  - `CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path compiler/Cargo.toml --release -j 1` → **1 unit + 155 integration passed** (0 failed).
+  - `CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path cune/Cargo.toml --release -j 1` → **9 unit + 8 CLI passed** (0 failed).
+  - `honest_extra` (`--langs cpp,cune --seeds 1,2 --runs 3`, финальный прогон): **0 mismatches, 0 failures, geomean cune/cpp = 0.992×**; худшие: `attn_layernorm` 1.21×, `kmeans_3d` 1.18×, `bpe_vocab` 1.10×, `log_session_agg` 1.09×, `dijkstra_sparse` 1.05×.
+  - `polybench-honest` (small, runs=5, cold-runs=15, `--skip-http`, 7 языков, 15 задач cune, все checksum совпали; финальный прогон): максимум cune/C++ **1.45×** (`mem-kv-churn`), ни одной задачи >1.5×; индексы cune: `IDX-CPU 940`, `IDX-MEM 898`, `IDX-MEM-RSS 1485`, `IDX-IO 928`, `IDX-CONC-PIPE 975`, `IDX-START 892`, `IDX-START-RSS 1632`, `IDX-DEV-BUILD 4583`, `IDX-DEV-SIZE 60`. Из-за фоновой нагрузки на хосте разброс между прогонами заметный: в более тихом прогоне было max 1.26×, `IDX-CPU 988`; в шумном — выбросы (повтор `cpu-sieve-primes`: 1.20–1.37×).
+  - Проверка `cunec run /tmp/opencode/doc_probe.cn` → `DOC_PROBE_OK` (все задокументированные типы/методы/модули).
+- **Не проверено / осталось**:
+  - Нет встроенного regex и bigint; `.bytes()` по-прежнему 8 байт на байт входа; `byteAt` — рантайм-вызов.
+  - `format`/printf-спецификаторы в интерполяции не реализованы (есть только `.toFixed`).
+  - `or` по-прежнему имеет низкий приоритет — задокументировано правило `(opt or 0) == 1`; менять грамматику не стали, чтобы не ломать fallback-выражения.
+  - Сравнение `polybench-honest` шумит на текущем хосте; необходимо прогонять на `taskset -c` свободных ядер или без фоновых процессов.
