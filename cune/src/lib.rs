@@ -4,8 +4,12 @@
 //! `new`, `init`, `build`, `run`, `check`, `emit-ll`, `test`, `clean`, `info`, `doctor`.
 
 pub mod config;
+pub mod fmt;
+pub mod outline;
+pub mod pkg;
+pub mod repl;
 
-use std::collections::hash_map::DefaultHasher;
+use std::collections::{hash_map::DefaultHasher, HashSet};
 use std::env;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -14,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use config::{find_manifest, load_project, render_manifest, LoadedProject, Manifest};
+use config::{find_manifest, load_project, render_manifest, DepSpec, LoadedProject, Manifest};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -25,13 +29,21 @@ USAGE:
     cune <command> [options] [-- args...]
 
 COMMANDS:
-    new <name>          Create a new cune project in <name>/
-    init                Initialize a cune project in the current directory
+    new <name> [--lib]  Create a new cune binary (or library) project in <name>/
+    init [--lib]        Initialize a cune project in the current directory
     build               Compile the project
     run [-- args...]    Build and run the project
-    check [file.cn]     Type-check / compile to IR without linking
+    check [file.cn]     Type-check / compile to IR without linking (--json for compact JSON)
+    outline [file.cn]   Print a compact API outline (signatures & line numbers)
     emit-ll [file.cn]   Print LLVM IR for the project (or a single file)
+    repl                Start an interactive cune REPL session
+    fmt [file.cn]       Format .cn files (use --check to verify without writing)
     test [filter]       Build and run every tests/*.cn program (files starting with '_' are helpers)
+    add <name> [opts]   Add a dependency (--path <dir> | @<ver> | --version <v> | --git <url>)
+    remove <name>       Remove a dependency from cune.toml and update cune.lock
+    install             Resolve/fetch all dependencies and refresh cune.lock
+    list                List project dependencies and local registry packages
+    publish             Publish this package into the local registry ($CUNE_HOME/registry)
     clean               Remove the target directory
     info                Show the resolved project manifest
     doctor              Verify the toolchain (opt-21, llc-21, clang-21, runtime lib)
@@ -41,9 +53,20 @@ COMMANDS:
 
 OPTIONS:
     --release              Use the release profile
+    --native               Enable host CPU SIMD (-mcpu=native: AVX2/FMA/AVX-VNNI)
+    --fast-math            Enable fast FP reduction/FMA flags for SIMD loops
+    --lib                  For `new`/`init`: create a library package (src/lib.cn)
+    --path <dir>           For `add`: local path dependency
+    --version <ver>        For `add`: registry package version
+    --git <url>            For `add`: git repository dependency
+    --rev <sha>            For `add --git`: checkout commit
+    --tag <tag>            For `add --git`: checkout tag
+    --branch <name>        For `add --git`: checkout branch
+    --check                For `fmt`: exit non-zero if any file needs formatting
+    --json                 For `check`: print compact JSON diagnostics
     -q, --quiet            Suppress progress output
-    -f, --force            Ignore the build cache
-    --manifest-path <path>  Path to cune.toml (default: search upward from cwd)
+    -f, --force            Ignore the build cache (or overwrite on `publish`)
+    --manifest-path <path> Path to cune.toml (default: search upward from cwd)
     --name <name>          Package name for `init`
     -h, --help             Show help
     -V, --version          Show version
@@ -53,6 +76,7 @@ MANIFEST (cune.toml):
     name = \"myapp\"            # default: directory name
     version = \"0.1.0\"
     entry = \"src/main.cn\"
+    # kind = \"lib\"            # optional; \"bin\" by default
 
     [build]
     debug_opt_level = \"O0\"
@@ -66,6 +90,11 @@ MANIFEST (cune.toml):
 
     [test]
     dir = \"tests\"
+
+    [dependencies]
+    # math_ext = { path = \"../math_ext\" }
+    # foo = \"0.1.0\"
+    # bar = { git = \"https://example.com/bar.git\", tag = \"v0.1.0\" }
 ";
 
 pub const DOC: &str = "\
@@ -117,22 +146,43 @@ Unknown sections/keys and malformed values are rejected with line numbers.
 
 COMMANDS
 --------
-    new <name>            Create a project directory (refuses to overwrite cune.toml)
-    init [--name <n>]     Create a project in the current directory
+    new <name> [--lib]    Create a binary (or library) project directory
+    init [--lib] [--name <n>]  Create a project in the current directory
     build [--release]     Compile the entry file into target/<profile>/<name>
     run [--release] [-- args...]   Build, then run with args/env from the manifest
     check [file.cn]       Compile to IR without linking (fast feedback)
     emit-ll [file.cn]     Print the generated LLVM IR
+    repl                  Start an interactive cune REPL session
+    fmt [--check] [file]  Format .cn files with 4-space canonical indentation
     test [filter] [--release]      Run tests/*.cn; a name filter selects a subset
+    add <name> [opts]     Add dependency (--path <dir> | @<ver> | --version <v> | --git <url>)
+    remove <name>         Remove dependency from cune.toml and refresh cune.lock
+    install               Resolve/fetch all dependencies and refresh cune.lock
+    list                  List project dependencies and local registry packages
+    publish [--force]     Publish package to $CUNE_HOME/registry/<name>/<version>
     clean                 Delete target/
     info                  Show the resolved manifest and paths
     doctor                Check the toolchain: opt-21, llc-21, clang-21, runtime lib
     doc                   Show this manual
     help / version
 
+DEPENDENCIES ([dependencies])
+-----------------------------
+    [dependencies]
+    my_lib = { path = \"../my_lib\" }
+    shared = \"0.1.0\"
+    remote = { git = \"https://example.com/remote.git\", tag = \"v0.1.0\" }
+
+Packages resolve via `import my_lib;` (entry `src/lib.cn` or manifest `entry`)
+and `import my_lib.sub;` (submodule `src/sub.cn`). `cune.lock` pins resolved
+versions and deterministic `fnv64:` content checksums. The local registry lives
+at `$CUNE_HOME/registry` (default: `~/.cune/registry`).
+
 OPTIONS
 -------
     --release              Use the release profile
+    --check                For `fmt`: exit non-zero if any file needs formatting
+    --json                 For `check`: print compact JSON diagnostics
     -q, --quiet            Suppress progress output
     -f, --force            Ignore the build cache
     --manifest-path <p>    Use a specific cune.toml (default: search upward)
@@ -155,8 +205,19 @@ TROUBLESHOOTING
 #[derive(Debug, Default)]
 struct Opts {
     release: bool,
+    native_cpu: bool,
+    fast_math: bool,
     quiet: bool,
     force: bool,
+    check_only: bool,
+    json: bool,
+    lib: bool,
+    dep_path: Option<String>,
+    dep_version: Option<String>,
+    dep_git: Option<String>,
+    dep_rev: Option<String>,
+    dep_tag: Option<String>,
+    dep_branch: Option<String>,
     manifest_path: Option<PathBuf>,
     init_name: Option<String>,
     positionals: Vec<String>,
@@ -180,17 +241,71 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
         }
         match a.as_str() {
             "--release" => opts.release = true,
+            "--native" => opts.native_cpu = true,
+            "--fast-math" => opts.fast_math = true,
+            "--check" => opts.check_only = true,
+            "--json" => opts.json = true,
+            "--lib" => opts.lib = true,
             "-q" | "--quiet" => opts.quiet = true,
             "-f" | "--force" => opts.force = true,
             "-h" | "--help" => {
-                if command.is_none() {
-                    command = Some("help".to_string());
-                }
+                command = Some("help".to_string());
+                break;
             }
-            "-V" | "--version" => {
+            "-V" => {
+                command = Some("version".to_string());
+                break;
+            }
+            "--version" => {
                 if command.is_none() {
                     command = Some("version".to_string());
+                    break;
                 }
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| "missing value after --version".to_string())?;
+                opts.dep_version = Some(v.clone());
+            }
+            "--path" => {
+                i += 1;
+                opts.dep_path = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value after --path".to_string())?
+                        .clone(),
+                );
+            }
+            "--git" => {
+                i += 1;
+                opts.dep_git = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value after --git".to_string())?
+                        .clone(),
+                );
+            }
+            "--rev" => {
+                i += 1;
+                opts.dep_rev = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value after --rev".to_string())?
+                        .clone(),
+                );
+            }
+            "--tag" => {
+                i += 1;
+                opts.dep_tag = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value after --tag".to_string())?
+                        .clone(),
+                );
+            }
+            "--branch" => {
+                i += 1;
+                opts.dep_branch = Some(
+                    args.get(i)
+                        .ok_or_else(|| "missing value after --branch".to_string())?
+                        .clone(),
+                );
             }
             "--manifest-path" => {
                 i += 1;
@@ -211,6 +326,18 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
                     opts.manifest_path = Some(PathBuf::from(v));
                 } else if let Some(v) = a.strip_prefix("--name=") {
                     opts.init_name = Some(v.to_string());
+                } else if let Some(v) = a.strip_prefix("--path=") {
+                    opts.dep_path = Some(v.to_string());
+                } else if let Some(v) = a.strip_prefix("--version=") {
+                    opts.dep_version = Some(v.to_string());
+                } else if let Some(v) = a.strip_prefix("--git=") {
+                    opts.dep_git = Some(v.to_string());
+                } else if let Some(v) = a.strip_prefix("--rev=") {
+                    opts.dep_rev = Some(v.to_string());
+                } else if let Some(v) = a.strip_prefix("--tag=") {
+                    opts.dep_tag = Some(v.to_string());
+                } else if let Some(v) = a.strip_prefix("--branch=") {
+                    opts.dep_branch = Some(v.to_string());
                 } else if command.is_none() {
                     if a.starts_with('-') {
                         return Err(format!("unknown option '{a}' (see `cune help`)"));
@@ -239,12 +366,22 @@ fn valid_pkg_name(name: &str) -> bool {
 
 fn template_main(name: &str) -> String {
     format!(
-        r#"fn greet(who: str) -> str {{
+        r#"fun greet(who: str) -> str {{
     return "hello, {{who}}!";
 }}
 
-fn main() {{
+fun main() {{
     print(greet("{name}"));
+}}
+"#
+    )
+}
+
+fn template_lib(name: &str) -> String {
+    format!(
+        r#"// Library package `{name}`
+pub fun greet(who: str) -> str {{
+    return "hello, {{who}} from {name}!";
 }}
 "#
     )
@@ -271,7 +408,12 @@ fn create_skeleton(dir: &Path, name: &str, manifest: &Manifest, overwrite_manife
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
         }
-        fs::write(&entry_path, template_main(name))
+        let body = if manifest.package.kind == "lib" {
+            template_lib(name)
+        } else {
+            template_main(name)
+        };
+        fs::write(&entry_path, body)
             .map_err(|e| format!("failed to write {}: {e}", entry_path.display()))?;
     }
     Ok(())
@@ -296,7 +438,11 @@ fn cmd_new(opts: &Opts, cwd: &Path) -> Result<i32, String> {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| name.clone());
-    let manifest = Manifest::defaults(&dir_name);
+    let manifest = if opts.lib {
+        Manifest::defaults_lib(&dir_name)
+    } else {
+        Manifest::defaults(&dir_name)
+    };
     create_skeleton(&dir, &dir_name, &manifest, false)?;
     if !opts.quiet {
         println!("Created cune project `{dir_name}` at {}", dir.display());
@@ -330,7 +476,11 @@ fn cmd_init(opts: &Opts, cwd: &Path) -> Result<i32, String> {
                 .collect::<String>()
         }
     };
-    let manifest = Manifest::defaults(&name);
+    let manifest = if opts.lib {
+        Manifest::defaults_lib(&name)
+    } else {
+        Manifest::defaults(&name)
+    };
     create_skeleton(cwd, &name, &manifest, false)?;
     if !opts.quiet {
         println!("Initialized cune project `{name}` in {}", cwd.display());
@@ -350,11 +500,21 @@ fn profile_name(release: bool) -> &'static str {
     if release { "release" } else { "debug" }
 }
 
-fn collect_cn_files(dir: &Path, exclude: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
-        .map_err(|e| format!("failed to read {}: {e}", dir.display()))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .collect();
+fn collect_cn_files_inner(
+    dir: &Path,
+    exclude: &Path,
+    visited: &mut HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !visited.insert(canon) {
+        return Ok(());
+    }
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for entry_res in fs::read_dir(dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))? {
+        let entry = entry_res.map_err(|e| format!("failed to read entry in {}: {e}", dir.display()))?;
+        entries.push(entry.path());
+    }
     entries.sort();
     for p in entries {
         let name = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -362,7 +522,7 @@ fn collect_cn_files(dir: &Path, exclude: &Path, out: &mut Vec<PathBuf>) -> Resul
             if name.starts_with('.') || p == exclude {
                 continue;
             }
-            collect_cn_files(&p, exclude, out)?;
+            collect_cn_files_inner(&p, exclude, visited, out)?;
         } else if p.extension().and_then(|e| e.to_str()) == Some("cn") {
             out.push(p);
         }
@@ -370,13 +530,49 @@ fn collect_cn_files(dir: &Path, exclude: &Path, out: &mut Vec<PathBuf>) -> Resul
     Ok(())
 }
 
-fn fingerprint(project: &LoadedProject, opt_level: &str, target_dir: &Path) -> Result<String, String> {
+fn collect_cn_files(dir: &Path, exclude: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut visited = HashSet::new();
+    collect_cn_files_inner(dir, exclude, &mut visited, out)
+}
+
+fn hash_file_meta(path: &Path, hasher: &mut DefaultHasher) {
+    if let Ok(meta) = fs::metadata(path) {
+        meta.len().hash(hasher);
+        if let Ok(m) = meta.modified() {
+            if let Ok(d) = m.duration_since(std::time::UNIX_EPOCH) {
+                d.as_nanos().hash(hasher);
+            }
+        }
+    }
+}
+
+fn fingerprint(
+    project: &LoadedProject,
+    opt_level: &str,
+    target_dir: &Path,
+    entry: &Path,
+    deps: &[pkg::ResolvedDep],
+) -> Result<String, String> {
     let mut hasher = DefaultHasher::new();
     VERSION.hash(&mut hasher);
+    if let Ok(exe) = env::current_exe() {
+        hash_file_meta(&exe, &mut hasher);
+    }
+    let rt = cunec::find_runtime_lib();
+    hash_file_meta(&rt, &mut hasher);
     project.raw.hash(&mut hasher);
     opt_level.hash(&mut hasher);
     project.manifest.package.name.hash(&mut hasher);
     project.manifest.package.entry.hash(&mut hasher);
+    // Include entry bytes explicitly in case `entry` points outside `project.root`.
+    if let Ok(entry_bytes) = fs::read(entry) {
+        entry_bytes.hash(&mut hasher);
+    }
+    for d in deps {
+        d.name.hash(&mut hasher);
+        d.version.hash(&mut hasher);
+        d.checksum.hash(&mut hasher);
+    }
     let mut files = Vec::new();
     collect_cn_files(&project.root, target_dir, &mut files)?;
     for f in files {
@@ -397,6 +593,17 @@ pub struct BuildOutput {
 
 /// Compile the project's entry point into `target/<profile>/<name>` with a manifest+source fingerprint cache.
 pub fn build_project(project: &LoadedProject, release: bool, quiet: bool, force: bool) -> Result<BuildOutput, String> {
+    build_project_with_opts(project, release, false, false, quiet, force)
+}
+
+pub fn build_project_with_opts(
+    project: &LoadedProject,
+    release: bool,
+    native_cpu: bool,
+    fast_math: bool,
+    quiet: bool,
+    force: bool,
+) -> Result<BuildOutput, String> {
     let started = Instant::now();
     let root = &project.root;
     let entry = root.join(&project.manifest.package.entry);
@@ -416,7 +623,16 @@ pub fn build_project(project: &LoadedProject, release: bool, quiet: bool, force:
     fs::create_dir_all(&profile_dir)
         .map_err(|e| format!("failed to create {}: {e}", profile_dir.display()))?;
     let fp_path = profile_dir.join(".fingerprint");
-    let fp = fingerprint(project, &opt_level, &target_dir)?;
+    let deps = pkg::resolve_all(project, true)?;
+    if !deps.is_empty() {
+        pkg::write_lockfile(root, &deps)?;
+    }
+    let fp = format!(
+        "{}|n={}|f={}",
+        fingerprint(project, &opt_level, &target_dir, &entry, &deps)?,
+        native_cpu as u8,
+        fast_math as u8
+    );
     let cached = !force
         && bin_path.is_file()
         && fs::read_to_string(&fp_path).map(|s| s.trim() == fp).unwrap_or(false);
@@ -439,9 +655,10 @@ pub fn build_project(project: &LoadedProject, release: bool, quiet: bool, force:
     }
     let source = fs::read_to_string(&entry)
         .map_err(|e| format!("failed to read {}: {e}", entry.display()))?;
-    let ir = cunec::compile_to_llvm_ir_with_base(&source, entry.parent())
+    let pkg_map = pkg::pkg_entry_map(&deps);
+    let ir = cunec::compile_to_llvm_ir_with_deps(&source, entry.parent(), Some(&entry), &pkg_map)
         .map_err(|e| format!("\n{e}"))?;
-    cunec::build_native_from_ir(&ir, &bin_path, &opt_level)?;
+    cunec::build_native_from_ir_with_opts(&ir, &bin_path, &opt_level, native_cpu, fast_math)?;
     fs::write(&fp_path, &fp).map_err(|e| format!("failed to write build cache: {e}"))?;
     let elapsed_ms = started.elapsed().as_millis();
     if !quiet {
@@ -468,13 +685,13 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
 
 fn cmd_build(opts: &Opts, cwd: &Path) -> Result<i32, String> {
     let project = load_project(opts.manifest_path.as_deref(), cwd)?;
-    build_project(&project, opts.release, opts.quiet, opts.force)?;
+    build_project_with_opts(&project, opts.release, opts.native_cpu, opts.fast_math, opts.quiet, opts.force)?;
     Ok(0)
 }
 
 fn cmd_run(opts: &Opts, cwd: &Path) -> Result<i32, String> {
     let project = load_project(opts.manifest_path.as_deref(), cwd)?;
-    let out = build_project(&project, opts.release, opts.quiet, opts.force)?;
+    let out = build_project_with_opts(&project, opts.release, opts.native_cpu, opts.fast_math, opts.quiet, opts.force)?;
     let run_args: Vec<String> = if !opts.rest.is_empty() {
         opts.rest.clone()
     } else {
@@ -517,22 +734,95 @@ fn compile_direct_or_project(opts: &Opts, cwd: &Path) -> Result<String, String> 
             project.manifest.package.entry
         ));
     }
+    let deps = pkg::resolve_all(&project, true)?;
+    let mut pkg_map = pkg::pkg_entry_map(&deps);
+    if project.manifest.package.kind == "lib" {
+        let entry = project.root.join(&project.manifest.package.entry);
+        if entry.is_file() {
+            pkg_map.insert(project.manifest.package.name.clone(), entry);
+        }
+    }
     let source = fs::read_to_string(&entry)
         .map_err(|e| format!("failed to read {}: {e}", entry.display()))?;
-    cunec::compile_to_llvm_ir_with_base(&source, entry.parent())
+    cunec::compile_to_llvm_ir_with_deps(&source, entry.parent(), Some(&entry), &pkg_map)
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn format_errors_json(err: &str) -> String {
+    let mut items = Vec::new();
+    for line in err.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('|') || line.starts_with("  ") {
+            continue;
+        }
+        if let Some((loc, rest)) = trimmed.split_once(": ") {
+            if let Some((ls, cs)) = loc.split_once(':') {
+                if let (Ok(ln), Ok(col)) = (ls.parse::<usize>(), cs.parse::<usize>()) {
+                    items.push(format!(
+                        "{{\"line\":{ln},\"col\":{col},\"message\":\"{}\"}}",
+                        json_escape(rest)
+                    ));
+                    continue;
+                }
+            }
+        }
+        items.push(format!(
+            "{{\"line\":0,\"col\":0,\"message\":\"{}\"}}",
+            json_escape(trimmed)
+        ));
+    }
+    format!("{{\"ok\":false,\"errors\":[{}]}}", items.join(","))
 }
 
 fn cmd_check(opts: &Opts, cwd: &Path) -> Result<i32, String> {
     let started = Instant::now();
     match compile_direct_or_project(opts, cwd) {
         Ok(_) => {
-            if !opts.quiet {
+            if opts.json {
+                println!("{{\"ok\":true,\"errors\":[]}}");
+            } else if !opts.quiet {
                 println!("    Finished check in {:.2}s", started.elapsed().as_secs_f64());
             }
             Ok(0)
         }
-        Err(e) => Err(e),
+        Err(e) => {
+            if opts.json {
+                println!("{}", format_errors_json(&e));
+                Ok(1)
+            } else {
+                Err(e)
+            }
+        }
     }
+}
+
+fn cmd_outline(opts: &Opts, cwd: &Path) -> Result<i32, String> {
+    let path = if let Some(p) = opts.positionals.first() {
+        cwd.join(p)
+    } else {
+        let project = load_project(opts.manifest_path.as_deref(), cwd)?;
+        project.root.join(&project.manifest.package.entry)
+    };
+    let source = fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let text = outline::render_outline(&source)?;
+    print!("{text}");
+    std::io::stdout().flush().ok();
+    Ok(0)
 }
 
 fn cmd_emit_ll(opts: &Opts, cwd: &Path) -> Result<i32, String> {
@@ -587,6 +877,14 @@ fn cmd_test(opts: &Opts, cwd: &Path) -> Result<i32, String> {
     fs::create_dir_all(&tests_out)
         .map_err(|e| format!("failed to create {}: {e}", tests_out.display()))?;
 
+    let deps = pkg::resolve_all(&project, true)?;
+    let mut pkg_map = pkg::pkg_entry_map(&deps);
+    if project.manifest.package.kind == "lib" {
+        let entry = project.root.join(&project.manifest.package.entry);
+        if entry.is_file() {
+            pkg_map.insert(project.manifest.package.name.clone(), entry);
+        }
+    }
     let mut failed = 0usize;
     let total = test_files.len();
     for path in &test_files {
@@ -602,31 +900,37 @@ fn cmd_test(opts: &Opts, cwd: &Path) -> Result<i32, String> {
         let source = match fs::read_to_string(path) {
             Ok(s) => s,
             Err(e) => {
+                if opts.quiet { print!("test {stem} ... "); }
                 println!("FAILED (read error: {e})");
                 failed += 1;
                 continue;
             }
         };
-        let ir = match cunec::compile_to_llvm_ir_with_base(&source, path.parent()) {
+        let ir = match cunec::compile_to_llvm_ir_with_deps(&source, path.parent(), Some(path), &pkg_map) {
             Ok(ir) => ir,
             Err(e) => {
+                if opts.quiet { print!("test {stem} ... "); }
                 println!("FAILED (compile error)\n{e}");
                 failed += 1;
                 continue;
             }
         };
         let bin = tests_out.join(&stem);
-        if let Err(e) = cunec::build_native_from_ir(&ir, &bin, &opt_level) {
+        if let Err(e) = cunec::build_native_from_ir_with_opts(&ir, &bin, &opt_level, opts.native_cpu, opts.fast_math) {
+            if opts.quiet { print!("test {stem} ... "); }
             println!("FAILED (link error)\n{e}");
             failed += 1;
             continue;
         }
         match Command::new(&bin).output() {
             Ok(out) if out.status.success() => {
-                println!("ok ({:.2}s)", started.elapsed().as_secs_f64());
+                if !opts.quiet {
+                    println!("ok ({:.2}s)", started.elapsed().as_secs_f64());
+                }
             }
             Ok(out) => {
                 failed += 1;
+                if opts.quiet { print!("test {stem} ... "); }
                 println!("FAILED (exit {})", exit_code(out.status));
                 let so = String::from_utf8_lossy(&out.stdout);
                 let se = String::from_utf8_lossy(&out.stderr);
@@ -639,6 +943,7 @@ fn cmd_test(opts: &Opts, cwd: &Path) -> Result<i32, String> {
             }
             Err(e) => {
                 failed += 1;
+                if opts.quiet { print!("test {stem} ... "); }
                 println!("FAILED (run error: {e})");
             }
         }
@@ -650,6 +955,58 @@ fn cmd_test(opts: &Opts, cwd: &Path) -> Result<i32, String> {
         println!("\ntest result: ok. {total} passed; 0 failed");
         Ok(0)
     }
+}
+
+fn cmd_fmt(opts: &Opts, cwd: &Path) -> Result<i32, String> {
+    let files: Vec<PathBuf> = if !opts.positionals.is_empty() {
+        let mut list = Vec::new();
+        for p in &opts.positionals {
+            let path = if Path::new(p).is_absolute() {
+                PathBuf::from(p)
+            } else {
+                cwd.join(p)
+            };
+            if path.is_dir() {
+                collect_cn_files(&path, &path.join("target"), &mut list)?;
+            } else if path.is_file() {
+                list.push(path);
+            } else {
+                return Err(format!("file not found: {}", path.display()));
+            }
+        }
+        list
+    } else {
+        let project = load_project(opts.manifest_path.as_deref(), cwd)?;
+        let mut list = Vec::new();
+        collect_cn_files(&project.root, &project.root.join("target"), &mut list)?;
+        list
+    };
+
+    let mut changed = 0usize;
+    for path in &files {
+        let src = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let formatted = fmt::format_source(&src);
+        if formatted != src {
+            changed += 1;
+            if opts.check_only {
+                println!("needs formatting: {}", path.display());
+            } else {
+                fs::write(path, formatted)
+                    .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+                if !opts.quiet {
+                    println!("formatted {}", path.display());
+                }
+            }
+        }
+    }
+    if opts.check_only && changed > 0 {
+        return Ok(1);
+    }
+    if !opts.quiet && changed == 0 {
+        println!("all {} file(s) already formatted", files.len());
+    }
+    Ok(0)
 }
 
 fn cmd_clean(opts: &Opts, cwd: &Path) -> Result<i32, String> {
@@ -737,6 +1094,131 @@ fn cmd_doctor() -> Result<i32, String> {
     }
 }
 
+fn cmd_add(opts: &Opts, cwd: &Path) -> Result<i32, String> {
+    let raw_name = opts
+        .positionals
+        .first()
+        .ok_or_else(|| "usage: cune add <name> (--path <dir> | @<version> | --version <ver> | --git <url>)".to_string())?;
+    let (name, at_ver) = match raw_name.split_once('@') {
+        Some((n, v)) => (n.to_string(), Some(v.to_string())),
+        None => (raw_name.clone(), None),
+    };
+    if !valid_pkg_name(&name) {
+        return Err(format!("invalid package name '{name}'"));
+    }
+    let spec = if let Some(path) = &opts.dep_path {
+        DepSpec::Path { path: path.clone() }
+    } else if let Some(url) = &opts.dep_git {
+        DepSpec::Git {
+            url: url.clone(),
+            rev: opts.dep_rev.clone(),
+            tag: opts.dep_tag.clone(),
+            branch: opts.dep_branch.clone(),
+        }
+    } else if let Some(ver) = opts.dep_version.clone().or(at_ver) {
+        DepSpec::Registry { version: ver }
+    } else {
+        return Err("specify one of --path <dir>, --version <ver> (or name@ver), or --git <url>".to_string());
+    };
+    let mut project = load_project(opts.manifest_path.as_deref(), cwd)?;
+    if let Some((_, existing)) = project.manifest.dependencies.iter_mut().find(|(k, _)| k == &name) {
+        *existing = spec.clone();
+    } else {
+        project.manifest.dependencies.push((name.clone(), spec.clone()));
+    }
+    let deps = pkg::resolve_all(&project, true)?;
+    let rendered = render_manifest(&project.manifest);
+    fs::write(&project.manifest_path, rendered)
+        .map_err(|e| format!("failed to write {}: {e}", project.manifest_path.display()))?;
+    pkg::write_lockfile(&project.root, &deps)?;
+    if !opts.quiet {
+        if let Some(d) = deps.iter().find(|d| d.name == name) {
+            println!("Added {name} v{} ({})", d.version, d.source);
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_remove(opts: &Opts, cwd: &Path) -> Result<i32, String> {
+    let name = opts
+        .positionals
+        .first()
+        .ok_or_else(|| "usage: cune remove <name>".to_string())?;
+    let mut project = load_project(opts.manifest_path.as_deref(), cwd)?;
+    let before = project.manifest.dependencies.len();
+    project.manifest.dependencies.retain(|(k, _)| k != name);
+    if project.manifest.dependencies.len() == before {
+        return Err(format!("dependency '{name}' is not in {}", project.manifest_path.display()));
+    }
+    let deps = pkg::resolve_all(&project, false)?;
+    fs::write(&project.manifest_path, render_manifest(&project.manifest))
+        .map_err(|e| format!("failed to write {}: {e}", project.manifest_path.display()))?;
+    pkg::write_lockfile(&project.root, &deps)?;
+    if !opts.quiet {
+        println!("Removed {name}");
+    }
+    Ok(0)
+}
+
+fn cmd_install(opts: &Opts, cwd: &Path) -> Result<i32, String> {
+    let project = load_project(opts.manifest_path.as_deref(), cwd)?;
+    let deps = pkg::resolve_all(&project, true)?;
+    pkg::write_lockfile(&project.root, &deps)?;
+    if !opts.quiet {
+        if deps.is_empty() {
+            println!("No dependencies to install.");
+        } else {
+            println!("Installed {} package(s):", deps.len());
+            for d in &deps {
+                println!("  {} v{} ({})", d.name, d.version, d.source);
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_list(opts: &Opts, cwd: &Path) -> Result<i32, String> {
+    if let Ok(project) = load_project(opts.manifest_path.as_deref(), cwd) {
+        let deps = pkg::resolve_all(&project, false).unwrap_or_default();
+        println!("project dependencies ({}):", project.manifest.package.name);
+        if project.manifest.dependencies.is_empty() {
+            println!("  (none)");
+        } else {
+            for (name, _) in &project.manifest.dependencies {
+                if let Some(d) = deps.iter().find(|d| &d.name == name) {
+                    println!("  {name} v{} ({}) -> {}", d.version, d.source, d.root.display());
+                } else {
+                    println!("  {name} (unresolved — run `cune install`)");
+                }
+            }
+        }
+    }
+    let reg = pkg::list_registry()?;
+    println!("local registry ({}):", pkg::registry_dir().display());
+    if reg.is_empty() {
+        println!("  (empty)");
+    } else {
+        for (name, vers) in reg {
+            println!("  {name}: {}", vers.join(", "));
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_publish(opts: &Opts, cwd: &Path) -> Result<i32, String> {
+    let project = load_project(opts.manifest_path.as_deref(), cwd)?;
+    let dst = pkg::publish_package(&project, opts.force)?;
+    if !opts.quiet {
+        println!(
+            "Published {} v{} to {}",
+            project.manifest.package.name,
+            project.manifest.package.version,
+            dst.display()
+        );
+    }
+    Ok(0)
+}
+
 /// Execute a `cune` command line. Returns the process exit code.
 pub fn run_cli(args: &[String], cwd: &Path) -> Result<i32, String> {
     let parsed = parse_args(args)?;
@@ -758,8 +1240,16 @@ pub fn run_cli(args: &[String], cwd: &Path) -> Result<i32, String> {
         "build" => cmd_build(&parsed.opts, cwd),
         "run" => cmd_run(&parsed.opts, cwd),
         "check" => cmd_check(&parsed.opts, cwd),
+        "outline" => cmd_outline(&parsed.opts, cwd),
         "emit-ll" => cmd_emit_ll(&parsed.opts, cwd),
+        "repl" => repl::run_repl(cwd),
+        "fmt" => cmd_fmt(&parsed.opts, cwd),
         "test" => cmd_test(&parsed.opts, cwd),
+        "add" => cmd_add(&parsed.opts, cwd),
+        "remove" | "rm" => cmd_remove(&parsed.opts, cwd),
+        "install" => cmd_install(&parsed.opts, cwd),
+        "list" | "ls" => cmd_list(&parsed.opts, cwd),
+        "publish" => cmd_publish(&parsed.opts, cwd),
         "clean" => cmd_clean(&parsed.opts, cwd),
         "info" => cmd_info(&parsed.opts, cwd),
         "doctor" => cmd_doctor(),

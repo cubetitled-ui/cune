@@ -4,6 +4,7 @@
 //! `#` comments, `[section]` headers, string keys, string values,
 //! string arrays (`["a", "b"]`) and an open `[run.env]` table.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,19 @@ pub struct PackageCfg {
     pub name: String,
     pub version: String,
     pub entry: String,
+    pub kind: String, // "bin" | "lib"
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DepSpec {
+    Registry { version: String },
+    Path { path: String },
+    Git {
+        url: String,
+        rev: Option<String>,
+        tag: Option<String>,
+        branch: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -38,6 +52,7 @@ pub struct Manifest {
     pub build: BuildCfg,
     pub run: RunCfg,
     pub test: TestCfg,
+    pub dependencies: Vec<(String, DepSpec)>,
 }
 
 impl Manifest {
@@ -47,6 +62,7 @@ impl Manifest {
                 name: name.to_string(),
                 version: "0.1.0".to_string(),
                 entry: "src/main.cn".to_string(),
+                kind: "bin".to_string(),
             },
             build: BuildCfg {
                 debug_opt_level: "O0".to_string(),
@@ -54,7 +70,15 @@ impl Manifest {
             },
             run: RunCfg { args: Vec::new(), env: Vec::new() },
             test: TestCfg { dir: "tests".to_string() },
+            dependencies: Vec::new(),
         }
+    }
+
+    pub fn defaults_lib(name: &str) -> Self {
+        let mut m = Self::defaults(name);
+        m.package.kind = "lib".to_string();
+        m.package.entry = "src/lib.cn".to_string();
+        m
     }
 }
 
@@ -205,6 +229,59 @@ impl<'a> ValueParser<'a> {
         Ok(s)
     }
 
+    fn parse_inline_table(&mut self) -> Result<Vec<(String, String)>, ConfigError> {
+        self.skip_ws();
+        if !self.rest().starts_with('{') {
+            return Err(err(self.line, "expected inline table '{ ... }'"));
+        }
+        self.pos += 1;
+        let mut entries = Vec::new();
+        let mut seen = HashSet::new();
+        loop {
+            self.skip_ws();
+            if self.rest().starts_with('}') {
+                self.pos += 1;
+                break;
+            }
+            let r = self.rest();
+            let key = if r.starts_with('"') {
+                self.parse_string()?
+            } else {
+                let len = r
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+                    .count();
+                if len == 0 {
+                    return Err(err(self.line, "expected key in inline table"));
+                }
+                let k = r[..len].to_string();
+                self.pos += len;
+                k
+            };
+            self.skip_ws();
+            if !self.rest().starts_with('=') {
+                return Err(err(self.line, format!("expected '=' after key '{key}' in inline table")));
+            }
+            self.pos += 1;
+            let val = self.parse_string()?;
+            if !seen.insert(key.clone()) {
+                return Err(err(self.line, format!("duplicate key '{key}' in inline table")));
+            }
+            entries.push((key, val));
+            self.skip_ws();
+            if self.rest().starts_with(',') {
+                self.pos += 1;
+            } else if self.rest().starts_with('}') {
+                self.pos += 1;
+                break;
+            } else {
+                return Err(err(self.line, "expected ',' or '}' in inline table"));
+            }
+        }
+        self.finish()?;
+        Ok(entries)
+    }
+
     fn finish(&self) -> Result<(), ConfigError> {
         let left = self.rest().trim();
         if !left.is_empty() {
@@ -242,9 +319,94 @@ fn valid_ident(s: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+fn parse_key(raw_key: &str, line_no: usize) -> Result<String, ConfigError> {
+    let k = raw_key.trim();
+    if k.is_empty() {
+        return Err(err(line_no, "empty key"));
+    }
+    if k.starts_with('"') {
+        let mut p = ValueParser::new(k, line_no);
+        let parsed = p.parse_string_value()?;
+        if parsed.is_empty() {
+            return Err(err(line_no, "empty key"));
+        }
+        return Ok(parsed);
+    }
+    if k.contains('"') {
+        return Err(err(line_no, format!("invalid quote in key '{k}'")));
+    }
+    Ok(k.to_string())
+}
+
+fn parse_dep_spec(val: &str, line_no: usize) -> Result<DepSpec, ConfigError> {
+    let t = val.trim();
+    if t.starts_with('"') {
+        let version = ValueParser::new(t, line_no).parse_string_value()?;
+        if version.is_empty() {
+            return Err(err(line_no, "dependency version cannot be empty"));
+        }
+        return Ok(DepSpec::Registry { version });
+    }
+    if t.starts_with('{') {
+        let entries = ValueParser::new(t, line_no).parse_inline_table()?;
+        let mut path: Option<String> = None;
+        let mut version: Option<String> = None;
+        let mut git: Option<String> = None;
+        let mut rev: Option<String> = None;
+        let mut tag: Option<String> = None;
+        let mut branch: Option<String> = None;
+        for (k, v) in entries {
+            match k.as_str() {
+                "path" => path = Some(v),
+                "version" => version = Some(v),
+                "git" => git = Some(v),
+                "rev" => rev = Some(v),
+                "tag" => tag = Some(v),
+                "branch" => branch = Some(v),
+                other => {
+                    return Err(err(
+                        line_no,
+                        format!("unknown dependency option '{other}' (allowed: version, path, git, rev, tag, branch)"),
+                    ));
+                }
+            }
+        }
+        let sources = (path.is_some() as u8) + (git.is_some() as u8) + (version.is_some() as u8);
+        if sources == 0 {
+            return Err(err(line_no, "dependency must specify one of 'path', 'version', or 'git'"));
+        }
+        if path.is_some() && git.is_some() {
+            return Err(err(line_no, "dependency cannot specify both 'path' and 'git'"));
+        }
+        if let Some(p) = path {
+            if p.is_empty() {
+                return Err(err(line_no, "dependency path cannot be empty"));
+            }
+            return Ok(DepSpec::Path { path: p });
+        }
+        if let Some(url) = git {
+            if url.is_empty() {
+                return Err(err(line_no, "dependency git URL cannot be empty"));
+            }
+            return Ok(DepSpec::Git { url, rev, tag, branch });
+        }
+        let v = version.unwrap();
+        if v.is_empty() {
+            return Err(err(line_no, "dependency version cannot be empty"));
+        }
+        return Ok(DepSpec::Registry { version: v });
+    }
+    Err(err(
+        line_no,
+        format!("expected version string or inline table for dependency, got '{t}'"),
+    ))
+}
+
 pub fn parse_manifest(src: &str, default_name: &str) -> Result<Manifest, ConfigError> {
     let mut m = Manifest::defaults(default_name);
     let mut section: Option<String> = None;
+    let mut seen_sections: HashSet<String> = HashSet::new();
+    let mut seen_keys: HashSet<(String, String)> = HashSet::new();
     let mut pkg_name_set = false;
 
     for (idx, raw_line) in src.lines().enumerate() {
@@ -259,7 +421,10 @@ pub fn parse_manifest(src: &str, default_name: &str) -> Result<Manifest, ConfigE
             }
             let name = line[1..line.len() - 1].trim().to_string();
             match name.as_str() {
-                "package" | "build" | "run" | "run.env" | "test" => {
+                "package" | "build" | "run" | "run.env" | "test" | "dependencies" => {
+                    if !seen_sections.insert(name.clone()) {
+                        return Err(err(line_no, format!("duplicate section '[{name}]'")));
+                    }
                     section = Some(name);
                     continue;
                 }
@@ -267,7 +432,7 @@ pub fn parse_manifest(src: &str, default_name: &str) -> Result<Manifest, ConfigE
                     return Err(err(
                         line_no,
                         format!(
-                            "unknown section '[{other}]' (allowed: [package], [build], [run], [run.env], [test])"
+                            "unknown section '[{other}]' (allowed: [package], [build], [run], [run.env], [test], [dependencies])"
                         ),
                     ));
                 }
@@ -276,18 +441,29 @@ pub fn parse_manifest(src: &str, default_name: &str) -> Result<Manifest, ConfigE
         let Some((raw_key, raw_val)) = split_kv(line) else {
             return Err(err(line_no, format!("expected 'key = value', got '{line}'")));
         };
-        let key = raw_key.trim().trim_matches('"').to_string();
+        let key = parse_key(raw_key, line_no)?;
         let val = raw_val.trim();
-        if key.is_empty() {
-            return Err(err(line_no, "empty key"));
-        }
         let sec = section.as_deref().unwrap_or("");
+        if !sec.is_empty() && !seen_keys.insert((sec.to_string(), key.clone())) {
+            return Err(err(line_no, format!("duplicate key '{key}' in [{sec}]")));
+        }
         if sec == "run.env" {
             let s = ValueParser::new(val, line_no).parse_string_value()?;
             if !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                 return Err(err(line_no, format!("invalid environment variable name '{key}'")));
             }
             m.run.env.push((key, s));
+            continue;
+        }
+        if sec == "dependencies" {
+            if !valid_ident(&key) {
+                return Err(err(
+                    line_no,
+                    format!("invalid dependency name '{key}' (use letters, digits, '_' or '-')"),
+                ));
+            }
+            let spec = parse_dep_spec(val, line_no)?;
+            m.dependencies.push((key, spec));
             continue;
         }
         match (sec, key.as_str()) {
@@ -315,6 +491,16 @@ pub fn parse_manifest(src: &str, default_name: &str) -> Result<Manifest, ConfigE
                     return Err(err(line_no, "package entry cannot be empty"));
                 }
                 m.package.entry = s;
+            }
+            ("package", "kind") => {
+                let s = ValueParser::new(val, line_no).parse_string_value()?;
+                if s != "bin" && s != "lib" {
+                    return Err(err(
+                        line_no,
+                        format!("invalid package kind '{s}' (expected \"bin\" or \"lib\")"),
+                    ));
+                }
+                m.package.kind = s;
             }
             ("build", "debug_opt_level") => {
                 let s = ValueParser::new(val, line_no).parse_string_value()?;
@@ -354,11 +540,12 @@ pub fn parse_manifest(src: &str, default_name: &str) -> Result<Manifest, ConfigE
             }
             (s, k) => {
                 let allowed = match s {
-                    "package" => "name, version, entry",
+                    "package" => "name, version, entry, kind",
                     "build" => "debug_opt_level, release_opt_level",
                     "run" => "args",
                     "test" => "dir",
                     "run.env" => "any valid environment variable name",
+                    "dependencies" => "package = \"ver\" | { path = \"...\" } | { git = \"...\" }",
                     _ => "",
                 };
                 return Err(err(
@@ -398,6 +585,9 @@ pub fn render_manifest(m: &Manifest) -> String {
     s.push_str(&format!("name = {}\n", quote(&m.package.name)));
     s.push_str(&format!("version = {}\n", quote(&m.package.version)));
     s.push_str(&format!("entry = {}\n", quote(&m.package.entry)));
+    if m.package.kind != "bin" {
+        s.push_str(&format!("kind = {}\n", quote(&m.package.kind)));
+    }
     s.push_str("\n[build]\n");
     s.push_str(&format!("debug_opt_level = {}\n", quote(&m.build.debug_opt_level)));
     s.push_str(&format!("release_opt_level = {}\n", quote(&m.build.release_opt_level)));
@@ -411,6 +601,32 @@ pub fn render_manifest(m: &Manifest) -> String {
     }
     s.push_str("\n[test]\n");
     s.push_str(&format!("dir = {}\n", quote(&m.test.dir)));
+    if !m.dependencies.is_empty() {
+        s.push_str("\n[dependencies]\n");
+        for (k, spec) in &m.dependencies {
+            match spec {
+                DepSpec::Registry { version } => {
+                    s.push_str(&format!("{k} = {}\n", quote(version)));
+                }
+                DepSpec::Path { path } => {
+                    s.push_str(&format!("{k} = {{ path = {} }}\n", quote(path)));
+                }
+                DepSpec::Git { url, rev, tag, branch } => {
+                    let mut parts = vec![format!("git = {}", quote(url))];
+                    if let Some(r) = rev {
+                        parts.push(format!("rev = {}", quote(r)));
+                    }
+                    if let Some(t) = tag {
+                        parts.push(format!("tag = {}", quote(t)));
+                    }
+                    if let Some(b) = branch {
+                        parts.push(format!("branch = {}", quote(b)));
+                    }
+                    s.push_str(&format!("{k} = {{ {} }}\n", parts.join(", ")));
+                }
+            }
+        }
+    }
     s
 }
 
@@ -545,6 +761,38 @@ dir = "spec"
 
         let e = parse_manifest("[package]\nname = \"unterminated\n", "x").unwrap_err();
         assert!(e.message.contains("unterminated string"), "{e}");
+
+        let e = parse_manifest("[package]\nfoo\" = \"x\"\n", "x").unwrap_err();
+        assert!(
+            e.message.contains("invalid quote in key") || e.message.contains("expected 'key = value'"),
+            "{e}"
+        );
+
+        let e = parse_manifest("[package]\nname = \"a\"\nname = \"b\"\n", "x").unwrap_err();
+        assert!(e.message.contains("duplicate key"), "{e}");
+
+        let e = parse_manifest("[package]\n[package]\n", "x").unwrap_err();
+        assert!(e.message.contains("duplicate section"), "{e}");
+    }
+
+    #[test]
+    fn parses_dependencies_and_lib_kind() {
+        let src = r#"[package]
+name = "demo"
+version = "0.2.0"
+entry = "src/lib.cn"
+kind = "lib"
+
+[dependencies]
+local = { path = "../local" }
+reg = "1.0.0"
+repo = { git = "https://example.com/repo.git", tag = "v1.0.0" }
+"#;
+        let m = parse_manifest(src, "x").unwrap();
+        assert_eq!(m.package.kind, "lib");
+        assert_eq!(m.dependencies.len(), 3);
+        let rendered = render_manifest(&m);
+        assert_eq!(parse_manifest(&rendered, "y").unwrap(), m);
     }
 
     #[test]

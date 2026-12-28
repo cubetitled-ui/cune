@@ -77,7 +77,7 @@ fn new_build_cache_run_and_clean() {
     assert!(proj.join("target/release/demo").is_file());
 
     // Editing a source file invalidates the cache.
-    fs::write(proj.join("src/main.cn"), "fn main() { print(\"v2\"); }\n").unwrap();
+    fs::write(proj.join("src/main.cn"), "fun main() { print(\"v2\"); }\n").unwrap();
     let b4 = run_in(&proj, &["build"]);
     assert_ok(&b4, "cune build after edit");
     assert!(String::from_utf8_lossy(&b4.stdout).contains("Compiling"));
@@ -100,7 +100,7 @@ fn run_passes_args_and_config_env() {
     assert_ok(&run_in(&tmp, &["new", "args_app"]), "cune new");
     fs::write(
         proj.join("src/main.cn"),
-        r#"fn main() {
+        r#"fun main() {
     let a = sys.args();
     let mode = sys.env("CUNE_DEMO_MODE") or "unset";
     var joined = "";
@@ -145,7 +145,7 @@ CUNE_DEMO_MODE = "config-mode"
     );
 
     // Exit code propagates from the program.
-    fs::write(proj.join("src/main.cn"), "fn main() { sys.exit(7); }\n").unwrap();
+    fs::write(proj.join("src/main.cn"), "fun main() { sys.exit(7); }\n").unwrap();
     let r3 = run_in(&proj, &["run", "-q"]);
     assert_eq!(r3.status.code(), Some(7));
 
@@ -167,12 +167,12 @@ fn test_command_and_init() {
     fs::create_dir_all(proj.join("tests")).unwrap();
     fs::write(
         proj.join("tests/sums.cn"),
-        "fn main() {\n    var s = 0;\n    for i in 1..=10 { s += i; }\n    if s != 55 { sys.exit(1); }\n}\n",
+        "fun main() {\n    var s = 0;\n    for i in 1..=10 { s += i; }\n    if s != 55 { sys.exit(1); }\n}\n",
     )
     .unwrap();
     // `_helper.cn` is skipped as a test target.
-    fs::write(proj.join("tests/_helper.cn"), "fn this_would_not_compile( {\n").unwrap();
-    fs::write(proj.join("tests/failing.cn"), "fn main() { print(\"boom\"); sys.exit(3); }\n").unwrap();
+    fs::write(proj.join("tests/_helper.cn"), "fun this_would_not_compile( {\n").unwrap();
+    fs::write(proj.join("tests/failing.cn"), "fun main() { print(\"boom\"); sys.exit(3); }\n").unwrap();
 
     let t1 = run_in(&proj, &["test"]);
     assert_eq!(t1.status.code(), Some(1), "failing test must fail the run");
@@ -215,7 +215,7 @@ fn check_emit_ll_info_doctor() {
     assert!(ir.contains("define i32 @main"), "missing main in IR:\n{}", &ir[..ir.len().min(400)]);
 
     // Broken source yields a non-zero exit and a useful diagnostic.
-    fs::write(proj.join("src/main.cn"), "fn main() {\n    let x: int = \"nope\";\n}\n").unwrap();
+    fs::write(proj.join("src/main.cn"), "fun main() {\n    let x: int = \"nope\";\n}\n").unwrap();
     let c2 = run_in(&proj, &["check"]);
     assert!(!c2.status.success());
     let err = String::from_utf8_lossy(&c2.stderr);
@@ -224,7 +224,7 @@ fn check_emit_ll_info_doctor() {
 
     // Direct file invocation works outside a project.
     let loose = tmp.join("loose.cn");
-    fs::write(&loose, "fn main() { print(\"loose\"); }\n").unwrap();
+    fs::write(&loose, "fun main() { print(\"loose\"); }\n").unwrap();
     let c3 = run_in(&tmp, &["check", "loose.cn"]);
     assert_ok(&c3, "cune check file");
     let c4 = run_in(&tmp, &["emit-ll", "loose.cn"]);
@@ -281,6 +281,226 @@ fn doc_and_help_cover_commands() {
     assert_ok(&h, "cune help");
     let hout = String::from_utf8_lossy(&h.stdout);
     assert!(hout.contains("doc"), "{hout}");
+    assert!(hout.contains("publish"), "{hout}");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn package_manager_lib_publish_path_registry_lock_and_fixes() {
+    let tmp = fresh_dir("pkg_mgr");
+    let cune_home = tmp.join("cune_home");
+    let run_env = |dir: &Path, args: &[&str]| -> Output {
+        Command::new(bin())
+            .args(args)
+            .env("CUNE_HOME", &cune_home)
+            .current_dir(dir)
+            .output()
+            .expect("failed to execute cune binary")
+    };
+
+    // 1. Create a library package, publish it to local registry.
+    let lib_dir = tmp.join("mathlib");
+    assert_ok(&run_env(&tmp, &["new", "--lib", "mathlib"]), "new --lib");
+    fs::write(
+        lib_dir.join("src/lib.cn"),
+        "pub fun addTen(x: int) -> int => x + 10;\n",
+    )
+    .unwrap();
+    fs::write(
+        lib_dir.join("src/extra.cn"),
+        "pub fun sq(x: int) -> int => x * x;\n",
+    )
+    .unwrap();
+    assert_ok(&run_env(&lib_dir, &["publish"]), "publish");
+    assert!(cune_home.join("registry/mathlib/0.1.0/cune.toml").is_file());
+
+    // Duplicate publish without --force must fail.
+    let dup = run_env(&lib_dir, &["publish"]);
+    assert!(!dup.status.success(), "duplicate publish should fail");
+
+    // 2. Create app, add mathlib@0.1.0 from registry, build, run, test.
+    let app_dir = tmp.join("app");
+    assert_ok(&run_env(&tmp, &["new", "app"]), "new app");
+    assert_ok(&run_env(&app_dir, &["add", "mathlib@0.1.0"]), "add registry");
+    assert!(app_dir.join("cune.lock").is_file());
+    fs::write(
+        app_dir.join("src/main.cn"),
+        "import mathlib;\nimport mathlib.extra;\nfun main() { print(\"{addTen(5)}|{sq(4)}\"); }\n",
+    )
+    .unwrap();
+    let run_out = run_env(&app_dir, &["run", "-q"]);
+    assert_ok(&run_out, "app run with registry dep");
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "15|16");
+
+    // Test command resolves dependencies and respects -q.
+    fs::create_dir_all(app_dir.join("tests")).unwrap();
+    fs::write(
+        app_dir.join("tests/dep_test.cn"),
+        "import mathlib;\nfun main() { assert(addTen(1) == 11); }\n",
+    )
+    .unwrap();
+    let qt = run_env(&app_dir, &["test", "-q"]);
+    assert_ok(&qt, "cune test -q");
+    let qt_out = String::from_utf8_lossy(&qt.stdout);
+    assert!(!qt_out.contains("test dep_test"), "expected per-test line suppressed under -q, got: {qt_out}");
+    assert!(qt_out.contains("1 passed; 0 failed"), "expected summary line, got: {qt_out}");
+
+    // `cune clean --help` must NOT delete target/.
+    assert!(app_dir.join("target").is_dir());
+    let ch = run_env(&app_dir, &["clean", "--help"]);
+    assert_ok(&ch, "clean --help");
+    assert!(app_dir.join("target").is_dir(), "clean --help must not remove target/");
+
+    // `cune list` shows dependency and registry entry.
+    let ls = run_env(&app_dir, &["list"]);
+    assert_ok(&ls, "cune list");
+    let ls_out = String::from_utf8_lossy(&ls.stdout);
+    assert!(ls_out.contains("mathlib v0.1.0"), "{ls_out}");
+
+    // Switch to --path dep, install, run, then remove.
+    assert_ok(&run_env(&app_dir, &["add", "mathlib", "--path", "../mathlib"]), "add --path");
+    assert_ok(&run_env(&app_dir, &["install"]), "install");
+    let run2 = run_env(&app_dir, &["run", "-q"]);
+    assert_ok(&run2, "run with path dep");
+    assert_eq!(String::from_utf8_lossy(&run2.stdout).trim(), "15|16");
+
+    assert_ok(&run_env(&app_dir, &["remove", "mathlib"]), "remove");
+    assert!(!app_dir.join("cune.lock").exists(), "empty deps should remove cune.lock");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn git_dependency_and_repl_smoke() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let tmp = fresh_dir("git_dep_repl");
+    let cune_home = tmp.join("cune_home");
+    fs::create_dir_all(&cune_home).unwrap();
+
+    // 1. Create a local git repo containing a library package.
+    let git_pkg = tmp.join("gitpkg");
+    let out = Command::new(bin())
+        .args(["new", "gitpkg", "--lib"])
+        .current_dir(&tmp)
+        .env("CUNE_HOME", &cune_home)
+        .output()
+        .unwrap();
+    assert_ok(&out, "new gitpkg --lib");
+    fs::write(
+        git_pkg.join("src/lib.cn"),
+        "pub fun triple(x: int) -> int => x * 3;\n",
+    )
+    .unwrap();
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.name", "Test"],
+        vec!["config", "user.email", "test@example.com"],
+        vec!["add", "."],
+        vec!["commit", "-m", "init"],
+    ] {
+        let o = Command::new("git")
+            .args(&args)
+            .current_dir(&git_pkg)
+            .output()
+            .unwrap();
+        assert_ok(&o, &format!("git {}", args.join(" ")));
+    }
+
+    // 2. Consume it via `cune add --git file://... --branch main`.
+    let app = tmp.join("app");
+    let out = Command::new(bin())
+        .args(["new", "app"])
+        .current_dir(&tmp)
+        .env("CUNE_HOME", &cune_home)
+        .output()
+        .unwrap();
+    assert_ok(&out, "new app");
+    let url = format!("file://{}", git_pkg.display());
+    let add_out = Command::new(bin())
+        .args(["add", "gitpkg", "--git", &url, "--branch", "main"])
+        .current_dir(&app)
+        .env("CUNE_HOME", &cune_home)
+        .output()
+        .unwrap();
+    assert_ok(&add_out, "add --git");
+    assert!(app.join("cune.lock").is_file(), "expected cune.lock for git dep");
+    fs::write(
+        app.join("src/main.cn"),
+        "import gitpkg;\nfun main() { print(triple(7)); }\n",
+    )
+    .unwrap();
+    let run_out = Command::new(bin())
+        .args(["run", "-q"])
+        .current_dir(&app)
+        .env("CUNE_HOME", &cune_home)
+        .output()
+        .unwrap();
+    assert_ok(&run_out, "run with git dep");
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "21");
+
+    // 3. Smoke-test `cune repl` over piped stdin.
+    let mut child = Command::new(bin())
+        .arg("repl")
+        .current_dir(&tmp)
+        .env("CUNE_HOME", &cune_home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin
+            .write_all(b"fun dbl(x: int) -> int => x * 2;\nlet a = 6;\na |> dbl\n:quit\n")
+            .unwrap();
+    }
+    let repl_out = child.wait_with_output().unwrap();
+    assert_ok(&repl_out, "cune repl");
+    assert_eq!(String::from_utf8_lossy(&repl_out.stdout).trim(), "12");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn outline_and_check_json_smoke() {
+    let tmp = fresh_dir("outline_json");
+    let src = tmp.join("sample.cn");
+    fs::write(
+        &src,
+        "import core.math;\n\npub enum Color { Red, Green }\npub class Vec2(pub var x: float, pub var y: float) {\n    pub fun length() -> float {\n        return math.sqrt(self.x * self.x + self.y * self.y);\n    }\n}\npub fun add(a: int, b: int) -> int => a + b;\n",
+    )
+    .unwrap();
+
+    // 1. `cune outline` prints compact signatures with line numbers and no bodies.
+    let out = run_in(&tmp, &["outline", "sample.cn"]);
+    assert_ok(&out, "cune outline");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("import core.math"), "{text}");
+    assert!(text.contains("pub enum Color { Red, Green }"), "{text}");
+    assert!(text.contains("pub class Vec2(pub var x: float, pub var y: float)"), "{text}");
+    assert!(text.contains("pub fun length() -> float"), "{text}");
+    assert!(text.contains("pub fun add(a: int, b: int) -> int"), "{text}");
+    assert!(!text.contains("math.sqrt"), "outline should omit function bodies:\n{text}");
+
+    // 2. `cune check --json` reports structured ok/error JSON.
+    let ok_chk = run_in(&tmp, &["check", "--json", "sample.cn"]);
+    assert_ok(&ok_chk, "cune check --json ok");
+    assert_eq!(
+        String::from_utf8_lossy(&ok_chk.stdout).trim(),
+        "{\"ok\":true,\"errors\":[]}"
+    );
+
+    let bad = tmp.join("bad.cn");
+    fs::write(&bad, "fun main() {\n  let alpha = 1;\n  print(alpa);\n}\n").unwrap();
+    let bad_chk = run_in(&tmp, &["check", "--json", "bad.cn"]);
+    assert!(!bad_chk.status.success());
+    let bad_json = String::from_utf8_lossy(&bad_chk.stdout);
+    assert!(bad_json.contains("\"ok\":false"), "{bad_json}");
+    assert!(bad_json.contains("\"line\":3"), "{bad_json}");
+    assert!(bad_json.contains("did you mean 'alpha'?"), "{bad_json}");
 
     let _ = fs::remove_dir_all(&tmp);
 }
