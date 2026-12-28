@@ -82,17 +82,25 @@ CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path cune/Cargo.toml --r
   `bpe_vocab` 1.10×, `dijkstra_sparse` 1.10×.
 - **`polybench-honest`** (small, runs=5, cold-runs=15, `--skip-http`, все 7 языков,
   все 15 задач cune, все checksum совпали): максимальное отношение времени cune/C++ —
-  **1.26×** (`mem-kv-churn`), ни одной задачи >1.5×. Индексы cune:
-  `IDX-CPU 1002`, `IDX-MEM 966`, `IDX-MEM-RSS 1464`, `IDX-IO 1819`,
-  `IDX-CONC-PIPE 986`, `IDX-START 1341`, `IDX-START-RSS 1601`,
-  `IDX-DEV-BUILD 5127`, `IDX-DEV-SIZE 60` (C++ = 1000).
+  **1.26×** (`cpu-sieve-primes`), ни одной задачи >1.5×. Индексы cune:
+  `IDX-CPU 988`, `IDX-MEM 982`, `IDX-MEM-RSS 1461`, `IDX-IO 1050`,
+  `IDX-CONC-PIPE 975`, `IDX-START 1322`, `IDX-START-RSS 1609`,
+  `IDX-DEV-BUILD 5210`, `IDX-DEV-SIZE 60` (C++ = 1000). Как и для Rust, задача
+  `str-regex-match` исключена из `IDX-IO` для cune и Blood: у них нет stdlib-regex,
+  их реализации используют ручной матчер под фиксированные шаблоны (сырые времена
+  остаются в таблице задач).
 - **Benchmarks Game** (10 задач, обычный `cune build --release`; отчёты —
   `bg-bench/compute/README.md`, `bg-bench/strings/README.md`): выводы совпали с C++.
   compute: `binary_trees` 0.67×, `nbody` 1.21×, `spectral_norm` 1.28×,
   `mandelbrot` 1.04×, `fannkuch_redux` 1.31×. strings: `fasta` 1.92×,
   `k-nucleotide` 1.46×, `pidigits` 1.16×, `regex-redux` 0.38×,
-  `reverse-complement` 1.96×. Строковые числа сняты до финальных правок кодогена
-  и требуют перепроверки на финальном бинаре.
+  `reverse-complement` 1.96×. Важно: `regex-redux` 0.38× — это **не сравнение
+  regex-движков**: C++ использует `std::regex`, а у cune regex-движка нет, поэтому
+  в `cune/regexredux.cn` реализован ручной побайтовый матчер под 9 фиксированных
+  шаблонов длины 8 и 5 замен. Выход совпал байт-в-байт (279 байт, sha256
+  `8cf24719…`), но такой замер показывает медленность `std::regex`, а не превосходство
+  cune; RSS cune при этом значительно выше (42.9 МБ против 9.8 МБ). Строковые числа
+  сняты до финальных правок кодогена и требуют перепроверки на финальном бинаре.
 
 Подробная история изменений и замеров — в [`NOTES.md`](NOTES.md).
 Собственный мини-набор — `bench/suite/run.py`.
