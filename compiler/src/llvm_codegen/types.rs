@@ -42,7 +42,7 @@ impl LlvmCodegen {
                     ("sys", "env") | ("sys", "home") => return LTy::Opt(Box::new(LTy::Str)),
                     ("sys", "platform") | ("sys", "arch") => return LTy::Str,
                     ("sys", "pid") => return LTy::Int,
-                    ("io", "write") | ("io", "writeln") | ("io", "ewrite") | ("io", "flush") => return LTy::Void,
+                    ("io", "write") | ("io", "writeln") | ("io", "ewrite") | ("io", "writeBytes") | ("io", "flush") => return LTy::Void,
                     ("time", "nowMs") | ("time", "nowSecs") | ("time", "monotonicNs") => return LTy::Int,
                     ("time", "sleepMs") => return LTy::Void,
                     ("rand", "seed") => return LTy::Void,
@@ -106,6 +106,9 @@ impl LlvmCodegen {
                     return self.ret_lty(&m.ret);
                 }
             }
+            if ot == LTy::Float {
+                return if field == "toFixed" { LTy::Str } else { LTy::Void };
+            }
             if ot == LTy::Str {
                 return match field.as_str() {
                     "len" | "count" | "byteAt" | "byteLen" | "u64At" => LTy::Int,
@@ -122,10 +125,10 @@ impl LlvmCodegen {
                 return match field.as_str() {
                     "get" | "pop" | "first" | "last" | "find" => LTy::Opt(inner),
                     "indexOf" => LTy::Opt(Box::new(LTy::Int)),
-                    "len" | "count" => LTy::Int,
+                    "len" | "count" | "u64At" => LTy::Int,
                     "contains" | "isEmpty" | "any" | "all" => LTy::Bool,
                     "join" => LTy::Str,
-                    "sorted" | "reversed" | "filter" => LTy::Array(inner),
+                    "sorted" | "reversed" | "filter" | "slice" => LTy::Array(inner),
                     "reduce" => args.first().map(|a| self.infer_lty(&a.value)).unwrap_or(LTy::Int),
                     "map" | "parMap" => {
                         let r = args
@@ -189,6 +192,7 @@ impl LlvmCodegen {
                 };
             }
             if n == "str" { return LTy::Str; }
+            if n == "Path" { return LTy::Path; }
             if n == "openFile" { return LTy::Res(Box::new(LTy::File)); }
             if n == "spawn" { return LTy::Task; }
             if n == "join" || n == "print" || n == "eprint" || n == "assert" { return LTy::Void; }
@@ -217,16 +221,17 @@ impl LlvmCodegen {
                     return ty.clone();
                 }
                 if let Some(s) = self.lookup_slot(n) {
-                    s.ty
-                } else if let Some(cn) = &self.current_class {
-                    self.class_field_idx
-                        .get(cn)
-                        .and_then(|m| m.get(n))
-                        .map(|(_, ty)| ty.clone())
-                        .unwrap_or(LTy::Int)
-                } else {
-                    LTy::Int
+                    return s.ty;
                 }
+                if let Some(cn) = &self.current_class {
+                    if let Some((_, ty)) = self.class_field_idx.get(cn).and_then(|m| m.get(n)) {
+                        return ty.clone();
+                    }
+                }
+                if let Some(cv) = self.consts.get(n) {
+                    return self.infer_lty(cv);
+                }
+                LTy::Int
             }
             Expr::Array(elems, _) => {
                 let inner = elems.first().map(|e| self.infer_lty(e)).unwrap_or(LTy::Int);

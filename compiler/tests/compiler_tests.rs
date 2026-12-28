@@ -6190,3 +6190,95 @@ fun main() {
     let err2 = compile_to_c(bad_spawn_arity).unwrap_err();
     assert!(err2.contains("expects 2 or 3 arguments"), "got:\n{err2}");
 }
+
+#[test]
+fn e2e_ergonomics_path_join_tofixed_writebytes_let_mutation_asan() {
+    let src = r#"
+import core.io;
+import core.path;
+
+fun mutateParam(xs: [int]) {
+    xs[0] = 77;
+}
+
+fun main() {
+    let p = Path("Cargo.toml");
+    print("path={p.exists()}");
+    print("p={p}");
+
+    // Reference collections may mutate elements through let and non-var params;
+    // `var` is only needed to rebind the variable.
+    let xs = [1, 2];
+    xs[0] = 9;
+    mutateParam(xs);
+    print("xs={xs[0]},{xs[1]}");
+
+    // join works for primitive arrays, not only [str].
+    print("ints={[1, 2, 3].join("-")}");
+    print("floats={[1.5, 2.5].join("|")}");
+    print("bools={[true, false].join("/")}");
+
+    // Fixed-point float formatting.
+    print("fixed={(3.14159).toFixed(2)}|{(2.0).toFixed(0)}|{(7.0).toFixed(1)}");
+
+    // Binary stdout without the /dev/stdout path hack.
+    io.writeBytes([72, 105, 10]);
+    print("done");
+}
+"#;
+    let (code, stdout, stderr) = run_c_program_asan("e2e_ergonomics_fixes", src);
+    assert_eq!(code, 0, "stderr:\n{stderr}");
+    assert_eq!(
+        stdout,
+        "path=true\np=Cargo.toml\nxs=77,2\nints=1-2-3\nfloats=1.5|2.5\nbools=true/false\nfixed=3.14|2|7.0\nHi\ndone\n",
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn sema_rejects_unprintable_and_unknown_primitive_methods() {
+    let cases = [
+        ("fun main() { let o: int? = 5; print(o); }\n", "print does not support"),
+        ("fun main() { let r = int(\"x\"); print(r); }\n", "print does not support"),
+        ("fun main() { print((7).toFixed(1)); }\n", "unknown method 'toFixed' on value of type Int"),
+        ("fun main() { print((1.5).unknown()); }\n", "unknown float method 'unknown'"),
+    ];
+    for (src, needle) in cases {
+        match compile_to_c(src) {
+            Ok(_) if needle == "join" => {}
+            Ok(_) => panic!("source:\n{src}\nexpected error containing '{needle}', but compilation succeeded"),
+            Err(err) => assert!(err.contains(needle), "source:\n{src}\nexpected '{needle}', got:\n{err}"),
+        }
+    }
+}
+
+
+#[test]
+fn e2e_top_level_const_asan() {
+    let src = r#"
+const LIMIT = 10;
+const NAME: str = "cune";
+const GREETING = "hi " + NAME;
+const FLAG: bool = true;
+const SUM = LIMIT * 2 + 1;
+const RATIO: float = 1.5;
+
+fun main() {
+    var xs: [int] = [];
+    for i in 0..LIMIT {
+        xs.append(i);
+    }
+    print("const={LIMIT},{NAME},{GREETING},{FLAG},{SUM},{RATIO},{xs.len()}");
+}
+"#;
+    let (code, stdout, stderr) = run_c_program_asan("e2e_top_level_const", src);
+    assert_eq!(code, 0, "stderr:\n{stderr}");
+    assert_eq!(stdout.trim(), "const=10,cune,hi cune,true,21,1.5,10");
+
+    let bad = "const X = Y + 1;\nconst Y = 2;\nfun main() { print(X); }\n";
+    let err = compile_to_c(bad).unwrap_err();
+    assert!(err.contains("undefined identifier 'Y'"), "got:\n{err}");
+    let bad_ty = "const X: str = 1;\nfun main() { print(X); }\n";
+    let err2 = compile_to_c(bad_ty).unwrap_err();
+    assert!(err2.contains("constant 'X' declared as Str"), "got:\n{err2}");
+}

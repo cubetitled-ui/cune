@@ -195,6 +195,7 @@ pub struct LlvmCodegen {
     class_names: HashSet<String>,
     trait_names: HashSet<String>,
     enums: HashMap<String, Vec<String>>,
+    consts: HashMap<String, Expr>,
     classes: HashMap<String, ClassDecl>,
     traits: HashMap<String, TraitDecl>,
     class_field_idx: HashMap<String, HashMap<String, (usize, LTy)>>,
@@ -299,6 +300,7 @@ declare void @cune_panic(ptr) noreturn
 declare void @cune_eprintln(ptr)
 declare ptr @cune_fmt_int(i64)
 declare ptr @cune_fmt_float(double)
+declare ptr @cune_float_to_fixed(double, i64)
 declare ptr @cune_fmt_bool(i1 zeroext)
 declare ptr @cune_fmt_str(ptr)
 declare ptr @cune_fmt_str_debug(ptr)
@@ -458,6 +460,9 @@ declare i1 @cune_arr_contains_bytes(ptr, ptr)
 declare i1 @cune_arr_contains_float(ptr, double)
 declare i1 @cune_arr_contains_str(ptr, ptr)
 declare ptr @cune_arr_join_str(ptr, ptr)
+declare ptr @cune_arr_join_int(ptr, ptr)
+declare ptr @cune_arr_join_float(ptr, ptr)
+declare ptr @cune_arr_join_bool(ptr, ptr)
 declare i1 @cune_arr_get_raw(ptr, i64, ptr)
 declare ptr @cune_arr_slice(ptr, i64, i64)
 declare ptr @cune_arr_par_map_raw(ptr, i64, ptr, ptr)
@@ -574,6 +579,7 @@ declare ptr @cune_sys_capture_raw(ptr, ptr, ptr, ptr)
 declare ptr @cune_io_read_line(ptr)
 declare ptr @cune_io_read_all_raw(ptr, ptr)
 declare void @cune_io_write(ptr)
+declare void @cune_io_write_bytes(ptr)
 declare void @cune_io_writeln(ptr)
 declare void @cune_io_ewrite(ptr)
 declare void @cune_io_flush()
@@ -689,6 +695,7 @@ impl LlvmCodegen {
             defs: String::new(),
             body: String::new(),
             enum_names: HashSet::new(),
+            consts: HashMap::new(),
             class_names: HashSet::new(),
             trait_names: HashSet::new(),
             enums: HashMap::new(),
@@ -1627,6 +1634,9 @@ impl LlvmCodegen {
         let mut trait_pairs: HashSet<(String, String)> = HashSet::new();
         for item in &prog.items {
             match item {
+                Item::Const(c) => {
+                    self.consts.insert(c.name.clone(), c.value.clone());
+                }
                 Item::Enum(e) => {
                     self.enum_names.insert(e.name.clone());
                     self.enums.insert(e.name.clone(), e.variants.clone());

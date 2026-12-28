@@ -174,9 +174,13 @@ impl LlvmCodegen {
                         let _ = writeln!(self.body, "  {fp} = getelementptr inbounds %{cn}, ptr {obj_p}, i32 0, i32 {idx}");
                         let _ = writeln!(self.body, "  {fv} = load {}, ptr {fp}", fty.ir_ty());
                         fv
+                    } else if let Some(cval) = self.consts.get(name).cloned() {
+                        self.emit_expr(&cval, hint)
                     } else {
                         "0".into()
                     }
+                } else if let Some(cval) = self.consts.get(name).cloned() {
+                    self.emit_expr(&cval, hint)
                 } else {
                     "0".into()
                 }

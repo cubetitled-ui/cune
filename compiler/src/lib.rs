@@ -509,6 +509,7 @@ fn load_program_recursive(
     let mut seen_names = HashSet::new();
     for item in &merged_items {
         let (kind, name, span) = match item {
+            ast::Item::Const(c) => ("const", c.name.as_str(), c.span),
             ast::Item::Enum(e) => ("enum", e.name.as_str(), e.span),
             ast::Item::Class(c) => ("class", c.name.as_str(), c.span),
             ast::Item::Trait(t) => ("trait", t.name.as_str(), t.span),
@@ -547,6 +548,9 @@ fn rewrite_qualified_module_calls(prog: &mut ast::Program, mods: &HashSet<String
     let mut empty_locals = HashSet::new();
     for item in &mut prog.items {
         match item {
+            ast::Item::Const(c) => {
+                rw_expr_mod(&mut c.value, mods, &empty_locals);
+            }
             ast::Item::Fn(f) => {
                 let mut locals: HashSet<String> = f.params.iter().map(|p| p.name.clone()).collect();
                 rw_stmts_mod(&mut f.body, mods, &mut locals);

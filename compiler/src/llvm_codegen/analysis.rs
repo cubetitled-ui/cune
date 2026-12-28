@@ -644,7 +644,7 @@ impl LlvmCodegen {
                         return true;
                     }
                 }
-                Item::Enum(_) => {}
+                Item::Const(_) | Item::Enum(_) => {}
             }
         }
         false

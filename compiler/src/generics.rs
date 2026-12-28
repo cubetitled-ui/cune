@@ -284,7 +284,7 @@ pub fn monomorphize_program(prog: &mut Program) -> Result<(), String> {
                     rewrite_stmts(&mut m.body, &templates, &env, &mut generated, &mut pending)?;
                 }
             }
-            Item::Enum(_) | Item::Trait(_) | Item::ExternFn(_) => {}
+            Item::Const(_) | Item::Enum(_) | Item::Trait(_) | Item::ExternFn(_) => {}
         }
     }
 

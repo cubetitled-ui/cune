@@ -1186,6 +1186,12 @@ pub extern "C" fn cune_fmt_float(v: f64) -> *const c_char {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn cune_float_to_fixed(v: f64, prec: i64) -> *const c_char {
+    let p = prec.clamp(0, 20) as usize;
+    track_string(format!("{v:.p$}"))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn cune_fmt_bool(v: bool) -> *const c_char {
     track_string(if v { "true" } else { "false" }.to_string())
 }
@@ -4471,6 +4477,93 @@ pub extern "C" fn cune_arr_join_str(a: *mut CuneArr, sep: *const c_char) -> *con
         }
         *dst.add(total) = 0;
         dst as *const c_char
+    }
+}
+
+fn arena_join_owned(items: &[String], sep: &[u8]) -> *const c_char {
+    let mut total = 0usize;
+    for it in items {
+        total += it.len();
+    }
+    if items.len() > 1 {
+        total += (items.len() - 1) * sep.len();
+    }
+    let dst = with_arena(|arena| arena.alloc_region(total + 1));
+    unsafe {
+        let mut off = 0usize;
+        for (i, it) in items.iter().enumerate() {
+            if i > 0 && !sep.is_empty() {
+                ptr::copy_nonoverlapping(sep.as_ptr(), dst.add(off), sep.len());
+                off += sep.len();
+            }
+            let b = it.as_bytes();
+            if !b.is_empty() {
+                ptr::copy_nonoverlapping(b.as_ptr(), dst.add(off), b.len());
+                off += b.len();
+            }
+        }
+        *dst.add(total) = 0;
+        dst as *const c_char
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cune_arr_join_int(a: *mut CuneArr, sep: *const c_char) -> *const c_char {
+    if a.is_null() {
+        return ascii_char_ptr(0);
+    }
+    let sep_bytes = if sep.is_null() { b"" } else { unsafe { CStr::from_ptr(sep).to_bytes() } };
+    unsafe {
+        let buf = &*(*a).buf;
+        if buf.elem_size != 8 {
+            cune_panic(c"join(int) expects an [int] array".as_ptr());
+        }
+        let ptrs = buf.raw_data as *const i64;
+        let mut parts = Vec::with_capacity(buf.len);
+        for i in 0..buf.len {
+            parts.push((*ptrs.add(i)).to_string());
+        }
+        arena_join_owned(&parts, sep_bytes)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cune_arr_join_float(a: *mut CuneArr, sep: *const c_char) -> *const c_char {
+    if a.is_null() {
+        return ascii_char_ptr(0);
+    }
+    let sep_bytes = if sep.is_null() { b"" } else { unsafe { CStr::from_ptr(sep).to_bytes() } };
+    unsafe {
+        let buf = &*(*a).buf;
+        if buf.elem_size != 8 {
+            cune_panic(c"join(float) expects a [float] array".as_ptr());
+        }
+        let ptrs = buf.raw_data as *const f64;
+        let mut parts = Vec::with_capacity(buf.len);
+        for i in 0..buf.len {
+            parts.push(format!("{}", *ptrs.add(i)));
+        }
+        arena_join_owned(&parts, sep_bytes)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cune_arr_join_bool(a: *mut CuneArr, sep: *const c_char) -> *const c_char {
+    if a.is_null() {
+        return ascii_char_ptr(0);
+    }
+    let sep_bytes = if sep.is_null() { b"" } else { unsafe { CStr::from_ptr(sep).to_bytes() } };
+    unsafe {
+        let buf = &*(*a).buf;
+        if buf.elem_size != 1 {
+            cune_panic(c"join(bool) expects a [bool] array".as_ptr());
+        }
+        let ptrs = buf.raw_data as *const u8;
+        let mut parts = Vec::with_capacity(buf.len);
+        for i in 0..buf.len {
+            parts.push(if *ptrs.add(i) != 0 { "true".to_string() } else { "false".to_string() });
+        }
+        arena_join_owned(&parts, sep_bytes)
     }
 }
 
@@ -8279,6 +8372,26 @@ pub extern "C" fn cune_io_write(s: *const c_char) {
     let rs = unsafe { cstr_to_str(s) };
     let mut out = std::io::stdout();
     let _ = out.write_all(rs.as_bytes());
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cune_io_write_bytes(a: *mut CuneArr) {
+    if a.is_null() {
+        return;
+    }
+    unsafe {
+        let buf = &*(*a).buf;
+        if buf.elem_size != 8 {
+            cune_panic(c"io.writeBytes expects a [int] array".as_ptr());
+        }
+        let ptrs = buf.raw_data as *const i64;
+        let mut bytes = Vec::with_capacity(buf.len);
+        for i in 0..buf.len {
+            bytes.push((*ptrs.add(i) & 0xFF) as u8);
+        }
+        let mut out = std::io::stdout();
+        let _ = out.write_all(&bytes);
+    }
 }
 
 #[unsafe(no_mangle)]

@@ -105,6 +105,7 @@ impl Parser {
     fn parse_items(&mut self, out: &mut Vec<Item>) -> Result<(), ParseError> {
         let is_pub = self.eat(&TokenKind::KwPub);
         match self.peek().kind {
+            TokenKind::KwConst => out.push(Item::Const(self.parse_const(is_pub)?)),
             TokenKind::KwEnum => out.push(Item::Enum(self.parse_enum(is_pub)?)),
             TokenKind::KwClass => out.push(Item::Class(self.parse_class(is_pub)?)),
             TokenKind::KwTrait => out.push(Item::Trait(self.parse_trait(is_pub)?)),
@@ -221,6 +222,20 @@ impl Parser {
             out.push(Item::ExternFn(self.parse_extern_sig(is_pub, &lib)?));
         }
         Ok(())
+    }
+
+    fn parse_const(&mut self, is_pub: bool) -> Result<ConstDecl, ParseError> {
+        let kw = self.expect(&TokenKind::KwConst, "'const'")?;
+        let (name, _) = self.expect_ident("constant name")?;
+        let ty = if self.eat(&TokenKind::Colon) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        self.expect(&TokenKind::Eq, "'='")?;
+        let value = self.parse_expr()?;
+        self.expect(&TokenKind::Semi, "';'")?;
+        Ok(ConstDecl { is_pub, name, ty, value, span: kw.span })
     }
 
     fn parse_enum(&mut self, is_pub: bool) -> Result<EnumDecl, ParseError> {

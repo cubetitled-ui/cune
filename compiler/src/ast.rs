@@ -14,12 +14,22 @@ pub struct ImportDecl {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
+    Const(ConstDecl),
     Enum(EnumDecl),
     Class(ClassDecl),
     Trait(TraitDecl),
     Impl(ImplDecl),
     Fn(FnDecl),
     ExternFn(ExternFnDecl),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConstDecl {
+    pub is_pub: bool,
+    pub name: String,
+    pub ty: Option<TypeExpr>,
+    pub value: Expr,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]

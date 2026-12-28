@@ -119,6 +119,7 @@ pub struct Checker {
     pub class_traits: HashMap<String, HashSet<String>>,
     class_header_counts: HashMap<String, (usize /* min_required */, usize /* total */)>,
     pub fns: HashMap<String, (Vec<Param>, RetType)>,
+    consts: HashMap<String, Ty>,
     enum_names: HashSet<String>,
     class_names: HashSet<String>,
     trait_names: HashSet<String>,
@@ -151,6 +152,7 @@ impl Checker {
             class_traits: HashMap::new(),
             class_header_counts: HashMap::new(),
             fns: HashMap::new(),
+            consts: HashMap::new(),
             enum_names: HashSet::new(),
             class_names: HashSet::new(),
             trait_names: HashSet::new(),
@@ -173,6 +175,7 @@ impl Checker {
         // First pass: register declarations.
         for item in &prog.items {
             match item {
+                Item::Const(_) => {}
                 Item::Enum(e) => {
                     self.enum_names.insert(e.name.clone());
                     self.enums.insert(e.name.clone(), e.variants.clone());
@@ -191,6 +194,31 @@ impl Checker {
                 Item::ExternFn(ef) => {
                     self.fns.insert(ef.name.clone(), (ef.params.clone(), ef.ret.clone()));
                 }
+            }
+        }
+
+        // First pass (consts): evaluate each constant in declaration order.
+        // Constants may reference literals and earlier constants only.
+        for item in &prog.items {
+            if let Item::Const(c) = item {
+                let val_ty = self.check_expr(&c.value);
+                let ty = if let Some(te) = &c.ty {
+                    let declared = Ty::from_type_expr(te, &self.enum_names, &self.class_names, &self.trait_names);
+                    self.validate_ty(&declared, c.span);
+                    if !self.ty_compatible(&declared, &val_ty) {
+                        self.err(
+                            c.span,
+                            format!(
+                                "constant '{}' declared as {declared:?}, but initializer has type {val_ty:?}",
+                                c.name
+                            ),
+                        );
+                    }
+                    declared
+                } else {
+                    val_ty
+                };
+                self.consts.insert(c.name.clone(), ty);
             }
         }
 
@@ -362,7 +390,7 @@ impl Checker {
                     self.current_class = None;
                     self.check_fn(f, None);
                 }
-                Item::Enum(_) | Item::Trait(_) | Item::ExternFn(_) => {}
+                Item::Const(_) | Item::Enum(_) | Item::Trait(_) | Item::ExternFn(_) => {}
             }
         }
 
@@ -1032,13 +1060,6 @@ impl Checker {
                             span,
                             format!("cannot directly mutate collection '{name}' while iterating over it in 'for'"),
                         );
-                    } else if let Some(info) = self.lookup(name) {
-                        if !info.is_var {
-                            self.err(
-                                span,
-                                format!("cannot mutate element of immutable 'let' variable '{name}'"),
-                            );
-                        }
                     }
                 }
                 self.check_expr(index);
@@ -1077,6 +1098,8 @@ impl Checker {
                     .map(|(ty, _, _)| ty.clone())
                 {
                     fty
+                } else if let Some(ct) = self.consts.get(name) {
+                    ct.clone()
                 } else if self.fns.contains_key(name)
                     || self.class_names.contains(name)
                     || self.enum_names.contains(name)
@@ -1915,6 +1938,14 @@ impl Checker {
                                     }
                                     Ty::Unit
                                 }
+                                "writeBytes" => {
+                                    if args.len() != 1 {
+                                        self.err(*span, format!("'io.writeBytes' expects 1 argument, got {}", args.len()));
+                                    } else if !self.ty_compatible(&Ty::Array(Box::new(Ty::Int)), &arg_tys[0]) {
+                                        self.err(*span, format!("'io.writeBytes' argument must be [int], got {:?}", arg_tys[0]));
+                                    }
+                                    Ty::Unit
+                                }
                                 "flush" => {
                                     if !args.is_empty() {
                                         self.err(*span, format!("'io.flush' expects 0 arguments, got {}", args.len()));
@@ -2264,6 +2295,20 @@ impl Checker {
                             return Ty::Unit;
                         }
                     }
+                    if matches!(&obj_ty, Ty::Float) {
+                        if field == "toFixed" {
+                            if args.len() != 1 {
+                                self.err(*span, format!("'toFixed' expects 1 argument, got {}", args.len()));
+                            } else if let Some(at) = arg_tys.first() {
+                                if !self.ty_compatible(&Ty::Int, at) {
+                                    self.err(*span, format!("'toFixed' expects int precision, got {at:?}"));
+                                }
+                            }
+                            return Ty::Str;
+                        }
+                        self.err(*span, format!("unknown float method '{field}' (did you mean 'toFixed'?)"));
+                        return Ty::Unknown;
+                    }
                     if matches!(&obj_ty, Ty::Str) {
                         return match field.as_str() {
                             "len" | "count" | "byteAt" | "byteLen" | "u64At" => Ty::Int,
@@ -2448,6 +2493,15 @@ impl Checker {
                             return Ty::Int;
                         }
                         if field == "join" {
+                            if !matches!(
+                                inner.as_ref(),
+                                Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Unknown
+                            ) {
+                                self.err(
+                                    *span,
+                                    format!(".join is supported for [str], [int], [float], [bool]; got [{inner:?}]"),
+                                );
+                            }
                             return Ty::Str;
                         }
                         if field == "sort" || field == "sorted" {
@@ -2600,6 +2654,7 @@ impl Checker {
                             return *ret;
                         }
                     }
+                    let obj_ty_dbg = format!("{obj_ty:?}");
                     if let Ty::Class(cls_name) = obj_ty {
                         let method_info = self
                             .classes
@@ -2696,6 +2751,9 @@ impl Checker {
                             return ret_ty;
                         }
                     }
+                    if obj_ty_dbg != "Unknown" {
+                        self.err(*span, format!("unknown method '{field}' on value of type {obj_ty_dbg}"));
+                    }
                     return Ty::Unknown;
                 }
                 if let Expr::Ident(name, _) = callee.as_ref() {
@@ -2720,11 +2778,27 @@ impl Checker {
                         }
                         return Ty::Unit;
                     }
-                    if name == "eprint" {
+                    if name == "eprint" || name == "print" {
                         if args.len() != 1 {
-                            self.err(*span, format!("eprint expects 1 argument, got {}", args.len()));
+                            self.err(*span, format!("{name} expects 1 argument, got {}", args.len()));
                         } else {
-                            self.check_expr(&args[0].value);
+                            let at = self.check_expr(&args[0].value);
+                            if !matches!(
+                                at,
+                                Ty::Int
+                                    | Ty::Float
+                                    | Ty::Bool
+                                    | Ty::Str
+                                    | Ty::Path
+                                    | Ty::Enum(_)
+                                    | Ty::Class(_)
+                                    | Ty::Array(_)
+                                    | Ty::Fn { .. }
+                                    | Ty::Unit
+                                    | Ty::Unknown
+                            ) {
+                                self.err(*span, format!("{name} does not support {at:?}; unwrap it first with 'or' or '?'"));
+                            }
                         }
                         return Ty::Unit;
                     }
@@ -2831,6 +2905,17 @@ impl Checker {
                             }
                         }
                         return Ty::Fallible(Box::new(Ty::File));
+                    }
+                    if name == "Path" {
+                        if args.len() != 1 {
+                            self.err(*span, format!("Path expects 1 argument, got {}", args.len()));
+                        } else {
+                            let at = self.check_expr(&args[0].value);
+                            if !matches!(at, Ty::Str | Ty::Path | Ty::Unknown) {
+                                self.err(*span, format!("Path expects str or Path, got {at:?}"));
+                            }
+                        }
+                        return Ty::Path;
                     }
                     if self.class_names.contains(name) {
                         self.err(

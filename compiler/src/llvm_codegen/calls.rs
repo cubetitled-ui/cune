@@ -220,6 +220,9 @@ impl LlvmCodegen {
                 let _ = writeln!(self.body, "  {r3} = insertvalue %CuneRes_f64 {r2}, %CuneError {e}, 2");
                 return r3;
             }
+            if name == "Path" && args.len() == 1 {
+                return self.emit_expr(&args[0].value, Some(&LTy::Str));
+            }
             if name == "openFile" && args.len() == 1 {
                 let p = self.emit_expr(&args[0].value, None);
                 let okp = self.reg();
@@ -792,6 +795,14 @@ impl LlvmCodegen {
                             _ => "cune_io_ewrite",
                         };
                         let _ = writeln!(self.body, "  call void @{cf}(ptr {s})");
+                        return "0".into();
+                    }
+                    ("io", "writeBytes") if args.len() == 1 => {
+                        let a = self.emit_expr(&args[0].value, Some(&LTy::Array(Box::new(LTy::Int))));
+                        let _ = writeln!(self.body, "  call void @cune_io_write_bytes(ptr {a})");
+                        if Self::is_fresh_arr_expr(&args[0].value) {
+                            let _ = writeln!(self.body, "  call void @cune_arr_free(ptr {a})");
+                        }
                         return "0".into();
                     }
                     ("io", "flush") => {
@@ -1511,6 +1522,15 @@ impl LlvmCodegen {
                         self.emit_release_temp_args(temp_args);
                         return ret_val;
                     }
+                }
+                return "0".into();
+            }
+            if obj_ty == LTy::Float {
+                if field == "toFixed" && args.len() == 1 {
+                    let p = self.emit_expr(&args[0].value, Some(&LTy::Int));
+                    let r = self.reg();
+                    let _ = writeln!(self.body, "  {r} = call ptr @cune_float_to_fixed(double {obj_v}, i64 {p})");
+                    return r;
                 }
                 return "0".into();
             }
@@ -2325,7 +2345,13 @@ impl LlvmCodegen {
                     "join" if args.len() == 1 => {
                         let sep = self.emit_expr(&args[0].value, Some(&LTy::Str));
                         let r = self.reg();
-                        let _ = writeln!(self.body, "  {r} = call ptr @cune_arr_join_str(ptr {obj_v}, ptr {sep})");
+                        let join_fn = match elem_ty.as_ref() {
+                            LTy::Int => "cune_arr_join_int",
+                            LTy::Float => "cune_arr_join_float",
+                            LTy::Bool => "cune_arr_join_bool",
+                            _ => "cune_arr_join_str",
+                        };
+                        let _ = writeln!(self.body, "  {r} = call ptr @{join_fn}(ptr {obj_v}, ptr {sep})");
                         if free_temp_arr { let _ = writeln!(self.body, "  call void @cune_arr_free(ptr {obj_v})"); }
                         return r;
                     }
