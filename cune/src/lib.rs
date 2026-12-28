@@ -151,6 +151,7 @@ COMMANDS
     build [--release]     Compile the entry file into target/<profile>/<name>
     run [--release] [-- args...]   Build, then run with args/env from the manifest
     check [file.cn]       Compile to IR without linking (fast feedback)
+    outline [file.cn]     Print a compact API outline (signatures & line numbers)
     emit-ll [file.cn]     Print the generated LLVM IR
     repl                  Start an interactive cune REPL session
     fmt [--check] [file]  Format .cn files with 4-space canonical indentation
@@ -181,6 +182,9 @@ at `$CUNE_HOME/registry` (default: `~/.cune/registry`).
 OPTIONS
 -------
     --release              Use the release profile
+    --native               Enable host CPU SIMD (-mcpu=native: AVX2/FMA/AVX-VNNI)
+    --fast-math            Enable fast FP reduction/FMA flags for SIMD loops
+    --lib                  For `new`/`init`: create a library package (src/lib.cn)
     --check                For `fmt`: exit non-zero if any file needs formatting
     --json                 For `check`: print compact JSON diagnostics
     -q, --quiet            Suppress progress output

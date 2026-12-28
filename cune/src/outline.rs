@@ -154,6 +154,7 @@ pub fn render_outline(source: &str) -> Result<String, String> {
     }
     for item in &prog.items {
         match item {
+            Item::Const(c) => out.push_str(&format!("L{}: const {}\n", c.span.line, c.name)),
             Item::Enum(e) => fmt_enum(e, &mut out),
             Item::Trait(t) => fmt_trait(t, &mut out),
             Item::Class(c) => fmt_class(c, &mut out),
