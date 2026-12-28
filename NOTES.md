@@ -472,3 +472,14 @@
   - `honest_extra` (`--langs cpp,cune --seeds 1,2 --runs 3`): **0 mismatches, 0 failures, geomean cune/cpp = 0.996×**; худшие: `attn_layernorm` 1.30×, `kmeans_3d` 1.19×, `log_session_agg` 1.13×, `dijkstra_sparse` 1.09×, `bpe_vocab` 1.08×.
   - `polybench-honest` (small, runs=5, cold-runs=15, `--skip-http`, 7 языков, все 15 задач cune, все checksum совпали): максимум cune/C++ **1.28×** (`cpu-nbody-grid`), ни одной задачи >1.5×. Индексы cune: `IDX-CPU 963`, `IDX-MEM 935`, `IDX-MEM-RSS 1479`, `IDX-IO 1066`, `IDX-CONC-PIPE 963`, `IDX-START 1594`, `IDX-START-RSS 1609`, `IDX-DEV-BUILD 5215`, `IDX-DEV-SIZE 60`. Разброс из-за нагрузки хоста: отдельные прогоны давали max 1.45× и выбросы до 2.42×; повтор `cpu-sieve-primes` — 1.20–1.37×.
 - **Не проверено**: используемые в `format` значения классов/массивов форматируются через существующий `fmt_value_into` (проверено на массиве и bool в тесте); глубоко вложенные `[[T]]` в `%s` отдельным тестом не проверялись.
+
+## 2026-12-28 (быстрый Map<int,int> + ускорение cune-реализаций на батарее)
+- **Compiler/runtime**:
+  - Добавлены прямые `cune_imap_get_i64(ptr, i64) -> i64` и `cune_imap_set_i64(ptr, i64, i64)` для `Map<int,int>` (без alloca/store слота, без ветки `val_size`).
+  - Кодоген использует их для чтения `map[key]`, присваивания `map[key] = v` и `map.set(k, v)` при `K=int, V=int` (`exprs.rs`, `stmts.rs`, `calls.rs`, `llvm_codegen/mod.rs`, `runtime/src/lib.rs`).
+  - Собственные cune-реализации в scratch-полибенче/`honest_extra` (разрешённые к правке): `tasks/mem-kv-churn/cune/stdlib/Main.cn` — `s >>> 32` вместо ручного `shr32`; `tasks/cpu-nbody-grid/cune/stdlib/Main.cn` — `>>> 32`, вынесены `x[i]`/`y[i]` из внутреннего цикла, обход соседних клеток по ограниченным диапазонам; `bench/honest_extra/tasks/kmeans_3d/src/main.cn` — координаты точек/центроидов переведены на плоские SoA-массивы вместо классов `Point3`, при этом RNG и порядок операций с плавающей точкой сохранены и вывод совпал с C++.
+- **Проверено**:
+  - `compiler`: **1 unit + 156 integration passed** (0 failed); `cune`: **9 unit + 8 CLI passed**.
+  - Прямые 21-прогонные медианы (`taskset -c 0`): `cpu-nbody-grid` **1.00×**, `mem-kv-churn` **1.11×** (инструкций 43.1M против 28.3M у C++), `attn_layernorm` **1.04×**, `kmeans_3d` **1.09×** (было 1.24×), `cpu-sieve-primes` **1.22×**.
+  - Ночная/Final harness на ноутбуке: `honest_extra` geomean **0.971×**, 0 mismatches/failures, но отдельные задачи 1.23–1.32×; `polybench-honest` все 15 задач cune, все checksum совпали, максимум **1.49×** (`cpu-sieve-primes`), с `powersave` и частотой ~1.05 ГГц при `BAT0: Discharging` (75%) — разброс между прогонами очень большой.
+- **Не проверено**: стабильность harness-ratios на питании от сети/при фиксированной частоте; `cpu-sieve-primes` остаётся около 1.22× по прямым замерам.

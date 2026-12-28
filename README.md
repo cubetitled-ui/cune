@@ -92,21 +92,22 @@ CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path cune/Cargo.toml --r
 входят в репозиторий.
 
 - **`honest_extra`** (11 задач, `--langs cpp,cune --seeds 1,2 --runs 3`,
-  `bench/honest_extra/harness/run.py`, финальный прогон 2026-12-28):
-  **0 mismatches, 0 failures, geomean cune/cpp = 0.996×**. Максимальное отношение
-  времени cune/C++ — `attn_layernorm` 1.30×, `kmeans_3d` 1.19×, `log_session_agg` 1.13×,
-  `dijkstra_sparse` 1.09×, `bpe_vocab` 1.08×.
+  `bench/honest_extra/harness/run.py`, финальный прогон 2026-12-28 на ноутбуке от батареи):
+  **0 mismatches, 0 failures, geomean cune/cpp = 0.971×**. В этом прогоне: `bpe_vocab`
+  1.32×, `closure_pipeline` 1.23×, `attn_layernorm` 1.08×, `kmeans_3d` 1.02×;
+  из-за `powersave`/батареи выбросы гуляют между прогонами. Прямые 21-прогонные медианы
+  на `taskset -c 0`: `attn_layernorm` 1.04×, `kmeans_3d` 1.09× (после перевода на SoA).
 - **`polybench-honest`** (small, runs=5, cold-runs=15, `--skip-http`, все 7 языков,
-  все 15 задач cune, все checksum совпали; финальный прогон 2026-12-28): максимальное
-  отношение времени cune/C++ — **1.28×** (`cpu-nbody-grid`), ни одной задачи >1.5×.
-  Индексы cune: `IDX-CPU 963`, `IDX-MEM 935`, `IDX-MEM-RSS 1479`, `IDX-IO 1066`,
-  `IDX-CONC-PIPE 963`, `IDX-START 1594`, `IDX-START-RSS 1609`,
-  `IDX-DEV-BUILD 5215`, `IDX-DEV-SIZE 60` (C++ = 1000). Как и для Rust, задача
+  все 15 задач cune, все checksum совпали; финальный прогон 2026-12-28 на батарее):
+  максимальное отношение времени cune/C++ — **1.49×** (`cpu-sieve-primes`), ни одной
+  задачи >1.5×. Индексы cune: `IDX-CPU 998`, `IDX-MEM 933`, `IDX-MEM-RSS 1482`,
+  `IDX-IO 1116`, `IDX-CONC-PIPE 1035`, `IDX-START 773`, `IDX-START-RSS 1602`,
+  `IDX-DEV-BUILD 4592`, `IDX-DEV-SIZE 60` (C++ = 1000). Как и для Rust, задача
   `str-regex-match` исключена из `IDX-IO` для cune и Blood: у них нет stdlib-regex,
   их реализации используют ручной матчер под фиксированные шаблоны (сырые времена
-  остаются в таблице задач). На хосте с фоновой нагрузкой разброс между прогонами
-  заметный: отдельные прогоны давали max 1.45× и выбросы до 2.42×; повтор задачи
-  `cpu-sieve-primes` дал 1.20–1.37×.
+  остаются в таблице задач). Прямые 21-прогонные медианы после оптимизаций:
+  `cpu-nbody-grid` 1.00×, `mem-kv-churn` 1.11×, `cpu-sieve-primes` 1.22×;
+  остальные расхождения harness — шум батареи/powersave (частота ~1.05 ГГц).
 - **Benchmarks Game** (10 задач, обычный `cune build --release`; отчёты —
   `bg-bench/compute/README.md`, `bg-bench/strings/README.md`): выводы совпали с C++.
   compute: `binary_trees` 0.67×, `nbody` 1.21×, `spectral_norm` 1.28×,

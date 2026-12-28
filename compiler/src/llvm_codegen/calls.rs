@@ -2875,6 +2875,10 @@ impl LlvmCodegen {
                         if matches!(vty.as_ref(), LTy::Class(_) | LTy::Fn { .. }) && Self::is_borrowed_class_expr(&args[1].value) {
                             let _ = writeln!(self.body, "  call void @cune_retain(ptr {v})");
                         }
+                        if **kty == LTy::Int && **vty == LTy::Int {
+                            let _ = writeln!(self.body, "  call void @cune_imap_set_i64(ptr {obj_v}, i64 {k}, i64 {v})");
+                            return "0".into();
+                        }
                         let tmp = self.reg();
                         let _ = writeln!(self.body, "  {tmp} = alloca {}", vty.ir_ty());
                         let _ = writeln!(self.body, "  store {} {v}, ptr {tmp}", vty.ir_ty());

@@ -496,6 +496,8 @@ declare ptr @cune_imap_clone(ptr)
 declare void @cune_imap_free(ptr)
 declare void @cune_imap_set_raw(ptr, i64, ptr)
 declare i1 @cune_imap_get_raw(ptr, i64, ptr)
+declare i64 @cune_imap_get_i64(ptr, i64)
+declare void @cune_imap_set_i64(ptr, i64, i64)
 declare i64 @cune_imap_add_i64(ptr, i64, i64, i64)
 declare double @cune_imap_add_f64(ptr, i64, double, double)
 declare i1 @cune_imap_has(ptr, i64) memory(read) nounwind willreturn

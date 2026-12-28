@@ -6265,6 +6265,37 @@ pub extern "C" fn cune_imap_get_raw(m: *mut CuneIMap, key: i64, out: *mut u8) ->
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn cune_imap_get_i64(m: *mut CuneIMap, key: i64) -> i64 {
+    unsafe {
+        let r = &*m;
+        let st = &*r.inner.as_ptr();
+        if let Some(slot) = st.items.find_slot(key) {
+            let v = st.items.slots.get_unchecked(slot).val;
+            i64::from_ne_bytes(v)
+        } else {
+            0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cune_imap_set_i64(m: *mut CuneIMap, key: i64, val: i64) {
+    unsafe {
+        let r = &*m;
+        let st = &mut *r.inner.as_ptr();
+        if st.iter_count > 0 {
+            cune_panic(c"cannot mutate collection while iterating".as_ptr());
+        }
+        let v = val.to_ne_bytes();
+        if !st.is_obj {
+            st.items.insert(key, v);
+        } else {
+            imap_set_entry(&r.inner, key, v);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn cune_imap_has(m: *mut CuneIMap, key: i64) -> bool {
     unsafe { (&*(*m).inner.as_ptr()).items.find_slot(key).is_some() }
 }

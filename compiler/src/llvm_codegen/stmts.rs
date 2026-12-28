@@ -658,12 +658,16 @@ impl LlvmCodegen {
                                 {
                                     let _ = writeln!(self.body, "  call void @cune_retain(ptr {val_v})");
                                 }
+                                if *kty == LTy::Int && *vty == LTy::Int && matches!(op, AssignOp::Assign) {
+                                    let _ = writeln!(self.body, "  call void @cune_imap_set_i64(ptr {map_p}, i64 {kv}, i64 {val_v})");
+                                } else {
                                 let tmp = self.reg();
                                 let sf = if *kty == LTy::Int { "cune_imap_set_raw" } else { "cune_map_set_raw" };
                                 let kt = if *kty == LTy::Int { "i64" } else { "ptr" };
                                 let _ = writeln!(self.body, "  {tmp} = alloca {}", vty.ir_ty());
                                 let _ = writeln!(self.body, "  store {} {val_v}, ptr {tmp}", vty.ir_ty());
                                 let _ = writeln!(self.body, "  call void @{sf}(ptr {map_p}, {kt} {kv}, ptr {tmp})");
+                                }
                             }
                             _ => {}
                         }

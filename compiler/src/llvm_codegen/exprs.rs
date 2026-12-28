@@ -483,6 +483,11 @@ impl LlvmCodegen {
                     }
                 } else if let LTy::Map(ref kty, ref vty) = obj_ty {
                     // `map[key]` read: returns the stored value or the type's zero value.
+                    if **kty == LTy::Int && **vty == LTy::Int {
+                        let v = self.reg();
+                        let _ = writeln!(self.body, "  {v} = call i64 @cune_imap_get_i64(ptr {arr_p}, i64 {idx_v})");
+                        return v;
+                    }
                     let slot = self.reg();
                     let ok = self.reg();
                     let val = self.reg();
