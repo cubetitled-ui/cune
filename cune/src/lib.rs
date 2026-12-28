@@ -80,7 +80,7 @@ MANIFEST (cune.toml):
 
     [build]
     debug_opt_level = \"O0\"
-    release_opt_level = \"O2\"
+    release_opt_level = \"O3\"
 
     [run]
     args = [\"--flag\"]         # default args when `cune run` gets none after `--`
@@ -131,7 +131,7 @@ MANIFEST REFERENCE (cune.toml)
 
     [build]
     debug_opt_level = \"O0\"      # O0..O3, passed to opt-21/llc-21
-    release_opt_level = \"O2\"
+    release_opt_level = \"O3\"
 
     [run]
     args = [\"--verbose\"]        # used when `cune run` gets nothing after `--`

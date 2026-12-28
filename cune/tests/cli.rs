@@ -235,7 +235,7 @@ fn check_emit_ll_info_doctor() {
     assert_ok(&inf, "cune info");
     let info_out = String::from_utf8_lossy(&inf.stdout);
     assert!(info_out.contains("package  : chk v0.1.0"), "{info_out}");
-    assert!(info_out.contains("profiles : debug(O0) release(O2)"), "{info_out}");
+    assert!(info_out.contains("profiles : debug(O0) release(O3)"), "{info_out}");
     assert!(info_out.contains("runtime  :"), "{info_out}");
 
     // `doctor` passes when the toolchain and runtime are present.

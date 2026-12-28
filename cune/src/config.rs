@@ -66,7 +66,7 @@ impl Manifest {
             },
             build: BuildCfg {
                 debug_opt_level: "O0".to_string(),
-                release_opt_level: "O2".to_string(),
+                release_opt_level: "O3".to_string(),
             },
             run: RunCfg { args: Vec::new(), env: Vec::new() },
             test: TestCfg { dir: "tests".to_string() },
@@ -731,7 +731,7 @@ dir = "spec"
         assert_eq!(m.package.version, "0.1.0");
         assert_eq!(m.package.entry, "src/main.cn");
         assert_eq!(m.build.debug_opt_level, "O0");
-        assert_eq!(m.build.release_opt_level, "O2");
+        assert_eq!(m.build.release_opt_level, "O3");
         assert!(m.run.args.is_empty());
         assert!(m.run.env.is_empty());
         assert_eq!(m.test.dir, "tests");

@@ -4618,7 +4618,7 @@ fn e2e_cyclic_import_with_root_does_not_duplicate() {
     let deps = std::collections::HashMap::new();
     let ir = cunec::compile_to_llvm_ir_with_deps(main_src, Some(dir.path()), Some(&main_path), &deps)
         .expect("cyclic root import should succeed");
-    assert!(ir.contains("define i64 @fromB()"), "missing fromB in IR");
+    assert!(ir.contains("define internal i64 @fromB()"), "missing fromB in IR");
 }
 
 #[test]
@@ -6055,6 +6055,53 @@ fun main() {
     assert_eq!(
         stdout.trim(),
         "r1=13 r2=55 r3=10",
+        "stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn e2e_inclusive_range_and_while_le_versioning_asan() {
+    let src = r#"
+fun main() {
+    var a: [int] = [];
+    for i in 0..=5 { a.append(0); }
+    let n = 6;
+    for i in 0..=n - 1 { a[i] = i * 2; }
+    var s1 = 0;
+    for i in 0..=n - 1 { s1 += a[i]; }
+
+    var i = 0;
+    var s2 = 0;
+    for i <= n - 1 {
+        s2 += a[i];
+        i += 1;
+    }
+
+    var counts: [int] = [];
+    for k in 0..4 { counts.append(0); }
+    let xs = [0, 1, 2, 1, 3, 1, 0, 0];
+    for x in xs { counts[x] += 1; }
+
+    var rev: [int] = [1, 2, 3, 4, 5, 6];
+    var i = 0;
+    var j = 5;
+    for i < j {
+        let t = rev[i];
+        rev[i] = rev[j];
+        rev[j] = t;
+        i += 1;
+        j -= 1;
+    }
+    print("s1={s1} s2={s2} c={counts[0]},{counts[1]},{counts[2]},{counts[3]} rev={rev[0]},{rev[1]},{rev[2]},{rev[3]},{rev[4]},{rev[5]}");
+}
+"#;
+    let ir = compile_to_c(src).expect("compile failed");
+    assert!(ir.contains("wl_fbody_"), "missing ascending wl_fbody");
+    let (code, stdout, stderr) = run_c_program_asan("e2e_incl_while_le_ver", src);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        stdout.trim(),
+        "s1=30 s2=30 c=3,3,1,1 rev=6,5,4,3,2,1",
         "stdout:\n{stdout}\nstderr:\n{stderr}"
     );
 }

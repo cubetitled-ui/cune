@@ -40,7 +40,7 @@ fn main() {
             } else {
                 input.with_extension("")
             };
-            if let Err(e) = cunec::build_native_from_ir(&ir, &out_bin, "O2") {
+            if let Err(e) = cunec::build_native_from_ir(&ir, &out_bin, "O3") {
                 eprintln!("{e}");
                 std::process::exit(1);
             }

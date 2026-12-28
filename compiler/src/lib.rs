@@ -268,7 +268,8 @@ fn ir_error_snippet(ir: &str, stderr: &str) -> Option<String> {
     Some(out)
 }
 
-/// Compile LLVM 21 IR -> `opt-21 -O2` -> `llc-21 -O2 -filetype=obj` -> `clang-21 -fuse-ld=lld` + `libcune_rt.a`.
+/// Compile LLVM 21 IR -> `opt-21 -passes=default<opt_level>` -> `llc-21 -O2 -filetype=obj` -> `clang-21 -fuse-ld=lld` + `libcune_rt.a`.
+/// Release projects default to `O3`.
 pub fn build_native_from_ir(ir: &str, out_bin: &Path, opt_level: &str) -> Result<(), String> {
     build_native_from_ir_with_opts(ir, out_bin, opt_level, false, false)
 }

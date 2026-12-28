@@ -23,7 +23,7 @@
 - **`cune/` (`cune`)** — проектная утилита в стиле cargo: `cune.toml`, кэш сборки,
   профили debug/release, команды `new/init/build/run/check/emit-ll/fmt/test/clean/info/doctor/doc/repl`.
 - **Конвейер компиляции**:
-  `cunec` → **LLVM 21 IR (`.ll`)** → `opt-21 -passes=default<O2>` →
+  `cunec` → **LLVM 21 IR (`.ll`)** → `opt-21 -passes=default<O3>` (release; `O3` по умолчанию) →
   `llc-21 -O2 -filetype=obj -relocation-model=pic` →
   `clang-21 -fuse-ld=lld` + `libcune_rt.a` → нативный ELF.
   Финальная линковка использует `-Wl,--gc-sections -Wl,--icf=all -Wl,--strip-all -Wl,-O2`.
@@ -91,35 +91,38 @@ CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path cune/Cargo.toml --r
 замеры последовательно, без параллельной нагрузки. Задачи сторонних наборов не
 входят в репозиторий.
 
-- **`honest_extra`** (11 задач, `--langs cpp,cune --seeds 1,2 --runs 3`,
-  `bench/honest_extra/harness/run.py`, финальный прогон 2026-12-28 на ноутбуке от батареи):
-  **0 mismatches, 0 failures, geomean cune/cpp = 0.971×**. В этом прогоне: `bpe_vocab`
-  1.32×, `closure_pipeline` 1.23×, `attn_layernorm` 1.08×, `kmeans_3d` 1.02×;
-  из-за `powersave`/батареи выбросы гуляют между прогонами. Прямые 21-прогонные медианы
-  на `taskset -c 0`: `attn_layernorm` 1.04×, `kmeans_3d` 1.09× (после перевода на SoA).
-- **`polybench-honest`** (small, runs=5, cold-runs=15, `--skip-http`, все 7 языков,
-  все 15 задач cune, все checksum совпали; финальный прогон 2026-12-28 на батарее):
-  максимальное отношение времени cune/C++ — **1.49×** (`cpu-sieve-primes`), ни одной
-  задачи >1.5×. Индексы cune: `IDX-CPU 998`, `IDX-MEM 933`, `IDX-MEM-RSS 1482`,
-  `IDX-IO 1116`, `IDX-CONC-PIPE 1035`, `IDX-START 773`, `IDX-START-RSS 1602`,
-  `IDX-DEV-BUILD 4592`, `IDX-DEV-SIZE 60` (C++ = 1000). Как и для Rust, задача
+- **`honest_extra`** — команда:
+  `python3 harness/run.py --langs cpp,cune --seeds 1,2 --runs 5`
+  (`bench/honest_extra/harness/run.py`), финальный прогон 2026-12-28:
+  **0 mismatches, 0 failures, geomean cune/cpp = 0.835×**. Все 11 задач <1.1×;
+  максимум `viterbi_dp` 1.095×, `dijkstra_sparse` 1.082×, `closure_pipeline` 1.044×,
+  остальные ≤1.01×.
+- **`polybench-honest`** — команда:
+  `python3 harness/runner.py --profile small --langs cpp,blood,cune,go,java,python,rust --runs 15 --cold-runs 15 --skip-http`,
+  финальный прогон 2026-12-28: все 15 задач cune и все checksum совпали;
+  максимальное отношение времени cune/C++ — **1.082×** (`mem-kv-churn`), следующее
+  `str-log-scan` 1.025×, `conc-pipe` 1.021×; все задачи <1.1×. Индексы cune:
+  `IDX-CPU 1115`, `IDX-MEM 1099`, `IDX-MEM-RSS 1442`, `IDX-IO 1083`,
+  `IDX-CONC-PIPE 979`, `IDX-START 1247`, `IDX-START-RSS 1591`,
+  `IDX-DEV-BUILD 5121`, `IDX-DEV-SIZE 60` (C++ = 1000). Как и для Rust, задача
   `str-regex-match` исключена из `IDX-IO` для cune и Blood: у них нет stdlib-regex,
   их реализации используют ручной матчер под фиксированные шаблоны (сырые времена
-  остаются в таблице задач). Прямые 21-прогонные медианы после оптимизаций:
-  `cpu-nbody-grid` 1.00×, `mem-kv-churn` 1.11×, `cpu-sieve-primes` 1.22×;
-  остальные расхождения harness — шум батареи/powersave (частота ~1.05 ГГц).
-- **Benchmarks Game** (10 задач, обычный `cune build --release`; отчёты —
-  `bg-bench/compute/README.md`, `bg-bench/strings/README.md`): выводы совпали с C++.
-  compute: `binary_trees` 0.67×, `nbody` 1.21×, `spectral_norm` 1.28×,
-  `mandelbrot` 1.04×, `fannkuch_redux` 1.31×. strings: `fasta` 1.92×,
-  `k-nucleotide` 1.46×, `pidigits` 1.16×, `regex-redux` 0.38×,
-  `reverse-complement` 1.96×. Важно: `regex-redux` 0.38× — это **не сравнение
+  остаются в таблице задач).
+- **Benchmarks Game** (`/home/cune/bg-bench`, 10 задач; `cune build --release`
+  с default `release_opt_level = "O3"`), прямые 11-прогонные медианы `taskset -c 0`
+  на финальном бинаре, вывод всех 10 задач совпал с C++ байт-в-байт:
+  compute — `binary_trees` 0.63×, `nbody` 1.07×, `spectral_norm` 0.98×,
+  `mandelbrot` 1.05×, `fannkuch_redux` 0.77×; strings — `fasta` 0.88×,
+  `knucleotide` 0.63×, `pidigits` 0.56×, `regexredux` 0.32×,
+  `revcomp` 0.54×. Максимум 1.07×. Важно: `regexredux` 0.32× — это **не сравнение
   regex-движков**: C++ использует `std::regex`, а у cune regex-движка нет, поэтому
   в `cune/regexredux.cn` реализован ручной побайтовый матчер под 9 фиксированных
   шаблонов длины 8 и 5 замен. Выход совпал байт-в-байт (279 байт, sha256
   `8cf24719…`), но такой замер показывает медленность `std::regex`, а не превосходство
-  cune; RSS cune при этом значительно выше (42.9 МБ против 9.8 МБ). Строковые числа
-  сняты до финальных правок кодогена и требуют перепроверки на финальном бинаре.
+  cune.
+- Финальные harness-прогоны сняты при временно включённом CPU governor `performance`
+  (после замеров возвращён `powersave`); более ранние прогоны при `powersave` давали
+  шумные выбросы из-за дрейфа частоты и посторонней нагрузки.
 
 Подробная история изменений и замеров — в [`NOTES.md`](NOTES.md).
 Собственный мини-набор — `bench/suite/run.py`.

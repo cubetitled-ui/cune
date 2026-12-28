@@ -909,7 +909,46 @@ impl LlvmCodegen {
                                 .iter()
                                 .any(|an| Self::stmts_mutate_arr_len_or_reassign(body, an))
                         };
-                        if matches!(op, BinOp::Lt)
+                        let two_ptr = if matches!(op, BinOp::Lt)
+                            && let Expr::Ident(lim_n, _) = rhs.as_ref()
+                            && lim_n != idx_n
+                            && self.lookup_slot(lim_n).is_some_and(|sl| sl.ty == LTy::Int)
+                            && let Some(step_e) = Self::stmts_idx_step_expr(body, idx_n)
+                            && let Some(lim_step_e) = Self::stmts_idx_dec_step_expr(body, lim_n)
+                        {
+                            let (read_i, off_i) =
+                                self.collect_read_indexed_arrs(body, idx_n);
+                            let (read_j, off_j) =
+                                self.collect_read_indexed_arrs(body, lim_n);
+                            let flat_j = self.collect_flat_written_arrs(body, lim_n);
+                            let offsets_zero = off_i.values().all(|&v| v == 0)
+                                && off_j.values().all(|&v| v == 0);
+                            let mut arrs_set: HashSet<String> = flat_written.iter().cloned().collect();
+                            arrs_set.extend(flat_j.iter().cloned());
+                            for an in read_i.into_iter().chain(read_j.into_iter()) {
+                                arrs_set.insert(an);
+                            }
+                            if offsets_zero && !arrs_set.is_empty() && no_arr_mut(&arrs_set) {
+                                Some((
+                                    idx_n.clone(),
+                                    rhs.as_ref().clone(),
+                                    step_e,
+                                    arrs_set,
+                                    false,
+                                    true,
+                                    Vec::new(),
+                                    HashMap::new(),
+                                    Some((lim_n.clone(), lim_step_e)),
+                                ))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(tp) = two_ptr {
+                            Some(tp)
+                        } else if matches!(op, BinOp::Lt | BinOp::LtEq)
                             && limit_ok
                             && let Some(step_e) = Self::stmts_idx_step_expr(body, idx_n)
                         {
@@ -929,9 +968,10 @@ impl LlvmCodegen {
                                     step_e,
                                     arrs_set,
                                     false,
-                                    false,
+                                    matches!(op, BinOp::Lt),
                                     Vec::new(),
                                     pos_offsets,
+                                    None,
                                 ))
                             } else {
                                 None
@@ -960,6 +1000,7 @@ impl LlvmCodegen {
                                     is_strict,
                                     sub_pairs,
                                     HashMap::new(),
+                                    None,
                                 ))
                             } else {
                                 None
@@ -974,7 +1015,7 @@ impl LlvmCodegen {
                     None
                 };
 
-                if let Some((idx_n, limit_e, step_e, arrs, is_desc, is_strict, sub_pairs, pos_offsets)) = fast_info {
+                if let Some((idx_n, limit_e, step_e, arrs, is_desc, is_strict, sub_pairs, pos_offsets, two_ptr)) = fast_info {
                     let added_local_views = self.hoist_local_arr_views(body, Some(cond));
                     let lim_v = self.emit_expr(&limit_e, Some(&LTy::Int));
                     let step_v = self.emit_expr(&step_e, Some(&LTy::Int));
@@ -998,6 +1039,14 @@ impl LlvmCodegen {
                     }
                     let _ = writeln!(self.body, "  {ok_s} = icmp sgt i64 {step_v}, 0");
                     let _ = writeln!(self.body, "  {ok_v} = and i1 {ok_i}, {ok_s}");
+                    if let Some((_, lim_step_e)) = &two_ptr {
+                        let lim_step_v = self.emit_expr(lim_step_e, Some(&LTy::Int));
+                        let ok_js = self.reg();
+                        let next_ok = self.reg();
+                        let _ = writeln!(self.body, "  {ok_js} = icmp sgt i64 {lim_step_v}, 0");
+                        let _ = writeln!(self.body, "  {next_ok} = and i1 {ok_v}, {ok_js}");
+                        ok_v = next_ok;
+                    }
                     if is_desc {
                         for &(_, ref ov) in &sub_pairs {
                             let oslot = self.lookup_slot(ov).unwrap();
@@ -1019,41 +1068,53 @@ impl LlvmCodegen {
                     let tb_iter = self.tbaa_arr_md(3);
                     let tb_rc = self.tbaa_arr_md(4);
                     for an in &arrs {
-                        let a_slot = self.lookup_slot(an).unwrap();
-                        let ap = self.load_slot(&a_slot);
-                        let bp = self.reg();
-                        let lp = self.reg();
-                        let lv = self.reg();
-                        let ip = self.reg();
-                        let iv = self.reg();
                         let c1 = self.reg();
                         let c2 = self.reg();
                         let both = self.reg();
                         let next_ok = self.reg();
-                        let _ = writeln!(self.body, "  {bp} = load ptr, ptr {ap}{tb_buf}");
-                        let _ = writeln!(self.body, "  {lp} = getelementptr inbounds i8, ptr {bp}, i64 8");
-                        let _ = writeln!(self.body, "  {lv} = load i64, ptr {lp}{tb_len}");
-                        let _ = writeln!(self.body, "  {ip} = getelementptr inbounds i8, ptr {bp}, i64 16");
-                        let _ = writeln!(self.body, "  {iv} = load i32, ptr {ip}{tb_iter}");
+                        let (lv, iv, rv) = if let Some(vw) = self.hoisted_local_arr_views.get(an) {
+                            (vw.len.clone(), vw.iter.clone(), vw.rc.clone())
+                        } else {
+                            let a_slot = self.lookup_slot(an).unwrap();
+                            let ap = self.load_slot(&a_slot);
+                            let bp = self.reg();
+                            let lp = self.reg();
+                            let lv = self.reg();
+                            let ip = self.reg();
+                            let iv = self.reg();
+                            let rp = self.reg();
+                            let rv = self.reg();
+                            let _ = writeln!(self.body, "  {bp} = load ptr, ptr {ap}{tb_buf}");
+                            let _ = writeln!(self.body, "  {lp} = getelementptr inbounds i8, ptr {bp}, i64 8");
+                            let _ = writeln!(self.body, "  {lv} = load i64, ptr {lp}{tb_len}");
+                            let _ = writeln!(self.body, "  {ip} = getelementptr inbounds i8, ptr {bp}, i64 16");
+                            let _ = writeln!(self.body, "  {iv} = load i32, ptr {ip}{tb_iter}");
+                            let _ = writeln!(self.body, "  {rp} = getelementptr inbounds i8, ptr {bp}, i64 20");
+                            let _ = writeln!(self.body, "  {rv} = load i32, ptr {rp}{tb_rc}");
+                            (lv, iv, rv)
+                        };
                         if is_desc {
                             let _ = writeln!(self.body, "  {c1} = icmp slt i64 {init_idx}, {lv}");
                         } else {
                             let max_off = *pos_offsets.get(an).unwrap_or(&0);
+                            let cmp = if two_ptr.is_some() {
+                                "slt"
+                            } else if is_strict {
+                                "sle"
+                            } else {
+                                "slt"
+                            };
                             if max_off > 0 {
                                 let lim_off = self.reg();
                                 let _ = writeln!(self.body, "  {lim_off} = sub i64 {lv}, {max_off}");
-                                let _ = writeln!(self.body, "  {c1} = icmp sle i64 {lim_v}, {lim_off}");
+                                let _ = writeln!(self.body, "  {c1} = icmp {cmp} i64 {lim_v}, {lim_off}");
                             } else {
-                                let _ = writeln!(self.body, "  {c1} = icmp sle i64 {lim_v}, {lv}");
+                                let _ = writeln!(self.body, "  {c1} = icmp {cmp} i64 {lim_v}, {lv}");
                             }
                         }
                         let _ = writeln!(self.body, "  {c2} = icmp eq i32 {iv}, 0");
-                        let rp = self.reg();
-                        let rv = self.reg();
                         let c3 = self.reg();
                         let c12 = self.reg();
-                        let _ = writeln!(self.body, "  {rp} = getelementptr inbounds i8, ptr {bp}, i64 20");
-                        let _ = writeln!(self.body, "  {rv} = load i32, ptr {rp}{tb_rc}");
                         let _ = writeln!(self.body, "  {c3} = icmp eq i32 {rv}, 1");
                         let _ = writeln!(self.body, "  {c12} = and i1 {c1}, {c2}");
                         let _ = writeln!(self.body, "  {both} = and i1 {c12}, {c3}");
@@ -1063,6 +1124,9 @@ impl LlvmCodegen {
                     let fast_hdr = self.lbl("wl_fhdr");
                     let fast_bd = self.lbl("wl_fbody");
                     let slow_hdr = self.lbl("wl_shdr");
+                    let two_ptr_slot = two_ptr
+                        .as_ref()
+                        .map(|(lim_n, _)| self.lookup_slot(lim_n).unwrap());
                     let slow_bd = self.lbl("wl_sbody");
                     let end = self.lbl("wl_end");
                     let fast_pre = self.lbl("wl_fpre");
@@ -1070,12 +1134,17 @@ impl LlvmCodegen {
                     let _ = writeln!(self.body, "{fast_pre}:");
                     let mut saved_w_hoisted: Vec<(String, Option<String>)> = Vec::new();
                     for an in &arrs {
-                        let slot = self.lookup_slot(an).unwrap();
-                        let ap = self.load_slot(&slot);
-                        let bp = self.reg();
-                        let dp = self.reg();
-                        let _ = writeln!(self.body, "  {bp} = load ptr, ptr {ap}{tb_buf}");
-                        let _ = writeln!(self.body, "  {dp} = load ptr, ptr {bp}{tb_data}");
+                        let dp = if let Some(vw) = self.hoisted_local_arr_views.get(an) {
+                            vw.data.clone()
+                        } else {
+                            let slot = self.lookup_slot(an).unwrap();
+                            let ap = self.load_slot(&slot);
+                            let bp = self.reg();
+                            let dp = self.reg();
+                            let _ = writeln!(self.body, "  {bp} = load ptr, ptr {ap}{tb_buf}");
+                            let _ = writeln!(self.body, "  {dp} = load ptr, ptr {bp}{tb_data}");
+                            dp
+                        };
                         let prev = self.hoisted_arr_data.insert(an.clone(), dp);
                         saved_w_hoisted.push((an.clone(), prev));
                     }
@@ -1086,19 +1155,34 @@ impl LlvmCodegen {
                     self.terminated = false;
                     let fcv = {
                         let cur = self.load_slot(&idx_slot);
+                        let lim_cur = if let Some(slot) = &two_ptr_slot {
+                            self.load_slot(slot)
+                        } else {
+                            lim_v.clone()
+                        };
                         let r = self.reg();
                         let pred = if is_desc {
                             if is_strict { "sgt" } else { "sge" }
-                        } else {
+                        } else if is_strict {
                             "slt"
+                        } else {
+                            "sle"
                         };
-                        let _ = writeln!(self.body, "  {r} = icmp {pred} i64 {cur}, {lim_v}");
+                        let _ = writeln!(self.body, "  {r} = icmp {pred} i64 {cur}, {lim_cur}");
                         r
                     };
                     let _ = writeln!(self.body, "  br i1 {fcv}, label %{fast_bd}, label %{end}");
                     let _ = writeln!(self.body, "{fast_bd}:");
                     let prev_fw = self.flat_write_safe.insert(idx_n.clone(), arrs.iter().cloned().collect());
                     let prev_ib = self.in_bounds_vars.insert(idx_n.clone(), arrs.iter().cloned().collect());
+                    let prev_lim_fw = two_ptr.as_ref().map(|(lim_n, _)| {
+                        self.flat_write_safe
+                            .insert(lim_n.clone(), arrs.iter().cloned().collect())
+                    });
+                    let prev_lim_ib = two_ptr.as_ref().map(|(lim_n, _)| {
+                        self.in_bounds_vars
+                            .insert(lim_n.clone(), arrs.iter().cloned().collect())
+                    });
                     let mut added_pos = false;
                     if !is_desc && pos_offsets.values().any(|&v| v > 0) {
                         let with_off: HashSet<String> = pos_offsets
@@ -1153,6 +1237,18 @@ impl LlvmCodegen {
                     }
                     if let Some(p) = prev_fw { self.flat_write_safe.insert(idx_n.clone(), p); } else { self.flat_write_safe.remove(&idx_n); }
                     if let Some(p) = prev_ib { self.in_bounds_vars.insert(idx_n.clone(), p); } else { self.in_bounds_vars.remove(&idx_n); }
+                    if let Some((lim_n, _)) = &two_ptr {
+                        if let Some(Some(p)) = prev_lim_fw {
+                            self.flat_write_safe.insert(lim_n.clone(), p);
+                        } else {
+                            self.flat_write_safe.remove(lim_n);
+                        }
+                        if let Some(Some(p)) = prev_lim_ib {
+                            self.in_bounds_vars.insert(lim_n.clone(), p);
+                        } else {
+                            self.in_bounds_vars.remove(lim_n);
+                        }
+                    }
 
                     // Slow checked loop
                     let _ = writeln!(self.body, "{slow_hdr}:");
@@ -1303,7 +1399,7 @@ impl LlvmCodegen {
                     let mut offset_indexed: HashMap<String, i64> = HashMap::new();
                     let mut affine_pairs: HashSet<(String, String)> = HashSet::new();
                     let mut affine_exprs: Vec<(String, Expr)> = Vec::new();
-                    if !*inclusive {
+                    {
                         self.collect_direct_indexed_arrs(
                             body,
                             var_name,
@@ -1526,7 +1622,8 @@ impl LlvmCodegen {
                                 lv
                             };
                             let c = self.reg();
-                            let _ = writeln!(self.body, "  {c} = icmp sle i64 {ev}, {lv}");
+                            let ev_cmp = if *inclusive { "slt" } else { "sle" };
+                            let _ = writeln!(self.body, "  {c} = icmp {ev_cmp} i64 {ev}, {lv}");
                             let n_ok = self.reg();
                             let _ = writeln!(self.body, "  {n_ok} = and i1 {ok_v}, {c}");
                             ok_v = n_ok;
@@ -1563,7 +1660,8 @@ impl LlvmCodegen {
                             let _ = writeln!(self.body, "  {bpos} = icmp sge i64 {bv}, 0");
                             let _ = writeln!(self.body, "  {ble} = icmp sle i64 {bv}, {lv}");
                             let _ = writeln!(self.body, "  {rem} = sub i64 {lv}, {bv}");
-                            let _ = writeln!(self.body, "  {cb} = icmp sle i64 {ev}, {rem}");
+                            let ev_cmp = if *inclusive { "slt" } else { "sle" };
+                            let _ = writeln!(self.body, "  {cb} = icmp {ev_cmp} i64 {ev}, {rem}");
                             let _ = writeln!(self.body, "  {ok1} = and i1 {bpos}, {ble}");
                             let _ = writeln!(self.body, "  {both} = and i1 {ok1}, {cb}");
                             let _ = writeln!(self.body, "  {n_ok} = and i1 {ok_v}, {both}");
@@ -1599,7 +1697,8 @@ impl LlvmCodegen {
                             let _ = writeln!(self.body, "  {bpos} = icmp sge i64 {bv}, 0");
                             let _ = writeln!(self.body, "  {ble} = icmp sle i64 {bv}, {lv}");
                             let _ = writeln!(self.body, "  {rem} = sub i64 {lv}, {bv}");
-                            let _ = writeln!(self.body, "  {cb} = icmp sle i64 {ev}, {rem}");
+                            let ev_cmp = if *inclusive { "slt" } else { "sle" };
+                            let _ = writeln!(self.body, "  {cb} = icmp {ev_cmp} i64 {ev}, {rem}");
                             let _ = writeln!(self.body, "  {ok1} = and i1 {bpos}, {ble}");
                             let _ = writeln!(self.body, "  {both} = and i1 {ok1}, {cb}");
                             let _ = writeln!(self.body, "  {n_ok} = and i1 {ok_v}, {both}");
@@ -2006,6 +2105,7 @@ impl LlvmCodegen {
                     let _ = writeln!(self.body, "  call void @cune_arr_free(ptr {end_fba})");
                     self.terminated = false;
                 } else {
+                    let added_local_views = self.hoist_local_arr_views(body, None);
                     let iter_ty = self.infer_lty(iter);
                     let mut map_val_ty: Option<LTy> = None;
                     let mut map_is_int = false;
@@ -2221,6 +2321,9 @@ impl LlvmCodegen {
                             let _ = writeln!(self.body, "  call void @{exit_fn}(ptr {guard_p})");
                         }
                         self.terminated = false;
+                    }
+                    for f in added_local_views {
+                        self.hoisted_local_arr_views.remove(&f);
                     }
                 }
             }

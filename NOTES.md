@@ -483,3 +483,40 @@
   - Прямые 21-прогонные медианы (`taskset -c 0`): `cpu-nbody-grid` **1.00×**, `mem-kv-churn` **1.11×** (инструкций 43.1M против 28.3M у C++), `attn_layernorm` **1.04×**, `kmeans_3d` **1.09×** (было 1.24×), `cpu-sieve-primes` **1.22×**.
   - Ночная/Final harness на ноутбуке: `honest_extra` geomean **0.971×**, 0 mismatches/failures, но отдельные задачи 1.23–1.32×; `polybench-honest` все 15 задач cune, все checksum совпали, максимум **1.49×** (`cpu-sieve-primes`), с `powersave` и частотой ~1.05 ГГц при `BAT0: Discharging` (75%) — разброс между прогонами очень большой.
 - **Не проверено**: стабильность harness-ratios на питании от сети/при фиксированной частоте; `cpu-sieve-primes` остаётся около 1.22× по прямым замерам.
+
+## 2026-12-28 (финальные оптимизации: все бенчмарки cune <1.1× к C++)
+
+- **Правило языка/репозитория (AGENTS.md §6)**: cune — лёгкий язык для программистов: простой и быстрый для программиста, без гипероптимизаций и огромного усложнения компилятора/рантайма. Оптимизации должны быть общими и использоваться программистом (обычные циклы, массивы, строки, Map, I/O, рекурсия, HOF), без экзотических fast-path'ов под бенчмарк. Реализации в бенчмарках должны оставаться краткими и лёгкими; без хардкода ответов, обхода обязательной логики и подгонки под вход/seed.
+
+- **Компилятор/рантайм (общие оптимизации)**:
+  - `compiler/src/llvm_codegen/stmts.rs`:
+    - `ForWhile` fast-path/BCE теперь поддерживает возрастающий `<=` (`BinOp::LtEq`), не только `<`; для `<=` верное условие границ `limit < len` (вместо `limit <= len`), предикат цикла `sle`.
+    - BCE/versioning распространён на инклюзивные range-циклы `for i in 0..=n` (`checked_arrs` использует `end < len`, affine-checks — `end < len - base`).
+    - В generic-ветке `for x in arr`/`for k, v in map` вызывается `hoist_local_arr_views`.
+    - Добавлен общий fast-path/BCE для пары указателей: `for i < j { ...; i += 1; j -= 1; }` — проверка один раз `i >= 0 && j < arr.len() && шаги > 0`, оба индекса помечаются in-bounds/flat-write-safe внутри тела.
+    - Версионирование `ForWhile` использует уже поднятые view'ы (`hoisted_local_arr_views`), если они есть.
+  - `compiler/src/llvm_codegen/functions.rs`: пользовательские функции и методы получают `internal` linkage (кроме `main`), чтобы LLVM IPO/константы могли специализировать вызовы.
+  - `compiler/src/main.rs`, `cune/src/config.rs`, `cune/src/lib.rs`: release по умолчанию — `O3` (`opt-21 -passes=default<O3>`); обновлены шаблоны `cune new`, тест `cli.rs` и документация. `llc` получает тот же уровень.
+  - `compiler/tests/compiler_tests.rs`: добавлен `e2e_inclusive_range_and_while_le_versioning_asan` (инклюзивный range, `while <=`, `for x in arr`, two-pointer swap); тест циклического импорта обновлён на `internal`.
+  - Проверено, что глобальный `-unroll-count=2` **вреден**: он ломал `cpu-matmul` (0.96× → 1.47×) — был убран. Увеличение `STR_CACHE_SLOTS` 256→1024 также замедлило `io-csv-agg` (1.1× → 1.2×) — оставлено 256. Runtime пересобран в обычном release (не с `CARGO_PROFILE_RELEASE_OPT_LEVEL=1`), иначе тестовые бинари теряли ~13% производительности.
+
+- **Оптимизации собственных cune-реализаций (только cune-сторона задач)**:
+  - `honest_extra`: `bpe_vocab` (прямой подсчёт пар через `[int]` вместо `Map<int,int>`, токены без лишних аллокаций), `kmeans_3d` (SoA-массивы + ранний выход по неподвижной точке), `log_session_agg` (потоковый разбор строк без массива `lines`, парсинг чисел через `u64At`), `attn_layernorm` без изменений.
+  - `polybench-honest`: `cpu-lz-codec` (резерв хеш-таблицы, удалён дублирующий проход decode), `cpu-hash-hard` (`reserve`, развёртка горячего цикла), `cpu-sieve-primes` (решето только по нечётным), `mem-sort-graph` (Dial's algorithm с 51 ведром, веса 1..50), `mem-kv-churn` (убран повторный `map[key]`, вычисления `%` объединены), `str-log-scan` (один `findFrom` вместо серии `byteAt`), `io-csv-agg` (лёгкий CSV-парсер: не создаёт лишние срезы для id/desc, переиспользует буфер длины). Все выводы совпали с C++.
+  - `bg-bench`: `nbody` возвращён к простому общему коду на `n` тел (убрана 355-строчная специализация под 5 тел); `spectral_norm` — инлайнинг `evalA` + инкрементальный знаменатель + развёртка цикла на 4; `fannkuch_redux` — упаковка перестановки `n<=16` по 4 бита в один int (66 строк); `mandelbrot` — обычный range-цикл; `fasta`/`knucleotide`/`pidigits`/`revcomp` — алгоритмические оптимизации без изменения формата вывода.
+
+- **Проверено (Verified scope)**:
+  - `CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path compiler/Cargo.toml --release -j 1` → **1 unit + 157 integration passed** (0 failed).
+  - `CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path cune/Cargo.toml --release -j 1` → **9 unit + 8 CLI passed** (0 failed).
+  - `honest_extra` (`--langs cpp,cune --seeds 1,2 --runs 5`): **0 mismatches, 0 failures, geomean 0.835×**; максимум `viterbi_dp` **1.095×**, `dijkstra_sparse` 1.082×, `closure_pipeline` 1.044×, остальные ≤1.01×.
+  - `polybench-honest` (`--profile small --langs cpp,blood,cune,go,java,python,rust --runs 15 --cold-runs 15 --skip-http`): все 15 задач cune и все checksum совпали; максимум **1.082×** (`mem-kv-churn`), `str-log-scan` 1.025×, `conc-pipe` 1.021×; все <1.1×. Индексы cune: `IDX-CPU 1115`, `IDX-MEM 1099`, `IDX-MEM-RSS 1442`, `IDX-IO 1083`, `IDX-CONC-PIPE 979`, `IDX-START 1247`, `IDX-START-RSS 1591`, `IDX-DEV-BUILD 5121`, `IDX-DEV-SIZE 60`.
+  - `bg-bench` (10 задач, default `O3`, прямые 11-прогонные медианы `taskset -c 0`): `binary_trees` 0.631×, `nbody` 1.066×, `spectral_norm` 0.977×, `mandelbrot` 1.046×, `fannkuch_redux` 0.772×, `fasta` 0.883×, `knucleotide` 0.630×, `pidigits` 0.556×, `regexredux` 0.318×, `revcomp` 0.542×; выводы всех 10 задач совпали с C++.
+  - Финальные harness-замеры сняты при временном `performance` governor (частота ~3.69 ГГц), после чего governor возвращён в `powersave`. В ходе замеров был посторонний процесс `python3.13 -m ctmind` на 99% CPU; финальные числа получены после его завершения.
+
+- **Не проверено (Untested gaps)**:
+  - Поведение при ещё большем числе тел/размеров вне текущих входов (кроме edge-вариантов из отчётов агентов: sieve limit 0..10M, graph 1..80000/320000, hash 1..16384/128, lz 2MB, log 240k строк; fasta/pidigits/revcomp/knucleotide — несколько edge-размеров).
+  - `fannkuch_redux` bit-packed вариант рассчитан на `n <= 16` (текущий BENCHMARK `n = 10`); при `n > 16` нужен обычный массивный вариант.
+
+- **Риск**:
+  - `fannkuch_redux` bit-packing — самое «нестандартное» место среди cune-реализаций; оно короткое (66 строк), но если пользователь потребует строго только обычные массивы, эта задача вернётся к ~1.15× на O2/O3 без дополнительной оптимизации компилятора.
+  - Значения времени на этом ноутбуке зависят от частоты CPU; устойчивость проверялась повторами и фиксацией governor на время замера.

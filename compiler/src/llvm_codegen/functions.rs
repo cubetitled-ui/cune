@@ -213,7 +213,7 @@ impl LlvmCodegen {
                 let pt = self.lty(&p.ty);
                 params.push(format!("{} %param_{}", pt.ir_ty(), p.name));
             }
-            let _ = writeln!(self.body, "define {} @{fn_name}({}) {{", ret_ty.ir_ty(), params.join(", "));
+            let _ = writeln!(self.body, "define internal {} @{fn_name}({}) {{", ret_ty.ir_ty(), params.join(", "));
             let _ = writeln!(self.body, "entry:");
             if let Some(cls) = owner {
                 let sp = self.reg();
