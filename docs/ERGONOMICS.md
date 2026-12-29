@@ -1,116 +1,115 @@
-# Эргономика cune: исследование и roadmap
+# cune ergonomics: research and roadmap
 
-Дата: 2026-12-28. Цель: сделать написание кода на cune проще, не потеряв скорость и не
-ухудшив память. Всё, что помечено «сделано», проверено тестами/прогонами.
+Date: 2026-12-28. Goal: make writing cune code easier without losing speed or
+making memory worse. Everything marked "done" is verified by tests/runs.
 
-## 1. Внешние исследования (LangSearch)
+## 1. External research (LangSearch)
 
-| Источник | Что показано | Вывод для cune |
+| Source | What it shows | Takeaway for cune |
 |---|---|---|
-| Stack Overflow Developer Survey 2025 (через [Garber Consulting](https://garberconsulting.net/ai_news/why-gleam-could-be-the-next-most-admired-programming-language-after-rust), [Physical AI News](https://physicalainews.com/why-gleam-could-be-the-next-most-admired-programming-language-after-rust/)) | Rust 10-й год самый «любимый» язык — 72%, Gleam 70%, Elixir 66%, Zig 64%. Gleam хвалят за минимальный синтаксис и первоклассный tooling. | Минимальная поверхность языка + сильный tooling (`cune check/fmt/outline/test/repl`) важнее экзотических фич. |
-| [Stack Overflow Blog, итоги 2024](https://stackoverflow.blog/2025/01/01/developers-want-more-more-more-the-2024-results-from-stack-overflow-s-annual-developer-survey) | Rust — самый восхищающий язык (83% в 2024), Python — самый популярный для обучения; сообщество ценит безопасность типов и инструменты. | Явные ошибки и хорошие диагностики ценятся; не отдавать их за скорость. |
-| [Go Developer Survey 2024 H2](https://github.com/golang/website/blob/master/_content/blog/survey2024-h2-results.md), [Go Blog 2024 H1](https://go.dev/blog/survey2024-h1-results.md) | 93% опрошенных удовлетворены Go; сильные стороны — простота, быстрый цикл правка→запуск, первоклассные встроенные инструменты. | Простота и быстрый feedback-loop — первоочередные; новые фичи не должны усложнять синтаксис. |
-| [Go: принципы дизайна](https://syscook.dev/docs/backend/go/getting-started/go-introduction) | Мало ключевых слов, явные ошибки как значения, один очевидный способ делать вещи, встроенные форматирование/тесты/зависимости. | Оставить ошибки значениями (`T!`/`or`/`?`), не добавлять исключения и сложные иерархии. |
-| [Rust Project Goals 2025H1](https://rust-lang.github.io/rfcs/3764-Project-Goals-2025h1.html) | Улучшение эргономики (`Pin`, async, генераторы), инструментов и параметров сборки — постоянный процесс, а не разовая фича. | Инвестировать в мелкие ежедневные улучшения и диагностику. |
-| [Zero Cost Abstractions (without.boats)](https://boats.gitlab.io/blog/post/zero-cost-abstractions/) | Абстракция должна: не нагружать код, который её не использует; генерировать оптимальный код; улучшать UX. | `const` и сахар должны сворачиваться на этапе компиляции, горячий путь цикла не менять. |
-| [Choosing a Language](https://kovasap.github.io/docs/software-dev/choosing-a-language/) | Продуктивность определяется не только синтаксисом, но и тулингом, временем до результата и экосистемой. | Продолжать `cune check --json`, `fmt`, `outline`, `repl`, `test`. |
+| Stack Overflow Developer Survey 2025 (via [Garber Consulting](https://garberconsulting.net/ai_news/why-gleam-could-be-the-next-most-admired-programming-language-after-rust), [Physical AI News](https://physicalainews.com/why-gleam-could-be-the-next-most-admired-programming-language-after-rust/)) | Rust is the "most loved" language for the 10th year running — 72%, Gleam 70%, Elixir 66%, Zig 64%. Gleam is praised for its minimal syntax and first-class tooling. | A minimal language surface + strong tooling (`cune check/fmt/outline/test/repl`) matters more than exotic features. |
+| [Stack Overflow Blog, 2024 results](https://stackoverflow.blog/2025/01/01/developers-want-more-more-more-the-2024-results-from-stack-overflow-s-annual-developer-survey) | Rust is the most admired language (83% in 2024), Python the most popular for learning; the community values type safety and tooling. | Explicit errors and good diagnostics are valued; do not trade them away for speed. |
+| [Go Developer Survey 2024 H2](https://github.com/golang/website/blob/master/_content/blog/survey2024-h2-results.md), [Go Blog 2024 H1](https://go.dev/blog/survey2024-h1-results.md) | 93% of respondents are satisfied with Go; strengths are simplicity, a fast edit→run cycle, and first-class built-in tools. | Simplicity and a fast feedback loop come first; new features must not complicate the syntax. |
+| [Go: design principles](https://syscook.dev/docs/backend/go/getting-started/go-introduction) | Few keywords, explicit errors as values, one obvious way to do things, built-in formatting/tests/dependencies. | Keep errors as values (`T!`/`or`/`?`), do not add exceptions or complex hierarchies. |
+| [Rust Project Goals 2025H1](https://rust-lang.github.io/rfcs/3764-Project-Goals-2025h1.html) | Improving ergonomics (`Pin`, async, generators), tools, and build parameters is an ongoing process, not a one-off feature. | Invest in small everyday improvements and diagnostics. |
+| [Zero Cost Abstractions (without.boats)](https://boats.gitlab.io/blog/post/zero-cost-abstractions/) | An abstraction must: not burden code that does not use it; generate optimal code; improve UX. | `const` and sugar must fold at compile time and not change the hot loop path. |
+| [Choosing a Language](https://kovasap.github.io/docs/software-dev/choosing-a-language/) | Productivity is determined not only by syntax, but by tooling, time to result, and the ecosystem. | Continue `cune check --json`, `fmt`, `outline`, `repl`, `test`. |
 
-Общий итог исследования: программистам легче, когда (1) частые конструкции короткие и
-единообразные, (2) ошибки видны компилятору и понятны, (3) стандартная библиотека
-покрывает повседневные задачи (вывод, форматирование, которые не требуют ручной борьбы),
-(4) изменение → запуск быстрое, (5) нет неожиданных ограничений без причины.
+Overall research conclusion: programmers have an easier time when (1) frequent constructs are short and
+uniform, (2) errors are visible to the compiler and understandable, (3) the standard library
+covers everyday tasks (output, formatting that does not require manual fighting),
+(4) edit→run is fast, (5) there are no unexpected restrictions without a reason.
 
-## 2. Собственный аудит и пробы руками
+## 2. Own audit and hands-on probes
 
-Проверено минимальными программами через `cunec run` и полным `cargo test`:
+Checked with minimal programs via `cunec run` and the full `cargo test`:
 
-1. **`[int].u64At(0)`** описан в docs, но `infer_call_raw_lty` не знал `u64At` у массива.
-   Внутри `print`/`assert`/`let` генерировался LLVM IR с `icmp eq void`, или печаталось
-   `0`. Исправлено (`types.rs`: `u64At -> Int`, `slice -> [T]`).
-2. **`[int].join("-")`**, `[float].join`, `[bool].join` вызывали `cune_arr_join_str`,
-   который трактовал элементы как `char*` — программа падала. Добавлены типизированные
-   `cune_arr_join_int/float/bool` в runtime и диспетчер в кодогене; `.join` для
-   неподдерживаемых типов теперь ошибка компиляции.
-3. **`Path("file.txt")`** был указан в таблице типов и разделе 15, но парсер/сема/кодоген
-   понимали только `new Path("...")`; `Path("...")` тихо давало `0`. Теперь обе формы
-   работают через один кодоген-путь; методы `Path` проверены.
-4. **`print(optional)`**: локальный `int?` печатал пустую строку, а `print(xs.get(9))`
-   генерировал невалидный LLVM IR. Теперь `print`/`eprint` принимают только
-   документированные печатаемые типы; иначе понятная ошибка с подсказкой распаковать
-   через `or`/`?`.
-5. **Неизвестный метод у примитива** (например `(7).toFixed(1)`) молча возвращал `0`.
-   Теперь сема выдаёт `unknown method '...' on value of type ...`.
-6. **В документации было написано «`;` не обязательна»**, но парсер требует `;` после
-   обычных инструкций. Документ исправлен: `;` обязательна после `let`/выражений/`return`/
-   `const`, кроме блочных `if`/`switch`/`or {}`.
-7. **`let xs = [1, 2]; xs[0] = 9;`** отклонялось (“cannot mutate element of immutable
-   'let' variable”), хотя `xs.append(3)` разрешалось, а коллекции ссылочные без CoW.
-   Ограничение убрано: `let` и параметры могут менять элементы; `var` нужен для
-   переприсваивания переменной. Мутация во время `for` по-прежнему запрещена.
-8. **`or` имеет низкий приоритет**: `d.get("a") or 0 == 1` парсится как
-   `d.get("a") or (0 == 1)`. Поведение оставлено (нужно для fallback-выражений), но
-   документировано правило `(opt or 0) == 1`.
-9. **Нет top-level `const`** (отмечено при написании Benchmarks Game). Добавлено:
-   `const NAME = expr;`, `const NAME: T = expr;`, опционально `pub`, встраивается в IR
-   на этапе кодогена и сворачивается LLVM — нулевая стоимость в рантайме.
-10. **Форматирование float**: добавлен `float.toFixed(digits) -> str` (rounding через
-    `format!("{v:.p$}")`), чтобы не писать ручное округление процентов.
-11. **Бинарный stdout**: добавлен `io.writeBytes(bytes: [int])` — не нужен трюк
+1. **`[int].u64At(0)`** is described in the docs, but `infer_call_raw_lty` did not know `u64At` on an array.
+   Inside `print`/`assert`/`let` it generated LLVM IR with `icmp eq void`, or printed
+   `0`. Fixed (`types.rs`: `u64At -> Int`, `slice -> [T]`).
+2. **`[int].join("-")`**, `[float].join`, `[bool].join` called `cune_arr_join_str`,
+   which treated elements as `char*` — the program crashed. Typed
+   `cune_arr_join_int/float/bool` were added to the runtime plus dispatch in codegen;
+   `.join` for unsupported types is now a compile error.
+3. **`Path("file.txt")`** was listed in the type table and section 15, but the parser/sema/codegen
+   only understood `new Path("...")`; `Path("...")` silently produced `0`. Now both forms
+   work through one codegen path; `Path` methods are verified.
+4. **`print(optional)`**: a local `int?` printed an empty string, and `print(xs.get(9))`
+   generated invalid LLVM IR. Now `print`/`eprint` accept only the documented printable types;
+   otherwise a clear error with a hint to unwrap via `or`/`?`.
+5. **An unknown method on a primitive** (for example `(7).toFixed(1)`) silently returned `0`.
+   Now sema reports `unknown method '...' on value of type ...`.
+6. **The documentation claimed "`;` is not required"**, but the parser requires `;` after
+   ordinary statements. The document was fixed: `;` is required after `let`/expressions/`return`/
+   `const`, except for block `if`/`switch`/`or {}`.
+7. **`let xs = [1, 2]; xs[0] = 9;`** was rejected (“cannot mutate element of immutable
+   'let' variable”), even though `xs.append(3)` was allowed and collections are reference types without CoW.
+   The restriction was removed: `let` and parameters can mutate elements; `var` is needed to
+   reassign the variable. Mutation during `for` is still forbidden.
+8. **`or` has low precedence**: `d.get("a") or 0 == 1` parses as
+   `d.get("a") or (0 == 1)`. The behavior was kept (it is needed for fallback expressions), but
+   the rule `(opt or 0) == 1` is documented.
+9. **No top-level `const`** (noticed while writing Benchmarks Game). Added:
+   `const NAME = expr;`, `const NAME: T = expr;`, optionally `pub`, embedded in the IR
+   at codegen time and folded by LLVM — zero runtime cost.
+10. **Float formatting**: added `float.toFixed(digits) -> str` (rounding via
+    `format!("{v:.p$}")`) so that percentage rounding does not have to be written by hand.
+11. **Binary stdout**: added `io.writeBytes(bytes: [int])` — no need for the trick
     `fs.writeBytes("/dev/stdout", ...)`.
 
-## 3. Что было добавлено в этом раунде
+## 3. What was added in this round
 
-| Фича | Где | Проверка |
+| Feature | Where | Verification |
 |---|---|---|
-| top-level `const` (с типом и без, `pub`, ссылки на предыдущие константы) | `ast.rs`, `lexer.rs`, `parser.rs`, `sema.rs`, `llvm_codegen/` | `e2e_top_level_const_asan` |
-| `Path("...")` без `new` | `sema.rs`, `llvm_codegen/{types,calls}.rs` | `e2e_ergonomics_path_join_tofixed_writebytes_let_mutation_asan` |
-| `.join(sep)` для `[str]`, `[int]`, `[float]`, `[bool]` + ошибка для остальных | `runtime/src/lib.rs`, `llvm_codegen/calls.rs`, `sema.rs` | тот же тест |
-| `float.toFixed(precision)` | `runtime/src/lib.rs`, `llvm_codegen/{types,calls}.rs`, `sema.rs` | тот же тест |
-| `io.writeBytes(bytes: [int])` | `runtime/src/lib.rs`, `llvm_codegen/{types,calls,mod}.rs`, `sema.rs` | тот же тест |
+| top-level `const` (with and without a type, `pub`, references to previous constants) | `ast.rs`, `lexer.rs`, `parser.rs`, `sema.rs`, `llvm_codegen/` | `e2e_top_level_const_asan` |
+| `Path("...")` without `new` | `sema.rs`, `llvm_codegen/{types,calls}.rs` | `e2e_ergonomics_path_join_tofixed_writebytes_let_mutation_asan` |
+| `.join(sep)` for `[str]`, `[int]`, `[float]`, `[bool]` + an error for the rest | `runtime/src/lib.rs`, `llvm_codegen/calls.rs`, `sema.rs` | same test |
+| `float.toFixed(precision)` | `runtime/src/lib.rs`, `llvm_codegen/{types,calls}.rs`, `sema.rs` | same test |
+| `io.writeBytes(bytes: [int])` | `runtime/src/lib.rs`, `llvm_codegen/{types,calls,mod}.rs`, `sema.rs` | same test |
 | `format(template, ...)` (`%d`, `%s`, `%f`, `%.Nf`, `%%`) | `lib.rs` (`parse_format_template`), `sema.rs`, `llvm_codegen/{types,calls}.rs` | `e2e_format_builtin_and_io_read_bytes_asan` |
 | `io.readBytes() -> [int]!` | `runtime/src/lib.rs`, `llvm_codegen/{types,calls,mod}.rs`, `sema.rs` | `e2e_format_builtin_and_io_read_bytes_asan` |
-| Мутация элементов через `let`/параметр; guard от мутации во время `for` сохранён | `sema.rs` | `e2e_ergonomics_...` |
-| `[int].u64At`/`.slice` в выводе типов | `llvm_codegen/types.rs` | `e2e_ergonomics_...` |
-| Ошибки компиляции вместо тихого `0`/невалидного IR для неизвестных методов и `print` неподдерживаемых типов | `sema.rs` | `sema_rejects_unprintable_and_unknown_primitive_methods` |
+| Element mutation through `let`/a parameter; the guard against mutation during `for` is kept | `sema.rs` | `e2e_ergonomics_...` |
+| `[int].u64At`/`.slice` in type inference | `llvm_codegen/types.rs` | `e2e_ergonomics_...` |
+| Compile errors instead of a silent `0`/invalid IR for unknown methods and `print` of unsupported types | `sema.rs` | `sema_rejects_unprintable_and_unknown_primitive_methods` |
 
-## 4. Roadmap: что добавить, что убрать/упростить
+## 4. Roadmap: what to add, what to remove/simplify
 
-### Добавить (по убыванию пользы/цены)
+### Add (in descending order of benefit/cost)
 
-| Приоритет | Идея | Почему | Стоимость/риск |
+| Priority | Idea | Why | Cost/risk |
 |---|---|---|---|
-| ~~P0~~ сделано | **`format(template, ...)`** со спецификаторами `%d`, `%s`, `%f`, `%.Nf`, `%%` (parse на этапе компиляции) | Убирает ручные склейки и `+0.5`; для float без уточнения — `cune_fmt_float` | Низкая/средняя; горячий путь интерполяции не тронут |
-| P0 | **Стандартный regex** (или тонкая обёртка над Rust-реализацией в runtime) | Главный барьер для текстовых задач и Benchmarks Game | Средняя/высокая; regex не должен попадать в бинарники без использования (LLVM уже делает dead-strip) |
-| P1 | **Bigint** (`int` расширяемый или `BigInt` в stdlib) | Нужен для криптографии, `pidigits`, точных вычислений | Средняя; отдельный тип, не менять `int` (i64) |
-| P1 | **Байтовое представление строк без 8× раздутия** (`[u8]`/`bytes` view) | `.bytes()` на 10 МБ = 80 МБ; BG reverse-complement RSS 181 МБ | Средняя/высокая; нужен новый тип или view-API |
-| ~~P1~~ сделано | **Прямой ввод байтов stdin** `io.readBytes() -> [int]!` | Симметрия с `io.writeBytes`; бинарные протоколы | Низкая |
-| P1 | **Именованные аргументы с дефолтами для пользовательских функций** | Сейчас есть только позиционные вызовы (кроме классов) | Средняя; изменить вывод/порядок аргументов без потери скорости |
-| P2 | **`str[index]` как байт/быстрый доступ к ASCII** | Сейчас Unicode-семантика; для парсеров это дорого; уже есть `byteAt`, но он медленный | Средняя; нужен явный API вроде `asciiAt` |
-| P2 | **`for i in start..end step k`** и `while let` | Частые циклы | Низкая |
-| P2 | **`debug(x)`/форматирование опционалов в `print`** | Удобно для отладки | Низкая; расширить `fmt_value_into` для `Opt` |
+| ~~P0~~ done | **`format(template, ...)`** with specifiers `%d`, `%s`, `%f`, `%.Nf`, `%%` (parsed at compile time) | Removes manual concatenation and `+0.5`; for a float without a precision — `cune_fmt_float` | Low/medium; the hot interpolation path is untouched |
+| P0 | **Standard regex** (or a thin wrapper over a Rust implementation in the runtime) | The main barrier for text tasks and Benchmarks Game | Medium/high; regex must not end up in binaries that do not use it (LLVM already dead-strips) |
+| P1 | **Bigint** (an extensible `int` or `BigInt` in the stdlib) | Needed for cryptography, `pidigits`, exact arithmetic | Medium; a separate type, do not change `int` (i64) |
+| P1 | **Byte view of strings without 8× bloat** (`[u8]`/`bytes` view) | `.bytes()` on 10 MB = 80 MB; BG reverse-complement RSS 181 MB | Medium/high; a new type or a view API is needed |
+| ~~P1~~ done | **Direct stdin byte input** `io.readBytes() -> [int]!` | Symmetry with `io.writeBytes`; binary protocols | Low |
+| P1 | **Named arguments with defaults for user functions** | Currently only positional calls (except classes) | Medium; need to change argument inference/order without losing speed |
+| P2 | **`str[index]` as a byte/fast ASCII access** | Currently Unicode semantics; expensive for parsers; `byteAt` already exists but is slow | Medium; an explicit API like `asciiAt` is needed |
+| P2 | **`for i in start..end step k`** and `while let` | Frequent loops | Low |
+| P2 | **`debug(x)`/formatting optionals in `print`** | Handy for debugging | Low; extend `fmt_value_into` for `Opt` |
 
-### Убрать / заменить / упростить
+### Remove / replace / simplify
 
-| Что | Решение | Почему |
+| What | Decision | Why |
 |---|---|---|
-| Требование `var` для `xs[0] = ...` | **Убрано** | Противоречило ссылочной семантике коллекций без CoW и `.append()` на `let`; мешало писать код |
-| `fs.writeBytes("/dev/stdout", ...)` как способ вывода | **Заменено** на `io.writeBytes` | Убирает платформенный хак и лишние проверки пути |
-| Ручное округление процентов/чисел | **Заменено** на `float.toFixed(n)` | Меньше кода, нет самодельных `+0.5` |
-| `Path("...")` vs `new Path("...")` | **Унифицировано**: обе формы | Документация и реальность совпали; меньше шума при создании путей |
-| Тихие `0` для неизвестных методов и `print` неподдерживаемых типов | **Заменено на ошибки компиляции** | Ошибка должна проявляться на этапе компиляции, а не падением LLVM/мусором |
-| Синтаксис с необязательной `;` в документации | **Исправлено описание** | Реальный парсер требует `;` у обычных инструкций; документация больше не обманывает |
-| Кодогенерация `let`-ограничений для элементов | **Убрана из sema** | Меньше исключений, единые правила для коллекций |
+| The `var` requirement for `xs[0] = ...` | **Removed** | Contradicted the reference semantics of collections without CoW and `.append()` on `let`; got in the way of writing code |
+| `fs.writeBytes("/dev/stdout", ...)` as a way to output | **Replaced** with `io.writeBytes` | Removes the platform hack and extra path checks |
+| Manual rounding of percentages/numbers | **Replaced** with `float.toFixed(n)` | Less code, no hand-made `+0.5` |
+| `Path("...")` vs `new Path("...")` | **Unified**: both forms | Docs and reality match; less noise when creating paths |
+| Silent `0` for unknown methods and `print` of unsupported types | **Replaced with compile errors** | An error should show up at compile time, not as an LLVM crash/garbage |
+| The syntax description with optional `;` in the docs | **Description fixed** | The actual parser requires `;` after ordinary statements; the docs no longer lie |
+| Codegen of `let` restrictions for elements | **Removed from sema** | Fewer exceptions, uniform rules for collections |
 
-### Что НЕ менять ради скорости
+### What NOT to change for the sake of speed
 
-- `int` остаётся 64-битным; bitwise и арифметика — прямые LLVM-инструкции.
-- `const` встраивается на этапе кодогена и сворачивается `opt-21`; в рантайме нет глобалов.
-- `Path("...")`, `.toFixed`, `.join` — compile-time выбор конкретной runtime-функции, без динамической диспетчеризации.
-- Проверки границ/BCE и view-hoisting не трогать без callgrind-доказательства; новые фичи не должны менять IR горячих циклов.
+- `int` stays 64-bit; bitwise operations and arithmetic are direct LLVM instructions.
+- `const` is embedded at codegen time and folded by `opt-21`; there are no globals at runtime.
+- `Path("...")`, `.toFixed`, `.join` — compile-time selection of a concrete runtime function, no dynamic dispatch.
+- Do not touch bounds checks/BCE and view-hoisting without callgrind proof; new features must not change the IR of hot loops.
 
-## 5. Проверка после изменений
+## 5. Verification after the changes
 
-- `compiler`: 156 integration + 1 unit tests (см. итоговый отчёт).
+- `compiler`: 156 integration + 1 unit tests (see the final report).
 - `cune`: 9 unit + 8 CLI tests.
-- `honest_extra` и `polybench-honest` перезапускаются на финальном бинаре; результаты — в
-  `NOTES.md` и `README.md`.
+- `honest_extra` and `polybench-honest` are re-run on the final binary; results are in
+  `NOTES.md` and `README.md`.

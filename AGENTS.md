@@ -1,83 +1,82 @@
-# Правила репозитория для агентов (cubetitled / cune)
+# Repository rules for agents (cubetitled / cune)
 
-Эти правила обязательны и для людей, и для ИИ-агентов. Нарушение — это баг процесса.
+These rules are mandatory for both humans and AI agents. A violation is a process bug.
 
-## 1. Сначала документация и факты, потом код
-- Перед написанием кода или сниппетов на cune читай
+## 1. Documentation and facts first, then code
+- Before writing cune code or snippets, read
   [`docs/CUNE_LANGUAGE.md`](docs/CUNE_LANGUAGE.md).
-- Перед правкой компилятора читай [`docs/codegen_map.md`](docs/codegen_map.md):
-  `compiler/src/llvm_codegen/` разбит на 10 подмодулей; ищи точечно через `rg -n`
-  и читай только нужное окно строк. Никогда не угадывай имена функций/AST-вариантов.
-- Незнакомые файлы и изменения считай потенциальной работой пользователя: не удаляй и не
-  перезаписывай без явной причины.
+- Before changing the compiler, read [`docs/codegen_map.md`](docs/codegen_map.md):
+  `compiler/src/llvm_codegen/` is split into 10 submodules; search precisely with `rg -n`
+  and read only the needed window of lines. Never guess function/AST variant names.
+- Treat unfamiliar files and changes as potential user work: do not delete or
+  overwrite them without an explicit reason.
 
-## 2. Никаких выдумок
-- Не сообщай о результате, пока команда не завершилась и ты не видел её вывода.
-- Если что-то не проверено — явно пиши «не проверено» и что именно.
-- Ошибку/падение теста или бенчмарка признавай сразу; не скрывай за `|| true`,
-  не подменяй вывод и не подгоняй входные данные.
-- Каждое утверждение в `README.md`, `docs/`, `cune --help` и `cune doc` должно быть
-  проверено на реальном компиляторе/утилите. Нашёл расхождение (пример: `Path("...")`
-  или «`;` не обязательна») — исправь язык или документацию, не оставляй ложь.
-- Новые возможности и найденные ограничения сразу заноси в `docs/CUNE_LANGUAGE.md`
-  и `NOTES.md`; для каждой задокументированной возможности нужен E2E-тест.
+## 2. No fabrication
+- Do not report a result until the command has finished and you have seen its output.
+- If something was not checked, explicitly write "not checked" and what exactly.
+- Admit a failing test or benchmark immediately; do not hide it behind `|| true`,
+  do not substitute the output and do not tune the input data.
+- Every claim in `README.md`, `docs/`, `cune --help` and `cune doc` must be
+  verified against the real compiler/tool. If you find a discrepancy (for example: `Path("...")`
+  or "`;` is optional") — fix the language or the documentation, do not leave a lie.
+- Add new features and discovered limitations to `docs/CUNE_LANGUAGE.md`
+  and `NOTES.md` right away; every documented feature needs an E2E test.
 
-## 3. Честность бенчмарков и задач
-- **Запрещено читать или менять исходники задач** в
+## 3. Honesty of benchmarks and tasks
+- **It is forbidden to read or change task sources** in
   `bench/blind/`, `bench/honest_extra/tasks/`, `polybench-honest/tasks/`
-  (кроме собственных реализаций cune/Blood в разрешённом scratch-каталоге).
-- Сравнивать только при одинаковых входных данных и одинаковом выводе/checksum.
-- Запускать бенчмарки последовательно, без конкурирующей нагрузки; фиксировать
-  точную команду, число прогонов и результат.
-- Нельзя утверждать «быстрее/не хуже», опираясь на один шумный замер: нужны серии
-  прогонов или подтверждение в полном наборе.
+  (except your own cune/Blood implementations in the permitted scratch directory).
+- Compare only with identical input data and identical output/checksum.
+- Run benchmarks sequentially, without competing load; record
+  the exact command, the number of runs and the result.
+- Do not claim "faster/no worse" based on a single noisy measurement: you need a series
+  of runs or confirmation across the full suite.
 
-## 4. Сборка и ресурсы
-- Сборки и тесты: `cargo ... -j 1`.
-- При нехватке RAM допускается `CARGO_PROFILE_RELEASE_OPT_LEVEL=1`, но результат
-  всё равно должен проверяться тестами.
-- Не печатать секреты (токены, пароли, содержимое `hosts.yml`).
-- Ограничивать вывод (`tail`/`grep`/`head`), длинные логи писать в файл.
+## 4. Builds and resources
+- Builds and tests: `cargo ... -j 1`.
+- When RAM is short, `CARGO_PROFILE_RELEASE_OPT_LEVEL=1` is allowed, but the result
+  must still be verified by tests.
+- Do not print secrets (tokens, passwords, the contents of `hosts.yml`).
+- Limit output (`tail`/`grep`/`head`), write long logs to a file.
 
-## 5. Проверка изменений
-- Каждое исправление сопровождается минимальным тестом/E2E-проверкой в
-  `compiler/tests/compiler_tests.rs` или `cune/tests/cli.rs`.
-- Перед отчётом должны быть запущены:
+## 5. Verifying changes
+- Every fix is accompanied by a minimal test/E2E check in
+  `compiler/tests/compiler_tests.rs` or `cune/tests/cli.rs`.
+- Before reporting, you must run:
   - `CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path compiler/Cargo.toml --release -j 1`
   - `CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path cune/Cargo.toml --release -j 1`
-- При изменении рантайма, кодогена или семантики дополнительно прогоняй
-  `bench/honest_extra` и `polybench-honest` (последовательно, не параллельно с другими
-  замерами) и сравнивай с предыдущими числами; регрессия скорости/памяти должна быть
-  объяснена или исправлена.
-- Если тест нестабилен (известен `e2e_channel_shared_immutable_class_tsan`), это честно
-  указывается в отчёте вместе с результатом повторного запуска.
+- When changing the runtime, codegen or semantics, additionally run
+  `bench/honest_extra` and `polybench-honest` (sequentially, not in parallel with other
+  measurements) and compare with previous numbers; a speed/memory regression must be
+  explained or fixed.
+- If a test is flaky (the known `e2e_channel_shared_immutable_class_tsan`), this is
+  honestly stated in the report along with the rerun result.
 
-## 6. Оптимизации и простота языка
-- **cune — лёгкий язык для программистов**: простой для программиста и быстрый для
-  программиста. Он должен быть реально быстрым за счёт понятного устройства, а не за
-  счёт гипероптимизаций и огромного усложнения компилятора/рантайма.
-- Не добавлять сложные специальные механизмы «под бенчмарк». Если оптимизация
-  усложняет код, сначала нужно доказать, что она даёт измеримый выигрыш и не ломает
-  простоту языка; иначе отказаться от неё.
-- Оптимизировать только то, что реально использует программист: обычные циклы,
-  массивы, строки, `Map`, файловый I/O, рекурсию, функциональные операции. Не
-  добавлять экзотические fast-path'ы ради одного искусственного случая.
-- Реализации в бенчмарках должны быть краткими, понятными и лёгкими: не раздувать их
-  вспомогательным кодом ради десятых процента. Никаких хардкодов ответов, обхода
-  обязательной логики или подгонки под конкретный вход/seed.
-- Каждая оптимизация должна быть честной и воспроизводимой: сначала подтвердить
-  горячий путь (профайлер/callgrind/IR), потом менять кодоген или алгоритм.
-- Не ломать семантику памяти: RC/GC-инварианты, `iter_count`, строковые пулы.
-- Для каждого ускорения проверять паритет/уменьшение RSS и размер бинарника.
-- Утверждения о памяти должны опираться на замеры (RSS/ASan/LSan), а не на оценку.
+## 6. Optimizations and language simplicity
+- **cune is a lightweight language for programmers**: simple for the programmer and fast for
+  the programmer. It must be genuinely fast through an understandable design, not through
+  hyper-optimizations and huge complexity in the compiler/runtime.
+- Do not add complicated special mechanisms "for a benchmark". If an optimization
+  complicates the code, first prove that it gives a measurable win and does not break
+  the language's simplicity; otherwise reject it.
+- Optimize only what programmers actually use: ordinary loops,
+  arrays, strings, `Map`, file I/O, recursion, functional operations. Do not
+  add exotic fast paths for a single artificial case.
+- Benchmark implementations must be short, clear and lightweight: do not bloat them with
+  helper code for a tenth of a percent. No hardcoded answers, bypassing
+  required logic, or tuning to a specific input/seed.
+- Every optimization must be honest and reproducible: first confirm the
+  hot path (profiler/callgrind/IR), then change codegen or the algorithm.
+- Do not break memory semantics: RC/GC invariants, `iter_count`, string pools.
+- For every speedup, check parity/reduced RSS and binary size.
+- Memory claims must be backed by measurements (RSS/ASan/LSan), not estimates.
 
 ## 7. Git
-- Не выполнять разрушительные операции (`reset --hard`, `clean -f`, force push) и не
-  откатывать чужие незакоммиченные изменения.
-- Коммитить только по явной просьбе, логическими частями, с понятным сообщением.
-- Сгенерированные артефакты (`target/`, бинарники примеров, кэши бенчмарков)
-  не коммитить.
+- Do not perform destructive operations (`reset --hard`, `clean -f`, force push) and do not
+  revert other people's uncommitted changes.
+- Commit only when explicitly asked, in logical parts, with a clear message.
+- Do not commit generated artifacts (`target/`, example binaries, benchmark caches).
 
-## 8. Формат отчёта
-Русский, коротко, без воды: **Сделано / Проверено (Verified scope) /
-Не проверено (Untested gaps) / Риск / Дальше**.
+## 8. Report format
+Russian, short, no fluff: **Done / Verified (Verified scope) /
+Not verified (Untested gaps) / Risk / Next steps**.

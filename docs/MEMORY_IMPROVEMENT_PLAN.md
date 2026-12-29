@@ -1,94 +1,93 @@
-# План улучшения памяти cune (после завершения `Set<float>/<Class>`)
+# cune memory improvement plan (after finishing `Set<float>/<Class>`)
 
-Основано на чтении реального кода `runtime/src/lib.rs` и `compiler/src/llvm_codegen.rs`
-(2026-12-24, до правок субагента по `Set`).
+Based on reading the actual code in `runtime/src/lib.rs` and `compiler/src/llvm_codegen.rs`
+(2026-12-24, before the subagent's `Set` changes).
 
-## Сильные стороны текущей модели
+## Strengths of the current model
 
-- Внутри задачи/потока: 8-байтный заголовок (`rc: u32`, `icnt_flags: u32`), 16-байтное
-  выравнивание, slab-страницы 64 КБ, RC-освобождение ацикличных объектов сразу при
+- Inside a task/thread: 8-byte header (`rc: u32`, `icnt_flags: u32`), 16-byte
+  alignment, 64 KB slab pages, RC freeing of acyclic objects immediately at
   `rc == 0 && icnt == 0`.
-- Циклы: инкрементальный mark-sweep по локальному heap потока (`thread_local HEAP`),
-  корни `rc > icnt`, порог `allocs_since_sweep >= live/2 + 16384`, шаг 256 единиц работы
-  при аллокации. Нет глобального STW и сканирования стека.
-- `FLAG_SHARED` для глубоко иммутабельных sendable-классов: атомарный `rc`, без учёта в
-  локальном heap (можно передавать между задачами).
-- 74 e2e-теста (ASan/LSan/TSan), включая циклы, авто-sweep, string pool в `print`-цикле.
+- Cycles: incremental mark-sweep over the thread's local heap (`thread_local HEAP`),
+  roots `rc > icnt`, threshold `allocs_since_sweep >= live/2 + 16384`, 256 units of work per step
+  on allocation. No global STW and no stack scanning.
+- `FLAG_SHARED` for deeply immutable sendable classes: atomic `rc`, not tracked in the
+  local heap (can be passed between tasks).
+- 74 e2e tests (ASan/LSan/TSan), including cycles, auto-sweep, string pool in a `print` loop.
 
-## Найденные слабости (мешают сложным задачам)
+## Found weaknesses (they get in the way of complex tasks)
 
-1. **O(n) удаление из heap**: `release_header` ищет слот `heap.slots.iter().position(...)`
-   и делает `swap_remove`; плюс `HashMap` insert/remove на каждый объект. При массовых
-   аллокациях/освобождениях — квадратичная деградация.
-2. **Коллекции не участвуют в графе циклов**: `Class_visit` обходит только поля
-   `LTy::Class`/`LTy::Opt(Class)`. Поля `Array`/`Set`/`Map` не трассируются, а элементы
-   коллекций удерживаются через `cune_retain`/`cune_release` без `icnt`.
-   Циклы `Class -> [Class] -> Class`, `Map<str, Class>`, `Set<Class>` не собираются
-   (или ломают `icnt`).
-3. **Sweep не вызывает `drop` и не разрывает рёбра**: в `heap_step_inner` фаза Reclaim
-   помечает недостижимые объекты `FLAG_FREED`, а финальная чистка просто возвращает память
-   в slab (`drop_fn` не вызывается, `icnt` детей не уменьшается). Следствия:
-   у цикла с `Array`/`Map`/`Set`-полем течёт буфер; у живого внешнего ребёнка остаётся
-   завышенный `icnt` → он никогда не освободится.
-4. **Неполный write-barrier**: `mark_push` вызывается только из `cune_link_field`.
-   `cune_retain` (локальные переменные, аргументы, временные) и сохранение в локальные
-   слоты во время активной Mark/Reclaim-фазы не помечают объект → возможен UAF в
-   точном чередовании sweep-шагов.
-5. **`Map` хранит значения сырыми байтами** (`cune_map_set_raw/get_raw`, `Vec<u8>`) без
-   retain/release: `Map<str, Class>`, `Map<str, [int]>`, вложенные `Map` могут
-   оставлять висячие указатели/течи при overwrite/remove/free.
-6. **`STR_POOL` не ограничен**: mark/reset только вокруг чистых `print(...)`-выражений;
-   все остальные временные строки (циклы, парсинг, конкатенация) живут до конца потока.
-7. **Завершение потока**: `cune_heap_shutdown` просто очищает `slab`/`descs` без
-   drop-освобождения живых объектов; при частых `spawn`/`join` возможны утечки
-   Rust-аллокаций (буферы коллекций и т.п.) до конца процесса.
-8. **Служебное**: `icnt` 30 бит → паника `icnt overflow` вместо насыщения;
-   slab-страницы не возвращаются ОС до завершения потока; большие объекты идут мимо slab.
+1. **O(n) removal from the heap**: `release_header` looks up the slot with `heap.slots.iter().position(...)`
+   and does `swap_remove`; plus a `HashMap` insert/remove for every object. With mass
+   allocations/frees this is quadratic degradation.
+2. **Collections do not participate in the cycle graph**: `Class_visit` walks only fields
+   of type `LTy::Class`/`LTy::Opt(Class)`. `Array`/`Set`/`Map` fields are not traced, and collection
+   elements are held via `cune_retain`/`cune_release` without `icnt`.
+   Cycles `Class -> [Class] -> Class`, `Map<str, Class>`, `Set<Class>` are not collected
+   (or break `icnt`).
+3. **Sweep does not call `drop` and does not break edges**: in `heap_step_inner`, the Reclaim
+   phase marks unreachable objects with `FLAG_FREED`, and the final cleanup simply returns memory
+   to the slab (`drop_fn` is not called, children's `icnt` is not decremented). Consequences:
+   for a cycle with an `Array`/`Map`/`Set` field the buffer leaks; for a live external child the
+   `icnt` stays too high → it will never be freed.
+4. **Incomplete write barrier**: `mark_push` is called only from `cune_link_field`.
+   `cune_retain` (local variables, arguments, temporaries) and storing into local
+   slots during an active Mark/Reclaim phase do not mark the object → a UAF is possible in the
+   exact interleaving of sweep steps.
+5. **`Map` stores values as raw bytes** (`cune_map_set_raw/get_raw`, `Vec<u8>`) without
+   retain/release: `Map<str, Class>`, `Map<str, [int]>`, nested `Map`s can leave
+   dangling pointers/leaks on overwrite/remove/free.
+6. **`STR_POOL` is unbounded**: mark/reset only around pure `print(...)` expressions;
+   all other temporary strings (loops, parsing, concatenation) live until the end of the thread.
+7. **Thread shutdown**: `cune_heap_shutdown` just clears `slab`/`descs` without
+   drop-freeing live objects; with frequent `spawn`/`join`, Rust allocations may leak
+   (collection buffers, etc.) until the end of the process.
+8. **Housekeeping:** `icnt` is 30 bits → `icnt overflow` panic instead of saturation;
+   slab pages are not returned to the OS until the thread finishes; large objects bypass the slab.
 
-## План работ (по приоритету)
+## Work plan (by priority)
 
-### 0. Верификация после субагента
-- Дождаться `Set<float>/<Class>`, прогнать `runtime build --release`, `compiler cargo test`,
-  `cune cargo test`, release-сборки, smoke на `examples/*.cn`.
-- Закоммитить состояние в git (базовая точка для улучшений памяти).
+### 0. Verification after the subagent
+- Wait for `Set<float>/<Class>`, run `runtime build --release`, `compiler cargo test`,
+  `cune cargo test`, release builds, smoke on `examples/*.cn`.
+- Commit the state to git (a baseline for the memory improvements).
 
-### 1. Стресс-тесты и замеры (до изменений)
-Добавить e2e ASan/LSan-тесты и замеры (время + пик RSS):
-- 10k/100k ацикличных `new`/scope-exit — линейность.
-- Цикл через поле `[Node]`, `Map<str, Node>`, `Set<Node>` → `gc.sweep()` → `gc.live()==0`, LSan.
-- Недостижимый цикл с `Array`/`Map`-полем + живой внешний ребёнок: LSan, отсутствие
-  зависшего `icnt`.
-- `let x = root.child` во время активного sweep (много аллокаций в цикле) под ASan.
-- `Map<str, Class>`: set/overwrite/get/remove, освобождение объектов, LSan.
-- Цикл конкатенации строк вне `print` (проверка роста памяти; пока зафиксировать факт).
-- `spawn`-поток создаёт объекты/коллекции и завершается; повторять N раз; TSan/ASan.
+### 1. Stress tests and measurements (before changes)
+Add e2e ASan/LSan tests and measurements (time + peak RSS):
+- 10k/100k acyclic `new`/scope-exit — linearity.
+- A cycle through a `[Node]`, `Map<str, Node>`, `Set<Node>` field → `gc.sweep()` → `gc.live()==0`, LSan.
+- An unreachable cycle with an `Array`/`Map` field + a live external child: LSan, no stuck `icnt`.
+- `let x = root.child` during an active sweep (many allocations in a loop) under ASan.
+- `Map<str, Class>`: set/overwrite/get/remove, freeing objects, LSan.
+- A loop concatenating strings outside `print` (check memory growth; for now just record the fact).
+- A `spawn` thread creates objects/collections and finishes; repeat N times; TSan/ASan.
 
-### 2. Исправления
-1. **O(1) удаление из heap**: `HashMap<usize, usize>` ptr→индекс слота + back-index
-   в слоте (или отдельный `slots` без линейного поиска).
-2. **Интеграция коллекций в граф владения**:
-   - Вариант A (целевой): сделать `CuneArr`/`CuneMap`/`CuneSet` объектами heap с
-     дескрипторами `visit`/`drop` и `icnt`-рёбрами; `cune_link/unlink` для элементов
-     коллекций; тогда циклы через коллекции собираются штатно.
-   - Вариант B (быстрый): как минимум трассировать поля-коллекции в `Class_visit`,
-     добавить `icnt`-учёт для class-элементов коллекций, освобождать буферы в sweep.
-     Выбрать после стресс-тестов, не ломая существующие тесты коллекций.
-3. **Корректная финализация sweep**: для недостижимых объектов вызывать `drop`/unlink
-   (с защитой от повторного освобождения и рекурсии), уменьшать `icnt` детей; только
-   потом возвращать память в slab.
-4. **Барьер на `cune_retain`/локальные корни** во время активной фазы: помечать серым
-   (или SATB-подход) — закрыть окно UAF.
-5. **Владение значениями `Map`**: типизированный retain/release при set/get/remove/free
-   (флаг «значение содержит указатель»/дескриптор типа) либо временный явный запрет
-   не-скалярных значений в sema с понятной ошибкой.
-6. **Память строк**: scope/loop mark-reset для заведомо не убегающих временных строк,
-   либо RC-строки; цель — плоская память в циклах парсинга/конкатенации.
-7. **Shutdown потока с drop** живых объектов (или явная очистка) и счётчики статистики
-   (`gc.live`, при необходимости `gc.stats`).
-8. **`icnt` overflow**: насыщение + помечение «вечный корень» вместо паники.
+### 2. Fixes
+1. **O(1) removal from the heap**: `HashMap<usize, usize>` ptr→slot index + a back-index
+   in the slot (or a separate `slots` without linear search).
+2. **Integrate collections into the ownership graph**:
+   - Option A (target): make `CuneArr`/`CuneMap`/`CuneSet` heap objects with
+     `visit`/`drop` descriptors and `icnt` edges; `cune_link/unlink` for collection elements;
+     then cycles through collections are collected normally.
+   - Option B (quick): at minimum trace collection fields in `Class_visit`,
+     add `icnt` accounting for class elements of collections, and free buffers during sweep.
+     Choose after the stress tests, without breaking the existing collection tests.
+3. **Correct sweep finalization**: for unreachable objects call `drop`/unlink
+   (with protection against double free and recursion), decrement children's `icnt`; only
+   then return the memory to the slab.
+4. **Barrier on `cune_retain`/local roots** during the active phase: mark them gray
+   (or a SATB approach) — close the UAF window.
+5. **Value ownership in `Map`**: typed retain/release on set/get/remove/free
+   (a "value contains a pointer" flag / type descriptor), or temporarily an explicit ban in sema on
+   non-scalar values with a clear error.
+6. **String memory**: scope/loop mark-reset for temporary strings known not to escape,
+   or RC strings; the goal is flat memory in parsing/concatenation loops.
+7. **Thread shutdown with `drop`** of live objects (or explicit cleanup) and statistics counters
+   (`gc.live`, `gc.stats` if needed).
+8. **`icnt` overflow**: saturation + marking as a "permanent root" instead of a panic.
 
-### 3. Проверка результата
-- Все старые + новые тесты под ASan/LSan, TSan для каналов/потоков.
-- Прогон бенчмарков до/после (время, пик RSS), примеры `examples/*.cn`.
-- Обновить `README.md`/`NOTES.md` реальными числами и честным списком оставшихся
-  ограничений; коммиты в git по этапам.
+### 3. Checking the result
+- All old + new tests under ASan/LSan, TSan for channels/threads.
+- Benchmarks before/after (time, peak RSS), examples `examples/*.cn`.
+- Update `README.md`/`NOTES.md` with real numbers and an honest list of the remaining
+  limitations; commits to git in stages.

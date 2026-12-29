@@ -1,31 +1,31 @@
-# Язык cune — справочник
+# The cune language — reference
 
-> Статус: v1-прототип (2026-12-28). Компилятор `cunec` (Rust + LLVM 21), рантайм `libcune_rt.a` (Rust).
-> Этот документ описывает **реализованное** подмножество, а не задумку. Ограничения перечислены в конце.
+> Status: v1 prototype (2026-12-28). Compiler `cunec` (Rust + LLVM 21), runtime `libcune_rt.a` (Rust).
+> This document describes the **implemented** subset, not a wish list. Limitations are listed at the end.
 
-## 1. Запуск
+## 1. Running
 
 ```bash
-cd runtime  && cargo build --release     # один раз: libcune_rt.a
+cd runtime  && cargo build --release     # once: libcune_rt.a
 cd compiler && cargo build --release     # cunec
 ./target/release/cunec run ../examples/hello.cn
 ```
 
-Удобнее через проектную утилиту `cune` (аналог cargo):
+More convenient via the `cune` project tool (similar to cargo):
 
 ```bash
 cune new hello && cd hello && cune run
-cune doc            # полный мануал по командам и cune.toml
+cune doc            # full manual on commands and cune.toml
 ```
 
-`cune` должен быть в `PATH` (например, `~/.local/bin/cune`).
+`cune` must be in `PATH` (for example, `~/.local/bin/cune`).
 
-## 2. Структура программы
+## 2. Program structure
 
-- Файл `.cn` состоит из `import core.x;`, объявлений (`const`, `fun`, `class`, `enum`, `trait`, `impl`) и `fun main()`.
-- Точка входа: `fun main()` (exit code 0) или `fun main() -> !` для ошибок.
-- Комментарии: `// строка` и `/* блок */`.
-- `;` обязательна после обычных инструкций (`let`, `var`, выражение, `return`, `const` и т.п.). После блочных выражений (`if`, `switch`, `or { ... }`, `or err { ... }`) `;` можно опустить.
+- A `.cn` file consists of `import core.x;`, declarations (`const`, `fun`, `class`, `enum`, `trait`, `impl`) and `fun main()`.
+- Entry point: `fun main()` (exit code 0) or `fun main() -> !` for errors.
+- Comments: `// line` and `/* block */`.
+- `;` is required after ordinary statements (`let`, `var`, expression, `return`, `const`, etc.). After block expressions (`if`, `switch`, `or { ... }`, `or err { ... }`), `;` may be omitted.
 
 ```cune
 import core.fs;
@@ -35,44 +35,44 @@ fun main() {
 }
 ```
 
-## 3. Типы
+## 3. Types
 
-| Тип | Запись | Пример |
+| Type | Notation | Example |
 | :-- | :-- | :-- |
-| Целые | `int` (i64) | `42`, `-7` |
-| Дробные | `float` (f64) | `3.5` |
-| Логический | `bool` | `true`, `false` |
-| Строка | `str` | `"text"` |
-| Путь | `Path` | `Path("file.txt")` |
-| Массив | `[T]` | `[1, 2, 3]`, `[]` |
-| Множество | `{T}` | `{1, 2}`, `{}` |
-| Словарь | `Map<K, V>` или `[K: V]` | `["a": 1]`, `[:]` |
-| Опциональное | `T?` | `int?`, `Node?`, `null` |
-| Ошибочное | `T!` | `int!`, `!` (unit-ошибка) |
-| Класс | имя класса | `Task` |
-| Trait | имя trait | `Describable` |
-| Enum | имя enum | `Status` |
-| Канал | `Channel<T>` | `Channel<int>` |
-| Файл | `File` | `core.fs` |
+| Integer | `int` (i64) | `42`, `-7` |
+| Fractional | `float` (f64) | `3.5` |
+| Boolean | `bool` | `true`, `false` |
+| String | `str` | `"text"` |
+| Path | `Path` | `Path("file.txt")` |
+| Array | `[T]` | `[1, 2, 3]`, `[]` |
+| Set | `{T}` | `{1, 2}`, `{}` |
+| Map | `Map<K, V>` or `[K: V]` | `["a": 1]`, `[:]` |
+| Optional | `T?` | `int?`, `Node?`, `null` |
+| Fallible | `T!` | `int!`, `!` (unit error) |
+| Class | class name | `Task` |
+| Trait | trait name | `Describable` |
+| Enum | enum name | `Status` |
+| Channel | `Channel<T>` | `Channel<int>` |
+| File | `File` | `core.fs` |
 
-Ключи `Map` — `int` или `str`; значения — value-типы (`int`, `float`, `bool`, `str`, `enum`, `Path`) и классы (`Class`).
-Классы внутри `[Class]`, `{Class}` и `Map<K, Class>` участвуют в графе циклов и собираются автоматически.
+`Map` keys are `int` or `str`; values are value types (`int`, `float`, `bool`, `str`, `enum`, `Path`) and classes (`Class`).
+Classes inside `[Class]`, `{Class}` and `Map<K, Class>` participate in the cycle graph and are collected automatically.
 
-## 4. Переменные и изменяемость
+## 4. Variables and mutability
 
 ```cune
-let name = "cune";      // неизменяемая
-var count = 0;          // изменяемая
+let name = "cune";      // immutable
+var count = 0;          // mutable
 count += 1;
 count *= 3;
 count /= 2;
 count %= 5;
 ```
 
-`let`-переменная класса всё равно позволяет мутировать объект через поля (`var`-поля), но не переприсвоить саму ссылку.
-Массивы, `Set` и `Map` — ссылочные коллекции: изменять их элементы и вызывать мутирующие методы можно и через `let`-переменную или обычный параметр функции; `var` нужен только для переприсваивания самой переменной.
+A `let` variable of a class type still allows mutating the object through fields (`var` fields), but not reassigning the reference itself.
+Arrays, `Set` and `Map` are reference collections: their elements can be modified and mutating methods called through a `let` variable or an ordinary function parameter; `var` is only needed to reassign the variable itself.
 
-### Константы
+### Constants
 
 ```cune
 const LIMIT = 10;
@@ -84,35 +84,35 @@ fun main() {
 }
 ```
 
-`const` объявляется на верхнем уровне, вычисляется во время компиляции (LLVM сворачивает выражение) и не создаёт накладных расходов в рантайме. Константа может ссылаться на литералы и ранее объявленные константы; `pub const` доступна при импорте модуля. Тип можно указать явно (`const X: int = 1;`).
+`const` is declared at the top level, evaluated at compile time (LLVM folds the expression) and has no runtime overhead. A constant may refer to literals and previously declared constants; `pub const` is available when a module is imported. The type may be given explicitly (`const X: int = 1;`).
 
-## 5. Операторы
+## 5. Operators
 
-Арифметика `+ - * / %`, битовые `& | ^ << >> >>> ~` (для `int`, есть составные `&= |= ^= <<= >>= >>>=`), сравнение `== != < <= > >=`, логика `&& || !`, диапазоны `a..b` и `a..=b`.
-Цепочки сравнений допустимы: `0 < x <= 10`.
-`+` конкатенирует строки.
+Arithmetic `+ - * / %`, bitwise `& | ^ << >> >>> ~` (for `int`, with compound forms `&= |= ^= <<= >>= >>>=`), comparison `== != < <= > >=`, logic `&& || !`, ranges `a..b` and `a..=b`.
+Comparison chains are allowed: `0 < x <= 10`.
+`+` concatenates strings.
 
 ```cune
 let s = "a" + "b";
 let in_range = 0 < n <= 100;
 ```
 
-## 6. Строки и интерполяция
+## 6. Strings and interpolation
 
 ```cune
 let who = "world";
 print("hello, {who}!");        // hello, world!
-print("{who=}");              // who=world  (отладочная форма)
+print("{who=}");              // who=world  (debug form)
 ```
 
-Строковые методы: `.trim()`, `.strip()`, `.upper()`, `.lower()`, `.split(sep)`, `.replace(from, to)`,
+String methods: `.trim()`, `.strip()`, `.upper()`, `.lower()`, `.split(sep)`, `.replace(from, to)`,
 `.contains(sub)`, `.startsWith(p)`, `.endsWith(s)`, `.len()`, `.byteLen()`, `.byteAt(i)`, `.byteSlice(start, end)`, `.u64At(byteOffset)`, `.bytes() -> [int]`, `.isEmpty()`, `.find(sub) -> int?`, `.findFrom(sub, start) -> int?`,
 `.slice(start, end)`, `.repeat(n)`, `.reverse()`, `.chars() -> [str]`, `.lines() -> [str]`.
-У `float` есть `.toFixed(digits: int) -> str` — фиксированное число знаков после точки, например `(3.14159).toFixed(2)` → `"3.14"`.
-Индексация `s[i]`, `s[-1]` и срез `s[i..j]` работают по Unicode-символам (UTF-8 безопасно).
-Оператор `in` работает для `{T}`, `[T]`, `Map` (по ключам) и `str` (подстрока).
+`float` has `.toFixed(digits: int) -> str` — a fixed number of digits after the decimal point, for example `(3.14159).toFixed(2)` → `"3.14"`.
+Indexing `s[i]`, `s[-1]` and slicing `s[i..j]` work by Unicode characters (UTF-8 safe).
+The `in` operator works for `{T}`, `[T]`, `Map` (by keys) and `str` (substring).
 
-## 7. Управление потоком
+## 7. Control flow
 
 ```cune
 if x > 0 {
@@ -126,23 +126,23 @@ if x > 0 {
 for i in 0..10 { }        // 0..9
 for i in 0..=10 { }       // 0..=10
 for item in items { }
-for i, item in items { }  // индекс и элемент массива
-for k, v in map { }       // ключ и значение словаря
-while cond { }            // цикл с условием (алиас `for cond { }`)
-for true {               // «пока»: цикл с условием (`for !cond` = while !cond)
+for i, item in items { }  // index and element of the array
+for k, v in map { }       // key and value of the map
+while cond { }            // conditional loop (alias for `for cond { }`)
+for true {               // "while": conditional loop (`for !cond` = while !cond)
     break;
 }
 ```
 
-`if` работает и как выражение (обязателен `else`):
+`if` also works as an expression (`else` is required):
 
 ```cune
 let sign = if x > 0 { "pos" } else if x < 0 { "neg" } else { "zero" };
 ```
 
-`break` и `continue` работают из вложенных блоков (локальные значения освобождаются корректно).
+`break` and `continue` work from nested blocks (local values are released correctly).
 
-`switch` работает по `enum`, `int`, `str` и `bool`:
+`switch` works on `enum`, `int`, `str` and `bool`:
 
 ```cune
 let label = switch status {
@@ -158,9 +158,9 @@ let http = switch code {
 };
 ```
 
-## 8. Ошибки как значения
+## 8. Errors as values
 
-Функция с `T!` возвращает значение или ошибку. Обработка через `or`:
+A function with `T!` returns a value or an error. Handling via `or`:
 
 ```cune
 fun parse(n: int) -> int! {
@@ -168,54 +168,54 @@ fun parse(n: int) -> int! {
     return n;
 }
 
-let x = parse(3) or -1;            // значение по умолчанию
-let y = parse(-1) or err e {       // блок по ошибке
+let x = parse(3) or -1;            // default value
+let y = parse(-1) or err e {       // error block
     print(e.message);
     return;
 };
-parse(5) or fail;                 // пробросить ошибку дальше
-parse(5) or return;               // выйти из функции
+parse(5) or fail;                 // propagate the error further
+parse(5) or return;               // leave the function
 ```
 
-`fail "msg"` в `main() -> !` завершает программу с ненулевым кодом.
-Опциональное значение распаковывается так же: `opt or 0`, `opt or err e { ... }`, `opt or return`.
+`fail "msg"` in `main() -> !` terminates the program with a non-zero code.
+An optional value is unwrapped in the same way: `opt or 0`, `opt or err e { ... }`, `opt or return`.
 
-Оператор `?` пробрасывает ошибку (или `null` для `T?`) из текущей функции:
+The `?` operator propagates an error (or `null` for `T?`) out of the current function:
 
 ```cune
 fun parsePositive(text: str) -> int! {
-    let n = int(text)?;          // ошибка из int() уходит из parsePositive
+    let n = int(text)?;          // an error from int() leaves parsePositive
     if n <= 0 { fail "not positive"; }
     return n;
 }
 
 fun lookup(m: [str: int], k: str) -> int? {
-    let v = m.get(k)?;           // null уходит из lookup
+    let v = m.get(k)?;           // null leaves lookup
     return v * 2;
 }
 
 fun main() -> ! {
-    let n = parsePositive("42")?;   // в main() -> ! ошибка печатается и даёт код 1
+    let n = parsePositive("42")?;   // in main() -> ! the error is printed and gives exit code 1
     print(n);
 }
 ```
 
-`?` на `T!` требует, чтобы объемлющая функция возвращала `!` или `T!`; `?` на `T?` требует возврата `T?`.
-Оператор `or` имеет низкий приоритет: в сравнении результат нужно брать в скобки — `(m.get(k) or 0) == 1`, иначе `0` сравнение уйдёт в правую часть `or`.
+`?` on `T!` requires the enclosing function to return `!` or `T!`; `?` on `T?` requires a `T?` return type.
+The `or` operator has low precedence: in a comparison the result must be parenthesized — `(m.get(k) or 0) == 1`, otherwise the `0` comparison goes into the right-hand side of `or`.
 
-## 9. Функции
+## 9. Functions
 
 ```cune
 fun add(a: int, b: int) -> int {
     return a + b;
 }
 
-fun square(x: int) -> int => x * x;   // однострочная форма
+fun square(x: int) -> int => x * x;   // single-line form
 ```
 
-- Именованные аргументы при вызове: `new Config(appName = "x")` (см. классы).
-- `defer expr;` выполняет выражение при выходе из области.
-- Замыкания — значения первого класса. Тип функции пишется как `fun(int, int) -> int` (без `->` — возврат `unit`):
+- Named arguments at call sites: `new Config(appName = "x")` (see classes).
+- `defer expr;` evaluates the expression when leaving the scope.
+- Closures are first-class values. The function type is written as `fun(int, int) -> int` (without `->`, the return type is `unit`):
 
 ```cune
 fun apply(f: fun(int) -> int, x: int) -> int {
@@ -235,10 +235,10 @@ fun main() {
 }
 ```
 
-  - Захват внешних переменных — **по значению** на момент создания замыкания; присваивать захваченной переменной внутри нельзя (`cannot assign to captured variable`).
-  - Захваченные классы удерживаются через RC, массивы/Set/Map/каналы клонируются; `File` захватывать нельзя.
-  - Параметры вне инлайн-лямбд должны быть с явными типами. Инлайн-лямбды без типов работают в `.filter(x => ...)`, `.map(x => ...)`, `.forEach(x => ...)`, `.any(x => ...)`, `.all(x => ...)`, `.find(x => ...)`, `.count(x => ...)`, `.reduce(init, (acc, x) => ...)` и `.parMap(x => ...)`.
-  - `.parMap(x => ...)` выполняет отображение параллельно на пуле потоков ОС (результат детерминирован). Компилятор требует sendable-тип элементов, sendable-захваты и возвращаемый тип `int`, `float`, `bool`, `str` или `enum`.
+  - Outer variables are captured **by value** at the moment the closure is created; you cannot assign to a captured variable inside it (`cannot assign to captured variable`).
+  - Captured classes are retained via RC, arrays/Set/Map/channels are cloned; `File` cannot be captured.
+  - Parameters outside inline lambdas must have explicit types. Inline lambdas without types work in `.filter(x => ...)`, `.map(x => ...)`, `.forEach(x => ...)`, `.any(x => ...)`, `.all(x => ...)`, `.find(x => ...)`, `.count(x => ...)`, `.reduce(init, (acc, x) => ...)` and `.parMap(x => ...)`.
+  - `.parMap(x => ...)` performs the mapping in parallel on the OS thread pool (the result is deterministic). The compiler requires a sendable element type, sendable captures, and a return type of `int`, `float`, `bool`, `str` or `enum`.
 
 ## 10. Generics
 
@@ -248,9 +248,9 @@ fun show<T: Describe>(v: T) -> str {
 }
 ```
 
-Мономорфизация на этапе компиляции; trait bounds проверяются статически (неизвестный trait или класс без `impl`/`: Trait` — ошибка).
+Monomorphization at compile time; trait bounds are checked statically (an unknown trait or a class without `impl`/`: Trait` is an error).
 
-## 11. Классы
+## 11. Classes
 
 ```cune
 class Task(
@@ -277,13 +277,13 @@ fun main() {
 }
 ```
 
-- Поля в заголовке конструктора и в теле класса; `pub` открывает наружу, по умолчанию приватно.
-- `new Task(...)` создаёт объект; аргументы заголовка можно пропускать при наличии дефолтов.
-- `self` доступен в методах; `var fun` может мутировать объект.
-- Класс может реализовать trait: `class Dog(...) : Describable { ... }` или `impl Describable for Dog { ... }`.
-- `class`-объект нельзя передать между задачами, если он не глубоко иммутабелен.
+- Fields in the constructor header and in the class body; `pub` exposes them publicly, private by default.
+- `new Task(...)` creates an object; header arguments may be omitted when defaults are present.
+- `self` is available in methods; `var fun` can mutate the object.
+- A class can implement a trait: `class Dog(...) : Describable { ... }` or `impl Describable for Dog { ... }`.
+- A `class` object cannot be passed between tasks unless it is deeply immutable.
 
-## 12. Traits и enums
+## 12. Traits and enums
 
 ```cune
 pub trait Describe {
@@ -293,10 +293,10 @@ pub trait Describe {
 pub enum Status { Ready, Blocked, Done }
 ```
 
-Trait-значение (`Describe` как тип параметра/переменной) диспетчеризуется через fat pointer.
-Enum в `switch` сравнивается по вариантам `.Ready`.
+A trait value (`Describe` as a parameter/variable type) is dispatched via a fat pointer.
+An enum in `switch` is matched by variants `.Ready`.
 
-## 13. Коллекции
+## 13. Collections
 
 ```cune
 var xs = [1, 2, 3];
@@ -305,7 +305,7 @@ let n = xs.len();
 let head = xs[0];
 let tail = xs[1..];
 xs[0] = 10;
-let idx = xs.get(1) or -1;    // безопасный доступ: T?
+let idx = xs.get(1) or -1;    // safe access: T?
 
 var s: {int} = {1, 2};
 s.add(3);
@@ -321,15 +321,15 @@ for k in m { print(k); }
 var d: [str: int] = ["a": 1, "b": 2];
 ```
 
-Методы массивов: `.len()`, `.isEmpty()`, `.append(x)`, `.pop() -> T?`, `.clear()`, `.first() -> T?`, `.last() -> T?`, `.u64At(byteOffset)` (LE u64 из массива байт `[int]`), `.sortPairs(vals)` (параллельная сортировка двух `[int]` по `(key, val)` как беззнаковые), `.reserve(n)`, `.appendU64(v)` (дописывает 8 LE-байт в `[int]`),
+Array methods: `.len()`, `.isEmpty()`, `.append(x)`, `.pop() -> T?`, `.clear()`, `.first() -> T?`, `.last() -> T?`, `.u64At(byteOffset)` (LE u64 from a byte array `[int]`), `.sortPairs(vals)` (parallel sort of two `[int]` arrays by `(key, val)` as unsigned values), `.reserve(n)`, `.appendU64(v)` (appends 8 LE bytes to `[int]`),
 `.get(i) -> T?`, `.contains(x)`, `.indexOf(x) -> int?`, `.swap(i, j)`, `.reverse()`, `.reversed()`, `.sort()`, `.sorted()`,
-`.join(sep)` (для `[str]`, `[int]`, `[float]`, `[bool]`), `.filter`, `.map`, `.forEach`, `.any`, `.all`, `.find`, `.count`, `.reduce`, `.parMap`.
-Методы `Set`: `.add(x)`, `.remove(x)`, `.contains(x)`, `.len()`, `.isEmpty()`, `.clear()`, `.union(other)`, `.intersect(other)`, `.diff(other)`.
-Методы `Map`: `.set(k, v)`, `.get(k) -> V?`, `.has(k)`, `.remove(k)`, `.len()`, `.isEmpty()`, `.clear()`, `.keys()`, `.values()`.
+`.join(sep)` (for `[str]`, `[int]`, `[float]`, `[bool]`), `.filter`, `.map`, `.forEach`, `.any`, `.all`, `.find`, `.count`, `.reduce`, `.parMap`.
+`Set` methods: `.add(x)`, `.remove(x)`, `.contains(x)`, `.len()`, `.isEmpty()`, `.clear()`, `.union(other)`, `.intersect(other)`, `.diff(other)`.
+`Map` methods: `.set(k, v)`, `.get(k) -> V?`, `.has(k)`, `.remove(k)`, `.len()`, `.isEmpty()`, `.clear()`, `.keys()`, `.values()`.
 
-Массивы, Set и Map — ссылочные (без CoW): алиас видит мутации. Мутация коллекции во время `for` по ней аварийно завершает программу.
+Arrays, Set and Map are reference types (no CoW): an alias sees mutations. Mutating a collection during a `for` loop over it aborts the program.
 
-## 14. Задачи и каналы
+## 14. Tasks and channels
 
 ```cune
 fun worker(ch: Channel<int>) {
@@ -348,45 +348,45 @@ fun main() {
 }
 ```
 
-Сообщения должны быть sendable (значения, enum, глубоко иммутабельные классы); мутабельный `class` через канал передать нельзя.
-- `Channel.new()` создаёт неограниченный канал, `Channel.new(cap)` (например `Channel.new(256)`) — канал с ограниченной ёмкостью: `send` блокируется, пока очередь заполнена.
+Messages must be sendable (values, enums, deeply immutable classes); a mutable `class` cannot be passed through a channel.
+- `Channel.new()` creates an unbounded channel, `Channel.new(cap)` (for example `Channel.new(256)`) creates a bounded-capacity channel: `send` blocks while the queue is full.
 
-## 15. Встроенное и модули
+## 15. Built-ins and modules
 
-- `print(x)`, `eprint(x)`, `assert(cond)` / `assert(cond, msg)`, `format(template, ...)`, `sys.args() -> [str]`, `sys.env(key) -> str?`, `sys.exit(code)`. `print`/`eprint` принимают `int`, `float`, `bool`, `str`, `Path`, `enum`, `class`, `[T]`, `fun`; для `T?`/`T!` сначала нужно распаковать значение (`or`, `?`, `if let`) — иначе ошибка компиляции.
+- `print(x)`, `eprint(x)`, `assert(cond)` / `assert(cond, msg)`, `format(template, ...)`, `sys.args() -> [str]`, `sys.env(key) -> str?`, `sys.exit(code)`. `print`/`eprint` accept `int`, `float`, `bool`, `str`, `Path`, `enum`, `class`, `[T]`, `fun`; for `T?`/`T!` the value must first be unwrapped (`or`, `?`, `if let`) — otherwise it is a compile error.
 - `math`: `math.abs`, `math.min`, `math.max`, `math.clamp`, `math.sqrt`, `math.pow`, `math.floor`, `math.ceil`, `math.round`, `math.sin`, `math.cos`, `math.tan`, `math.log`, `math.pi()`.
-- Python-подобные преобразования:
-  - `int(text) -> int!` — разбор строки (ошибка на нечисле); алиас `parseInt(text)`.
-  - `int(n)` для `int` — как есть; `int(f)` для `float` — отбрасывание дробной части (к нулю).
-  - `float(text) -> float!` — разбор строки; алиас `parseFloat(text)`. `float(4)` → `4.0`.
-  - `str(x)` — в строку для `int`, `float`, `bool`, `str`, `enum`, `class`, `[T]`.
-- `import core.fs;` / `core.io;` / `core.json;` / `core.toml;` / `core.csv;` / `core.sys;` / `core.math;` / `core.time;` / `core.rand;` / `core.path;` (неизвестный `core.*` отклоняется при компиляции).
-- `fs`: `read`, `readBytes` (`[int]!`, байты 0..255), `readRaw` (`str!`, сырые байты для `byteLen`/`byteAt`/`u64At`), `write`, `writeBytes(path, bytes: [int])`, `writeInts(path, values: [int])` (8 LE-байт на элемент), `append`, `exists`, `isDir`, `isFile`, `size`, `listDir`, `mkdir`, `copy`, `rename`, `remove`, `removeAll` (принимают `str` или `Path`).
-- `io`: `readLine() -> str?`, `readAll() -> str!`, `readBytes() -> [int]!` (все байты stdin, 0..255), `write(s)`, `writeln(s)`, `ewrite(s)`, `writeBytes(bytes: [int])` (побайтовая запись в stdout без пути `/dev/stdout`), `flush()`.
+- Python-like conversions:
+  - `int(text) -> int!` — parse a string (error on non-numbers); alias `parseInt(text)`.
+  - `int(n)` for `int` — as is; `int(f)` for `float` — truncate the fractional part (toward zero).
+  - `float(text) -> float!` — parse a string; alias `parseFloat(text)`. `float(4)` → `4.0`.
+  - `str(x)` — to a string for `int`, `float`, `bool`, `str`, `enum`, `class`, `[T]`.
+- `import core.fs;` / `core.io;` / `core.json;` / `core.toml;` / `core.csv;` / `core.sys;` / `core.math;` / `core.time;` / `core.rand;` / `core.path;` (an unknown `core.*` is rejected at compile time).
+- `fs`: `read`, `readBytes` (`[int]!`, bytes 0..255), `readRaw` (`str!`, raw bytes for `byteLen`/`byteAt`/`u64At`), `write`, `writeBytes(path, bytes: [int])`, `writeInts(path, values: [int])` (8 LE bytes per element), `append`, `exists`, `isDir`, `isFile`, `size`, `listDir`, `mkdir`, `copy`, `rename`, `remove`, `removeAll` (accept `str` or `Path`).
+- `io`: `readLine() -> str?`, `readAll() -> str!`, `readBytes() -> [int]!` (all bytes of stdin, 0..255), `write(s)`, `writeln(s)`, `ewrite(s)`, `writeBytes(bytes: [int])` (byte-by-byte write to stdout without the `/dev/stdout` path), `flush()`.
 - `sys`: `args() -> [str]`, `env(key) -> str?`, `home() -> str?`, `cwd() -> str!`, `chdir(p) -> !`, `platform() -> str`, `arch() -> str`, `pid() -> int`, `exec(cmd, args) -> int!`, `capture(cmd, args) -> str!`, `exit(code)`.
 - `math`: `abs`, `sign`, `min`, `max`, `clamp`, `sqrt`, `pow`, `floor`, `ceil`, `round`, `trunc`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `hypot`, `exp`, `log`, `log2`, `log10`, `pi()`, `e()`, `tau()`.
 - `time`: `nowMs() -> int`, `nowSecs() -> int`, `monotonicNs() -> int`, `sleepMs(ms: int)`.
 - `rand`: `seed(s: int)`, `int(lo: int, hi: int) -> int`, `float() -> float`, `bool() -> bool`.
 - `path`: `join(a, b)`, `dirname(p)`, `basename(p)`, `stem(p)`, `ext(p)`, `normalize(p)`, `isAbs(p) -> bool`, `abs(p) -> str!`.
-- `Path("...")` или `new Path("...")` для путей (`Path` — неизменяемое строковое значение; методы `.exists()`, `.readText() -> str!`, `.writeText(text) -> !`).
-- JSON/TOML/CSV: парсинг в классы и сериализация (`json.read<T>(text)`, `json.write(obj)` и т.п. — см. `examples/planner.cn`).
+- `Path("...")` or `new Path("...")` for paths (`Path` is an immutable string value; methods `.exists()`, `.readText() -> str!`, `.writeText(text) -> !`).
+- JSON/TOML/CSV: parsing into classes and serialization (`json.read<T>(text)`, `json.write(obj)` etc. — see `examples/planner.cn`).
 
-## 15a. Пакетный менеджер (`cune`)
+## 15a. Package manager (`cune`)
 
 ```bash
 cune new --lib mylib && cd mylib
-cune publish                         # в $CUNE_HOME/registry/mylib/0.1.0 (по умолчанию ~/.cune/registry)
+cune publish                         # to $CUNE_HOME/registry/mylib/0.1.0 (default ~/.cune/registry)
 
 cune new myapp && cd myapp
-cune add mylib@0.1.0                 # из локального реестра
-cune add mylib --path ../mylib       # локальная path-зависимость
-cune add other --git https://...     # git-зависимость (--rev / --tag / --branch)
-cune install                         # разрешить и обновить cune.lock
-cune list                            # список зависимостей и пакетов в реестре
+cune add mylib@0.1.0                 # from the local registry
+cune add mylib --path ../mylib       # local path dependency
+cune add other --git https://...     # git dependency (--rev / --tag / --branch)
+cune install                         # resolve and update cune.lock
+cune list                            # list dependencies and packages in the registry
 cune remove mylib
 ```
 
-В `cune.toml`:
+In `cune.toml`:
 
 ```toml
 [dependencies]
@@ -394,11 +394,11 @@ mylib = { path = "../mylib" }
 shared = "0.1.0"
 ```
 
-Импорт: `import mylib;` (точка входа `src/lib.cn` или `entry` из `cune.toml`) и `import mylib.sub;` (`src/sub.cn`). `cune.lock` фиксирует версии и контрольные суммы `fnv64:`.
+Import: `import mylib;` (entry point `src/lib.cn` or `entry` from `cune.toml`) and `import mylib.sub;` (`src/sub.cn`). `cune.lock` pins versions and `fnv64:` checksums.
 
-## 15b. Нативный FFI (`extern "lib"` и `core.ffi`)
+## 15b. Native FFI (`extern "lib"` and `core.ffi`)
 
-Любая библиотека (SDL2, OpenBLAS, SQLite, libc и т.д.) подключается из **обычного `.cn`-пакета** через `dlopen`/`dlsym` (как Python `ctypes`), без правок компилятора или рантайма:
+Any library (SDL2, OpenBLAS, SQLite, libc, etc.) is connected from an **ordinary `.cn` package** via `dlopen`/`dlsym` (like Python `ctypes`), without modifying the compiler or runtime:
 
 ```cune
 import core.ffi;
@@ -412,42 +412,42 @@ extern "SDL2" {
 extern "c" fun c_strlen(s: str) -> usize as "strlen";
 ```
 
-Поддерживаемые C-типы в `extern`: `int`/`i64`/`u64`/`usize`, `i32`/`u32`, `i16`/`u16`, `i8`/`u8`, `ptr` (в `cune` — `int`), `float`/`f64`/`f32`, `bool`, `str`.
-В `core.ffi`: `alloc(n)`, `free(p)`, `readU8/I32/U32/I64(p, off)`, `writeU8/I32/U32/I64(p, off, v)`, `readF32/F64(p, off)`, `writeF32/F64(p, off, v)`, `readCStr(p)`, `writeF64Buf(p, xs)`, `readF64Buf(p, n)`, `writeU32Buf(p, xs)`, `sym(lib, name) -> int!`.
+Supported C types in `extern`: `int`/`i64`/`u64`/`usize`, `i32`/`u32`, `i16`/`u16`, `i8`/`u8`, `ptr` (in `cune` — `int`), `float`/`f64`/`f32`, `bool`, `str`.
+In `core.ffi`: `alloc(n)`, `free(p)`, `readU8/I32/U32/I64(p, off)`, `writeU8/I32/U32/I64(p, off, v)`, `readF32/F64(p, off)`, `writeF32/F64(p, off, v)`, `readCStr(p)`, `writeF64Buf(p, xs)`, `readF64Buf(p, n)`, `writeU32Buf(p, xs)`, `sym(lib, name) -> int!`.
 
-## 15c. Удобства и синтаксический сахар
+## 15c. Conveniences and syntactic sugar
 
-- **Литералы**: шестнадцатеричные `0xFF_00`, двоичные `0b1010_0101`, восьмеричные `0o755` (с разделителем `_`), минимальный `i64`: `-9223372036854775808` (голый `9223372036854775808` отклоняется).
-- **Конвейер `|>`**: `x |> f |> g(y)` разворачивается в `g(f(x), y)` (связывается теснее `or`, свободнее `||`). Одиночный `|` по-прежнему запрещён.
-- **Отрицательное вхождение `!in`**: `x !in arr`, `k !in map`, `"xy" !in s` разворачивается в `!(x in ...)`.
-- **`if let`**: распаковка опционала `T?`: `if let b = maybeBox(true) { ... } else if let b2 = other { ... } else { ... }`.
-- **Ошибочные функции и лямбды**: типы `fun(T) -> R!` и `fun(T) -> !`, а также лямбды `fun(x: int) -> int! { ... }` и `fun(x: int) -> ! { ... }`. Внутри работают `fail` и `?`.
-- **Блоки `or { ... }` и `or err e { ... }`**: последнее выражение в блоке теперь возвращается как fallback-значение (в т.ч. `let x = f() or err e { print(e); -1 };`).
-- **Строки и математика**: `str.{padLeft(w, pad), padRight(w, pad), count(sub)}`, `math.{deg(rad), rad(deg)}`.
-- **`format(template, ...)`**: printf-подобное форматирование по строковому литералу: `%d` (int), `%s` (любое печатаемое значение), `%f` (float), `%.Nf` (float с N знаками, 0..=20), `%%` (процент). Шаблон должен быть строковым литералом; число и типы аргументов проверяются компилятором, в рантайме шаблон не парсится. Пример: `format("cpu=%.2f ms, n=%d, %%", x, n)`.
-- **Интерактивный REPL**: `cune repl` (поддерживает многострочный ввод, `:help`, `:list`, `:ir`, `:reset`, `:quit`, а также зависимости текущего `cune.toml`).
-- **Перегрузка операторов**: на классах можно определять `__add__`, `__sub__`, `__mul__`, `__div__`, `__mod__`, `__neg__`, `__eq__` (`!=` отрицается автоматически).
-- **`or retry N`**: контекстный повтор падающего выражения `let x = flaky() or retry 3;` (до `N` дополнительных попыток; если все неудачны — ошибка уходит дальше).
-- **`arena { ... }`**: блок с O(1)-сбросом временных строк `STR_POOL` на нормальном выходе (удобно для кадров игр, парсеров и циклов).
-- **Устранение bounds-check**: в циклах `for i in 0..xs.len()` без мутации `xs` и переприсваивания `i` компилятор автоматически убирает проверки границ для `xs[i]`. Для циклов `for i in start..end` также поддерживаются индексы `xs[i - k]` (константа `k >= 0`): перед циклом один раз проверяется `start >= k && end <= xs.len()`, после чего проверки границ и загрузки указателя данных для `xs` выносятся из горячего цикла.
+- **Literals**: hexadecimal `0xFF_00`, binary `0b1010_0101`, octal `0o755` (with the `_` separator), the minimum `i64`: `-9223372036854775808` (a bare `9223372036854775808` is rejected).
+- **Pipeline `|>`**: `x |> f |> g(y)` expands to `g(f(x), y)` (binds tighter than `or`, looser than `||`). A single `|` is still forbidden.
+- **Negative membership `!in`**: `x !in arr`, `k !in map`, `"xy" !in s` expands to `!(x in ...)`.
+- **`if let`**: unwrapping an optional `T?`: `if let b = maybeBox(true) { ... } else if let b2 = other { ... } else { ... }`.
+- **Fallible functions and lambdas**: types `fun(T) -> R!` and `fun(T) -> !`, as well as lambdas `fun(x: int) -> int! { ... }` and `fun(x: int) -> ! { ... }`. `fail` and `?` work inside them.
+- **Blocks `or { ... }` and `or err e { ... }`**: the last expression in the block is now returned as the fallback value (including `let x = f() or err e { print(e); -1 };`).
+- **Strings and math**: `str.{padLeft(w, pad), padRight(w, pad), count(sub)}`, `math.{deg(rad), rad(deg)}`.
+- **`format(template, ...)`**: printf-like formatting from a string literal: `%d` (int), `%s` (any printable value), `%f` (float), `%.Nf` (float with N digits, 0..=20), `%%` (percent). The template must be a string literal; the number and types of arguments are checked by the compiler, and the template is not parsed at runtime. Example: `format("cpu=%.2f ms, n=%d, %%", x, n)`.
+- **Interactive REPL**: `cune repl` (supports multi-line input, `:help`, `:list`, `:ir`, `:reset`, `:quit`, as well as the dependencies of the current `cune.toml`).
+- **Operator overloading**: classes can define `__add__`, `__sub__`, `__mul__`, `__div__`, `__mod__`, `__neg__`, `__eq__` (`!=` is negated automatically).
+- **`or retry N`**: contextual retry of a failing expression `let x = flaky() or retry 3;` (up to `N` additional attempts; if all fail, the error propagates further).
+- **`arena { ... }`**: a block with O(1) reset of temporary `STR_POOL` strings on normal exit (useful for game frames, parsers and loops).
+- **Bounds-check elimination**: in loops `for i in 0..xs.len()` without mutating `xs` and without reassigning `i`, the compiler automatically removes bounds checks for `xs[i]`. For loops `for i in start..end`, indices `xs[i - k]` (constant `k >= 0`) are also supported: before the loop, `start >= k && end <= xs.len()` is checked once, after which bounds checks and loading the data pointer for `xs` are hoisted out of the hot loop.
 
-### Чтение с клавиатуры
+### Reading from the keyboard
 
 ```cune
 import core.io;
 
 fun main() {
     for true {
-        let line = io.readLine() or break;   // str?; null = конец ввода (EOF)
+        let line = io.readLine() or break;   // str?; null = end of input (EOF)
         print("you said: {line}");
     }
 }
 ```
 
-`io.readLine()` читает одну строку из stdin (без завершающего `\n`), возвращает `str?`:
-`null` при EOF. Работает и с терминалом, и с пайпом: `echo hi | cune run`.
+`io.readLine()` reads one line from stdin (without the trailing `\n`) and returns `str?`:
+`null` at EOF. It works with both a terminal and a pipe: `echo hi | cune run`.
 
-Числа из ввода:
+Numbers from input:
 
 ```cune
 import core.io;
@@ -456,7 +456,7 @@ fun main() {
     var sum = 0;
     for true {
         let line = io.readLine() or break;
-        let n = int(line) or err e {        // int!: ошибка на нечисле
+        let n = int(line) or err e {        // int!: error on non-numbers
             print("skip '{line}': {e.message}");
             continue;
         };
@@ -466,29 +466,29 @@ fun main() {
 }
 ```
 
-## 16. Память и сборщик (кратко)
+## 16. Memory and collector (briefly)
 
-Автоматическая: подсчёт ссылок (RC) + локальный инкрементальный сборщик циклов; классы живут в куче задачи, значения копируются, между задачами летают только значения. В коде нет `malloc/free`, `Rc`, лайфтаймов или `unsafe`.
+Automatic: reference counting (RC) + a local incremental cycle collector; classes live on the task heap, values are copied, and only values cross between tasks. There is no `malloc/free`, `Rc`, lifetimes or `unsafe` in the code.
 
-Как это устроено:
+How it works:
 
-- **Заголовок объекта** (24 байта): `rc`, `icnt_flags` (флаги + число входящих рёбер из полей/коллекций), `slot` (индекс в таблице GC-слотов) и `desc` (указатель на `CuneTypeDesc` с `visit`/`drop`/`is_sendable`/`needs_gc`/`obj_size`).
-- **Выборочное отслеживание циклов**: компилятор строит граф ссылок типов классов (поля `Class`, `Opt`, `Array`, `Set`, `Map`; `Trait`/`fun`/`Channel` считаются потенциально отслеживаемыми). Классы, которые не могут находиться на цикле или вести к такому классу, получают `needs_gc = false` и не попадают в таблицу сборщика (`FLAG_NO_GC`): они освобождаются сразу при `rc == 0 && icnt == 0`. Циклы и всё, что на них ведёт, отслеживаются как раньше.
-- **Сборка циклов**: инкрементальный mark-sweep по локальной куче задачи. Корни — объекты с `rc > icnt`, а также элементы коллекций, имеющих владельцев вне полей классов. Недостижимые объекты вызывают `drop` (освобождают коллекции и уменьшают `icnt`/`rc` детей) и возвращаются в slab. Глобальной остановки мира и сканирования стека нет.
-- **Коллекции**: массивы, `Set<Class>` и `Map<K, Class>` участвуют в графе владения (`icnt` для элементов, `obj_cols` для временных владельцев). Поля классов типа `Trait`/`Trait?` удерживаются/освобождаются как объекты; `Channel`-поля клонируются при записи и освобождаются в `drop`.
-- **Строки**: bump-арена на поток. Временные строки сбрасываются вокруг чистых `print`/`eprint`/`assert`/`io.*` и в циклах, где компилятор доказал, что строки не убегают (включая вызовы пользовательских функций со скалярными/строковыми аргументами и скалярным результатом). Кэш длин/ASCII строк инвалидируется сменой поколения за O(1). Разбор строк (`split` на 1-байтовом разделителе для строк до 64 КБ) использует SSE2-скан; `lines()` умеет разбивать файл на месте, без второй копии.
-- **Предел памяти для `fs.read` + `lines()`**: файл остаётся в арене целиком, а массив строк содержит указатели на него; для потоковой обработки больших файлов используйте `fs.forEachLine`, чтобы не держать весь файл в памяти.
+- **Object header** (24 bytes): `rc`, `icnt_flags` (flags + number of incoming edges from fields/collections), `slot` (index in the GC slot table) and `desc` (pointer to `CuneTypeDesc` with `visit`/`drop`/`is_sendable`/`needs_gc`/`obj_size`).
+- **Selective cycle tracking**: the compiler builds the reference graph of class types (fields of type `Class`, `Opt`, `Array`, `Set`, `Map`; `Trait`/`fun`/`Channel` are considered potentially tracked). Classes that cannot be part of a cycle or lead to such a class get `needs_gc = false` and are not put in the collector table (`FLAG_NO_GC`): they are freed immediately when `rc == 0 && icnt == 0`. Cycles and everything that leads to them are tracked as before.
+- **Cycle collection**: incremental mark-sweep over the local task heap. Roots are objects with `rc > icnt`, as well as elements of collections that have owners outside class fields. Unreachable objects invoke `drop` (releasing collections and decrementing children's `icnt`/`rc`) and are returned to the slab. There is no global stop-the-world or stack scanning.
+- **Collections**: arrays, `Set<Class>` and `Map<K, Class>` participate in the ownership graph (`icnt` for elements, `obj_cols` for temporary owners). Class fields of type `Trait`/`Trait?` are retained/released as objects; `Channel` fields are cloned on write and released in `drop`.
+- **Strings**: a bump arena per thread. Temporary strings are reset around pure `print`/`eprint`/`assert`/`io.*` and in loops where the compiler has proven that strings do not escape (including calls to user functions with scalar/string arguments and a scalar result). The string length/ASCII cache is invalidated by a generation change in O(1). String parsing (`split` on a 1-byte separator for strings up to 64 KB) uses an SSE2 scan; `lines()` can split a file in place, without a second copy.
+- **Memory limit for `fs.read` + `lines()`**: the whole file stays in the arena, and the array of strings holds pointers into it; for streaming large files, use `fs.forEachLine` so the whole file is not held in memory.
 
-## 17. Ограничения (честно)
+## 17. Limitations (honestly)
 
-- Нет async-планировщика; задача = поток ОС (параллельный `.parMap` реализован поверх потоков ОС с проверкой sendable-захватов).
-- Нет встроенного regex-движка, bigint и printf-форматирования (`printf("%.3f")`); для float есть `.toFixed(n)`, для строк — `.padLeft`/`.padRight`/интерполяция.
-- Нет `const` внутри функций — только top-level `const`; константа может ссылаться только на литералы и ранее объявленные константы.
-- `print`/`str` не форматируют `Optional`/`Fallible`/`Set`/`Map`/`Channel`/`File`; для них нужно распаковать/преобразовать значение.
-- `.bytes()` материализует каждый байт как `i64` (8 байт на байт входа) — для больших данных предпочтительны `byteLen`/`byteAt`/`byteSlice`/`u64At`/`readRaw`.
-- Замыкания захватывают переменные по значению (не по ссылке); захват `File` запрещён.
-- `Set` поддерживает `int`, `float`, `str`, `class`; `Map` не поддерживает вложенные коллекции, `trait`, `optional` и `fun` в значениях.
-- Временные строки вне чистых `print`/`eprint`/`assert`/`io.*` и циклов с доказанным не-убеганием живут до конца потока.
-- Поля классов типа `File` не имеют клонирования: передача локального `File` в поле класса не поддерживает разделение владения; используйте `defer f.close()` в том же scope.
-- `fs.read` + `.lines()` держит весь файл и массив указателей в памяти (для больших файлов используйте `fs.forEachLine`).
-- Нет наследования классов (композиция + traits), нет исключений (ошибки значениями).
+- No async scheduler; a task = an OS thread (parallel `.parMap` is implemented on top of OS threads with sendable-capture checks).
+- No built-in regex engine, bigint or printf formatting (`printf("%.3f")`); for floats there is `.toFixed(n)`, for strings — `.padLeft`/`.padRight`/interpolation.
+- No `const` inside functions — only top-level `const`; a constant can refer only to literals and previously declared constants.
+- `print`/`str` do not format `Optional`/`Fallible`/`Set`/`Map`/`Channel`/`File`; for these the value must be unwrapped/converted.
+- `.bytes()` materializes every byte as `i64` (8 bytes per input byte) — for large data prefer `byteLen`/`byteAt`/`byteSlice`/`u64At`/`readRaw`.
+- Closures capture variables by value (not by reference); capturing `File` is forbidden.
+- `Set` supports `int`, `float`, `str`, `class`; `Map` does not support nested collections, `trait`, `optional` or `fun` as values.
+- Temporary strings outside pure `print`/`eprint`/`assert`/`io.*` and loops with proven non-escape live until the end of the thread.
+- Class fields of type `File` have no cloning: passing a local `File` into a class field does not support ownership sharing; use `defer f.close()` in the same scope.
+- `fs.read` + `.lines()` keeps the whole file and the pointer array in memory (for large files use `fs.forEachLine`).
+- No class inheritance (composition + traits), no exceptions (errors as values).

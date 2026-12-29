@@ -1,129 +1,129 @@
-# Дизайн v2: память, многопоточность, ООП, простота
+# Design v2: memory, concurrency, OOP, simplicity
 
-> Статус: рабочий документ. Продолжает `memory_architecture_research.md`.
-> Всё, что помечено **[ПРОВЕРЕНО]**, реально собрано и прогнано; всё остальное — дизайн, не факт.
+> Status: working document. Continues `memory_architecture_research.md`.
+> Everything marked **[VERIFIED]** was actually built and run; everything else is design, not fact.
 
-## 0. Зафиксированные требования (из сессии b5ff8087)
+## 0. Fixed requirements (from session b5ff8087)
 
-- Компилируемый язык, без VM, без глобального трассирующего GC.
-- В коде **ноль слов про память**: нет `malloc/free`, `Box`, `Rc`, `weak`, лайфтаймов, регионов, `unsafe`-управления памятью.
-- Низкий расход памяти (цель ≈ 1× живых данных), паузы локальные, не STW.
-- Разработка ОС / bare-metal отрезана: **рантайм разрешён** (микро-рантайм, встроенный компилятором).
-- ООП нужно в «нормальном» виде (или нормальная замена).
-- Многопоточность.
-- Синтаксис временно Rust-подобный; потом переделаем.
-- Компилятор пишем на Rust.
-- Простота не только по правилу «no memory words», но и по другим признакам.
+- A compiled language, no VM, no global tracing GC.
+- **Zero words about memory** in the code: no `malloc/free`, `Box`, `Rc`, `weak`, lifetimes, regions, or `unsafe` memory management.
+- Low memory usage (target ≈ 1× live data), local pauses, not STW.
+- OS development / bare-metal is out of scope: **a runtime is allowed** (a micro-runtime embedded by the compiler).
+- OOP is needed in a "normal" form (or a normal replacement).
+- Multithreading.
+- Syntax is temporarily Rust-like; we will redo it later.
+- The compiler is written in Rust.
+- Simplicity is not only about the "no memory words" rule, but about other signs too.
 
-## 1. Одно правило языка
+## 1. One language rule
 
-> **Задача владеет объектами. Между задачами летают значения.**
+> **Tasks own objects. Values fly between tasks.**
 
-Три следствия, из которых выводится всё остальное:
+Three consequences from which everything else follows:
 
-1. **Внутри задачи** — обычное ООП: объекты со ссылками, циклы, наследование графа ссылок. Память автоматическая.
-2. **Граница задачи** пересекается только **значением**: скаляры, `struct`, `enum`, `String`, массивы неизменяемых значений. Изменяемый объект (`class`) не пересекает границу задачи никогда.
-3. **Неизменяемое** может разделяться между задачами без копии (атомарный счётчик), но это невидимая оптимизация: семантика всегда «значение».
+1. **Inside a task** — ordinary OOP: objects with references, cycles, inheritance of the reference graph. Memory is automatic.
+2. **Only a value** crosses a task boundary: scalars, `struct`, `enum`, `String`, arrays of immutable values. A mutable object (`class`) never crosses a task boundary.
+3. **Immutable** data can be shared between tasks without copying (atomic counter), but this is an invisible optimization: the semantics are always "value".
 
-Из этого: гонок данных нет **по конструкции**, а не по анализу; сборщик циклов никогда не бывает глобальным, потому что циклы не пересекают задачи.
+From this: data races do not exist **by construction**, not by analysis; the cycle collector is never global, because cycles do not cross tasks.
 
-## 2. Модель данных для программиста
+## 2. Data model for the programmer
 
-| Что | Семантика | Где живёт | Циклы |
+| What | Semantics | Where it lives | Cycles |
 | :--- | :--- | :--- | :--- |
-| `struct` | значение (логическая копия при присваивании) | стек/инлайн, при escape — куча | невозможны (ациклическая по построению)* |
-| `class` | ссылка/идентичность | куча задачи | разрешены |
-| `enum` | значение, тегированное объединение | как struct | невозможны |
-| `[T]`, `Map<K,V>` | значение (CoW-буфер) | инлайн/куча | как элемент — по типу `T` |
-| `String` | значение, неизменяемое | куча | невозможно |
-| `task` | изолированная куча + очередь сообщений | поток ОС (v1) | внутри задачи — да |
+| `struct` | value (logical copy on assignment) | stack/inline, heap on escape | impossible (acyclic by construction)* |
+| `class` | reference/identity | task heap | allowed |
+| `enum` | value, tagged union | like struct | impossible |
+| `[T]`, `Map<K,V>` | value (CoW buffer) | inline/heap | as the element — depends on type `T` |
+| `String` | value, immutable | heap | impossible |
+| `task` | isolated heap + message queue | OS thread (v1) | inside a task — yes |
 
-\* `struct` может содержать `class`-ссылку, тогда цикл `class → struct → class` возможен; цикличность считается по полному графу полей, а не по виду типа.
+\* A `struct` can contain a `class` reference; then a `class → struct → class` cycle is possible; cyclicity is determined by the full field graph, not by the kind of type.
 
-`a = b` для `struct` — логическая независимая копия (`b` потом меняется, `a` нет). Для `class` — тот же объект. Это ровно два правила, как в Swift/C#, и они явные (`struct`/`class` в объявлении).
+`a = b` for a `struct` is a logically independent copy (`b` later changes, `a` does not). For a `class` it is the same object. These are exactly two rules, as in Swift/C#, and they are explicit (`struct`/`class` in the declaration).
 
-## 3. Модель памяти внутри задачи
+## 3. Memory model inside a task
 
-Основа: `rc_icnt_v2` из предыдущего исследования, **[ПРОВЕРЕНО]** под ASan+UBSan с инвариантом `real_incoming == icnt`, `rc >= icnt`:
+Basis: `rc_icnt_v2` from the previous research, **[VERIFIED]** under ASan+UBSan with the invariant `real_incoming == icnt`, `rc >= icnt`:
 
-- 8-байтный заголовок: `u32 rc` + `u32 icnt_flags` (mark-бит, inuse-бит, 30 бит `icnt`).
-- Все ациклические типы: обычный RC, освобождение сразу при `rc == 0`.
-- Циклические типы (`class` из мутабельного SCC): отдельные 64КБ-слабы, `class_id` один раз на страницу.
-- Сбор циклов: локальный mark-sweep по корням `rc > icnt`, порог `allocs >= live/2 + 16384`.
-- Нет островов, нет барьера Дийкстры, нет сканирования стека, нет `weak`.
+- 8-byte header: `u32 rc` + `u32 icnt_flags` (mark bit, inuse bit, 30 bits of `icnt`).
+- All acyclic types: ordinary RC, freed immediately when `rc == 0`.
+- Cyclic types (`class` from a mutable SCC): separate 64KB slabs, `class_id` once per page.
+- Cycle collection: local mark-sweep over roots with `rc > icnt`, threshold `allocs >= live/2 + 16384`.
+- No islands, no Dijkstra barrier, no stack scanning, no `weak`.
 
-Дополнения v2 (дизайн, требуют проверки):
+v2 additions (design, need verification):
 
-- **Пул циклов приватен задаче.** Задачам запрещено делить мутабельные объекты → mark-sweep никогда не видит объект из чужой задачи → **глобального STW нет по построению**.
-- **Пауза ограничена локально:** sweep можно делать инкрементальным с бюджетом (например, 0.5 мс на шаг) внутри задачи, т.к. его никто не ждёт.
-- **Переполнение `icnt`** (30 бит): насыщение + перевод объекта в «медленный вечный корень» (или 64-битный заголовок для больших графов). Дизайн, не проверено.
-- **Смешанные рёбра** (цикл → ацикличный ребёнок, `Map`/`Set`/`struct` внутри цикла): трассировка генерируется компилятором по полям типа, поэтому покрывает все виды рёбер. **Это главная дыра предыдущего прототипа** — проверяю отдельным тестом.
+- **The cycle pool is private to a task.** Tasks are forbidden from sharing mutable objects → mark-sweep never sees an object from another task → **no global STW by construction**.
+- **The pause is locally bounded:** sweep can be incremental with a budget (for example, 0.5 ms per step) inside a task, since nobody else is waiting for it.
+- **`icnt` overflow** (30 bits): saturation + moving the object to a "slow permanent root" (or a 64-bit header for large graphs). Design, not verified.
+- **Mixed edges** (cycle → acyclic child, `Map`/`Set`/`struct` inside a cycle): tracing is generated by the compiler from the type's fields, so it covers all kinds of edges. **This is the main hole in the previous prototype** — I check it with a separate test.
 
-## 4. Модель многопоточности
+## 4. Concurrency model
 
-- **Структурированные задачи:** `task { ... }` порождает дочернюю задачу; родитель гарантированно дожидается детей на выходе из области (как `coroutineScope`, но без корутин).
-- **Каналы:** `channel<T>()`, `send(tx, v)`, `recv(rx)`; `T` обязан быть «значением» (sendable). Передача блокирующая при `recv`, очередь неблокирующая (позже: backpressure/select).
-- **`par for`:** параллельные независимые итерации над значениями, результаты собираются детерминированно.
-- **Запрещено:** делить мутабельный объект между задачами; ловить `class` в замыкании задачи; глобальные мутабельные переменные (их просто нет в языке).
-- **Планировщик:** v1 — одна задача = один поток ОС (просто, без скрытого планировщика). Позже можно пул потоков, не меняя семантику.
-- **Число потоков** не задаётся вручную (v1): `par for` сам решает по числу ядер. Ручной `spawn` — явный.
+- **Structured tasks:** `task { ... }` spawns a child task; the parent is guaranteed to wait for its children on leaving the scope (like `coroutineScope`, but without coroutines).
+- **Channels:** `channel<T>()`, `send(tx, v)`, `recv(rx)`; `T` must be a "value" (sendable). `recv` blocks, the queue is non-blocking (later: backpressure/select).
+- **`par for`:** parallel independent iterations over values, results are collected deterministically.
+- **Forbidden:** sharing a mutable object between tasks; capturing a `class` in a task closure; global mutable variables (they simply do not exist in the language).
+- **Scheduler:** v1 — one task = one OS thread (simple, no hidden scheduler). Later a thread pool can be added without changing semantics.
+- **Thread count** is not set manually (v1): `par for` decides based on the number of cores. Manual `spawn` is explicit.
 
-### Почему это не «ещё один Rust-borrow-checker»
-Программист не пишет `'a`, `&mut`, `Send`, `Sync`, `Arc`. Компилятор проверяет одно свойство: **тип сообщения не содержит мутабельных объектов**. Сообщение с `class` внутри — ошибка «нельзя отправить объект между задачами; отправьте значение или держите объект в одной задаче». Владелец объекта всегда один, это свойство кучи задачи, а не переменной.
+### Why this is not "another Rust borrow checker"
+The programmer does not write `'a`, `&mut`, `Send`, `Sync`, `Arc`. The compiler checks one property: **the message type does not contain mutable objects**. A message with a `class` inside is an error: "cannot send an object between tasks; send a value or keep the object in one task". The owner of an object is always single; that is a property of the task heap, not of a variable.
 
-## 5. Модель ООП
+## 5. OOP model
 
-- `class` + методы + инкапсуляция (поля приватные по умолчанию, `pub` наружу).
-- `trait` (интерфейс) для полиморфизма; методы trait могут иметь default-тела.
-- **Наследования классов нет** (решено). Переиспользование — композиция и `trait` с default-методами; гетерогенность — `enum` + `match`.
-  - Причина: меньше понятий (`extends`, `super`, `abstract`, `virtual`, `final`, порядок инициализации, хрупкая база), проще ментальная модель, память не меняется. Go/Rust/Swift живут так же. Inheritance можно добавить позже надмножеством; убрать из готового языка было бы ломающим.
-- **Диспетчеризация без ключевого слова `dyn`:**
-  - статический тип значения = `Trait` → динамическая (vtable через `class_id` страницы, 0 Б на объект);
-  - generic `T: Trait` → мономорфизация, статически;
-  - `struct` реализует traits статически; динамика — только у `class`.
-- `==` для `class` — идентичность (как в Java), для `struct`/`enum` — значение. Разыменование `null` невозможно: `T?` + обязательный `match`/`?`.
-- Ошибки — значениями (`T!` / `Result`), без исключений.
-- Методы `class` исполняются только в задаче-владельце; вызов из чужой задачи невозможен, потому что объект туда не попадает.
-- `may_cycle` для traits: ребро «trait-поле → любой реализующий class» входит в граф типов, SCC считается по нему консервативно.
+- `class` + methods + encapsulation (fields are private by default, `pub` exposes them).
+- `trait` (interface) for polymorphism; trait methods may have default bodies.
+- **No class inheritance** (decided). Reuse is via composition and `trait` with default methods; heterogeneity is via `enum` + `match`.
+  - Reason: fewer concepts (`extends`, `super`, `abstract`, `virtual`, `final`, initialization order, fragile base class), a simpler mental model, memory is unchanged. Go/Rust/Swift live the same way. Inheritance could be added later as a superset; removing it from a finished language would be breaking.
+- **Dispatch without the `dyn` keyword:**
+  - the static type of a value is `Trait` → dynamic dispatch (vtable via the page's `class_id`, 0 B per object);
+  - generic `T: Trait` → monomorphization, statically;
+  - a `struct` implements traits statically; dynamic dispatch is only for `class`.
+- `==` for `class` is identity (as in Java), for `struct`/`enum` it is value equality. Null dereference is impossible: `T?` + mandatory `match`/`?`.
+- Errors are values (`T!` / `Result`), without exceptions.
+- `class` methods execute only in the owning task; a call from another task is impossible, because the object never gets there.
+- `may_cycle` for traits: the edge "trait field → any implementing class" enters the type graph; the SCC is computed conservatively over it.
 
-## 6. Критерии простоты (числом, а не на вкус)
+## 6. Simplicity criteria (in numbers, not by taste)
 
-Гейт «простой язык» проверяем так (каждый пункт измерим):
+The "simple language" gate is checked like this (each item is measurable):
 
-1. **Ядро языка ≤ 12 понятий** (сейчас: module, fn, let/mut, struct, class, enum, trait, generic, match, task, channel, error).
-2. **Ноль обязательных аннотаций памяти** в пользовательском коде.
-3. **Один способ сделать X**: один `for`, один `if`, один способ мутации, один способ ошибок, один способ работы с потоками данных.
-4. **Ноль невидимых обрывов производительности** (performance cliffs) без диагностики: каждый скрытый механизм обязан уметь отчитываться (`--explain-memory`).
-5. **Одна ментальная модель:** объект живёт в задаче; значения копируются; копия элидируется, но не наблюдаема.
-6. **Ошибки локальны:** тип ошибки указывает на место, а не «где-то в графе из 6 проходов».
-7. **Канонический формат кода** (как `gofmt`), чтобы не спорить о стиле.
+1. **Language core ≤ 12 concepts** (currently: module, fn, let/mut, struct, class, enum, trait, generic, match, task, channel, error).
+2. **Zero mandatory memory annotations** in user code.
+3. **One way to do X**: one `for`, one `if`, one way to mutate, one way to handle errors, one way to work with data streams.
+4. **Zero invisible performance cliffs** without diagnostics: every hidden mechanism must be able to report on itself (`--explain-memory`).
+5. **One mental model:** an object lives in a task; values are copied; the copy is elided but not observable.
+6. **Errors are local:** the error type points to the place, not "somewhere in a graph of 6 passes".
+7. **Canonical code format** (like `gofmt`) so nobody argues about style.
 
-## 7. Открытые вопросы (вкус, решает cune)
+## 7. Open questions (taste, decided by cune)
 
-1. ~~Наследование классов~~ — решено: нет, traits + композиция (§5).
-2. `mut` на переменной или `inout`-параметры?
-3. `struct`/`class` — два ключевых слова или один вид объектов + `shared`?
-4. Синтаксис ошибок: `T!`, `Result<T,E>` или `?`-оператор?
+1. ~~Class inheritance~~ — decided: no, traits + composition (§5).
+2. `mut` on a variable or `inout` parameters?
+3. `struct`/`class` — two keywords or one kind of object + `shared`?
+4. Error syntax: `T!`, `Result<T,E>`, or the `?` operator?
 
-## 8. Сквозной пример (временный Rust-подобный синтаксис, ноль слов про память)
+## 8. End-to-end example (temporary Rust-like syntax, zero words about memory)
 
 ```rust
-// Виджеты: class живёт в UI-задаче, циклы разрешены (parent <-> children).
+// Widgets: class lives in the UI task, cycles are allowed (parent <-> children).
 class Window {
     title: String,
     buttons: [Button],
-    parent: Window?,          // цикл разрешён
+    parent: Window?,          // cycle allowed
     fn push(mut self, b: Button) { self.buttons.push(b) }
     fn render(self) -> Image { /* ... */ }
 }
 
 class Button {
     label: String,
-    window: Window?,          // обратная ссылка: цикл Window <-> Button
+    window: Window?,          // back-reference: cycle Window <-> Button
     on_click: fn(Event),
 }
 
-struct Click { x: f32, y: f32 }    // значение: через задачу летит копией
+struct Click { x: f32, y: f32 }    // value: crosses a task as a copy
 
 enum Msg {
     Click(Click),
@@ -136,7 +136,7 @@ fn main() -> i32! {
 
     let ui = task {
         let mut win = Window::new("App");
-        for msg in rx {              // блокирующее получение
+        for msg in rx {              // blocking receive
             match msg {
                 Msg::Click(c) => win.handle(c),
                 Msg::AddButton(label) => win.push(Button::new(label)),
@@ -146,19 +146,18 @@ fn main() -> i32! {
         win.render()
     };
 
-    tx.send(Msg::AddButton("+"))?;    // значение, не объект
+    tx.send(Msg::AddButton("+"))?;    // a value, not an object
     tx.send(Msg::Click(Click { x: 10.0, y: 4.0 }))?;
     tx.send(Msg::Close)?;
 
-    let image = ui.join()?;           // структурированное ожидание
+    let image = ui.join()?;           // structured waiting
     image.save("out.png")?;
     0
 }
 ```
 
-Что здесь показать важного:
-- `Window`/`Button` с взаимными ссылками живут в одной задаче → локальный сбор циклов.
-- Через канал летят только `Msg`/`Click`/`String` → гонок нет.
-- Нет `&`, `'a`, `Rc`, `weak`, `Box`, `Arc`, `Mutex`, `thread`, `unsafe`.
-- `?` работает и для ошибок задач (`join` возвращает `Image!`).
-
+What is important to show here:
+- `Window`/`Button` with mutual references live in one task → local cycle collection.
+- Only `Msg`/`Click`/`String` travel through the channel → no races.
+- No `&`, `'a`, `Rc`, `weak`, `Box`, `Arc`, `Mutex`, `thread`, `unsafe`.
+- `?` works for task errors too (`join` returns `Image!`).

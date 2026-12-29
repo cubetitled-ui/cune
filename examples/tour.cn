@@ -1,14 +1,14 @@
 // ============================================================================
-// cune — демка всех реализованных фич и синтаксиса.
+// cune — demo of all implemented features and syntax.
 //
-// Запуск:
+// Run:
 //   cd /home/cune/lang-research
 //   ./compiler/target/release/cunec run examples/tour.cn
 //   printf "10\n20\n30\n" | ./compiler/target/release/cunec run examples/tour.cn
 //
-// Что показывает: типы, переменные, операторы, строки, управление потоком,
-// функции, ошибки/опционалы, enum, traits, generics, классы, коллекции,
-// лямбды, каналы и задачи, преобразования типов, модули core.*, память.
+// Shows: types, variables, operators, strings, control flow,
+// functions, errors/optionals, enum, traits, generics, classes, collections,
+// lambdas, channels and tasks, type conversions, core.* modules, memory.
 // ============================================================================
 
 import core.fs;
@@ -30,9 +30,9 @@ pub trait Describe {
     fun describe() -> str;
 }
 
-// ---------------------------------------------------------------- класс + trait
-// Поля в заголовке конструктора: pub — наружу, без pub — приватное.
-// Дефолтные значения позволяют пропускать аргументы.
+// ---------------------------------------------------------------- class + trait
+// Fields in the constructor header: pub — public, without pub — private.
+// Default values allow omitting arguments.
 pub class Task(
     pub let title: str,
     pub var minutes: int,
@@ -44,12 +44,12 @@ pub class Task(
         return self.status == .Done;
     }
 
-    // trait-метод
+    // trait method
     pub fun describe() -> str {
         return "Task({self.title}, {self.minutes} min, {self.status})";
     }
 
-    // var fun может мутировать объект; int! = int или ошибка
+    // var fun can mutate the object; int! = int or error
     pub var fun spend(amount: int, limit: int) -> int! {
         if !(0 < amount <= limit) {
             fail "Invalid amount: {amount} (limit {limit})";
@@ -63,7 +63,7 @@ pub class Task(
     }
 }
 
-// ---------------------------------------------------------------- класс для JSON/TOML/CSV
+// ---------------------------------------------------------------- class for JSON/TOML/CSV
 class Config(
     pub let appName: str,
     pub let maxMinutes: int = 480,
@@ -76,7 +76,7 @@ class RawTask(
     pub let done: bool,
 );
 
-// ---------------------------------------------------------------- функции
+// ---------------------------------------------------------------- functions
 fun add(a: int, b: int) -> int {
     return a + b;
 }
@@ -96,7 +96,7 @@ fun parsePositive(text: str) -> int! {
     return n;
 }
 
-// `?` пробрасывает ошибку из parsePositive без ручного `or fail`
+// `?` propagates the error from parsePositive without a manual `or fail`
 fun parseTwice(text: str) -> int! {
     let n = parsePositive(text)?;
     return n * 2;
@@ -117,12 +117,12 @@ fun describeAny<T: Describe>(x: T) -> str {
     return "<{x.describe()}>";
 }
 
-// trait как тип = fat pointer / динамическая диспетчеризация
+// trait as a type = fat pointer / dynamic dispatch
 fun describeDyn(x: Describe) -> str {
     return "dyn:" + x.describe();
 }
 
-// ---------------------------------------------------------------- задача/канал
+// ---------------------------------------------------------------- task/channel
 fun worker(ch: Channel<int>) {
     var sum = 0;
     for true {
@@ -151,7 +151,7 @@ fun sortByTime(var items: [Task]) {
 fun main() -> ! {
     defer print("tour finished");
 
-    // ------------------------------------------------------------ переменные и типы
+    // ------------------------------------------------------------ variables and types
     let name: str = "cune";
     var count: int = 0;
     let pi: float = 3.5;
@@ -161,9 +161,9 @@ fun main() -> ! {
     count += 1;
     count = count * 2;
     print("hello, {name}!");
-    print("{count=} {pi=} {ok=} {p=}");   // {x=} — отладочная форма
+    print("{count=} {pi=} {ok=} {p=}");   // {x=} — debug form
 
-    // ------------------------------------------------------------ операторы
+    // ------------------------------------------------------------ operators
     print("arith: {7 + 3} {7 - 3} {7 * 3} {7 / 2} {7 % 3} sq={square(6)}");
     var acc = 6;
     acc *= 5;
@@ -182,7 +182,7 @@ fun main() -> ! {
     print("logic: {x > 0 && x < 10} {!(x == 0)}");
     print("concat: " + "a" + "b");
 
-    // ------------------------------------------------------------ строки
+    // ------------------------------------------------------------ strings
     let who = "world";
     print("hello, {who}!");
     print("{who=}");
@@ -229,10 +229,10 @@ fun main() -> ! {
     };
     print("switch: {label}");
 
-    // ------------------------------------------------------------ функции
+    // ------------------------------------------------------------ functions
     print("add={add(2, 3)}");
 
-    // ------------------------------------------------------------ опционалы и ошибки
+    // ------------------------------------------------------------ optionals and errors
     let opt = maybe(true) or 0;
     let missing = maybe(false) or -1;
     print("optional: {opt} {missing}");
@@ -245,15 +245,15 @@ fun main() -> ! {
     parsePositive("abc") or err e {
         print("caught: {e.message}");
     };
-    let ten = parsePositive("10") or fail "ten failed";   // проброс ошибки дальше
+    let ten = parsePositive("10") or fail "ten failed";   // propagate the error further
     print("ten={ten}");
-    let twice = parseTwice("4") or -1;                     // ? внутри parseTwice
+    let twice = parseTwice("4") or -1;                     // ? inside parseTwice
     print("parseTwice(4)={twice} twice(\"x\")={parseTwice("x") or -1}");
     parseTwice("-2") or err e {
         print("caught via ?: {e.message}");
     };
 
-    // ------------------------------------------------------------ классы, trait, generics
+    // ------------------------------------------------------------ classes, trait, generics
     var task = new Task(title = "ship compiler", minutes = 60);
     print("class: {task=}");
     print("isDone={task.isDone()}");
@@ -278,7 +278,7 @@ fun main() -> ! {
     sortByTime(var tasks);
     print("sorted={tasks.map(t => t.title).join(", ")}");
 
-    // ------------------------------------------------------------ массивы
+    // ------------------------------------------------------------ arrays
     var nums = [3, 1, 2];
     nums.append(5);
     nums[0] = 10;
@@ -295,7 +295,7 @@ fun main() -> ! {
     alias.append(99);
     print("alias sees mutation: nums.len={nums.len()} alias.len={alias.len()}");
 
-    // ------------------------------------------------------------ лямбды и замыкания
+    // ------------------------------------------------------------ lambdas and closures
     let isEven = (n: int) => n % 2 == 0;
     let evens = nums.filter(isEven);
     let doubled = evens.map(n => n * 2);
@@ -341,7 +341,7 @@ fun main() -> ! {
     let removed = scores.remove("parser");
     print("map removed={removed} has parser={scores.has("parser")}");
 
-    // ------------------------------------------------------------ задачи и каналы
+    // ------------------------------------------------------------ tasks and channels
     var ch: Channel<int> = Channel.new();
     let t = spawn(worker, ch);
     ch.send(10);
@@ -350,7 +350,7 @@ fun main() -> ! {
     ch.close();
     join(t);
 
-    // ------------------------------------------------------------ преобразования
+    // ------------------------------------------------------------ conversions
     let a = int("42") or 0;
     let b = float("2.5") or 0.0;
     let c = str(123);
@@ -374,7 +374,7 @@ fun main() -> ! {
     let rows = csv.read<RawTask>(csvData) or fail "invalid csv";
     print("csv rows={rows.len()} first={rows[0].title} second={rows[1].title}");
 
-    // ------------------------------------------------------------ файлы (core.fs)
+    // ------------------------------------------------------------ files (core.fs)
     p.writeText("alpha\nbeta\n") or fail "write failed";
     print("file exists={p.exists()} read={p.readText() or "" }");
     let f = openFile(p) or fail "open failed";
