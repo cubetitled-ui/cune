@@ -38,7 +38,7 @@ impl LlvmCodegen {
                         return LTy::UnitRes;
                     }
                     ("fs", "size") | ("sys", "exec") => return LTy::Res(Box::new(LTy::Int)),
-                    ("fs", "listDir") => return LTy::Res(Box::new(LTy::Array(Box::new(LTy::Str)))),
+                    ("fs", "listDir") | ("fs", "lines") => return LTy::Res(Box::new(LTy::Array(Box::new(LTy::Str)))),
                     ("sys", "env") | ("sys", "home") => return LTy::Opt(Box::new(LTy::Str)),
                     ("sys", "platform") | ("sys", "arch") => return LTy::Str,
                     ("sys", "pid") => return LTy::Int,
@@ -71,7 +71,7 @@ impl LlvmCodegen {
                     ("gc", "sweep") if self.allow_internal_builtins => return LTy::Void,
                     ("sys", "exit") => return LTy::Void,
                     ("fs", "exists") | ("fs", "isDir") | ("fs", "isFile") => return LTy::Bool,
-                    ("fs", "lines") | ("sys", "args") => return LTy::Array(Box::new(LTy::Str)),
+                    ("sys", "args") => return LTy::Array(Box::new(LTy::Str)),
                     ("io", "readLine") => return LTy::Opt(Box::new(LTy::Str)),
                     ("math", "abs") | ("math", "sign") => {
                         return args.first().map(|a| self.infer_lty(&a.value)).unwrap_or(LTy::Float);

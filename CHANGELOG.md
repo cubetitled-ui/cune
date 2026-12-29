@@ -1,0 +1,45 @@
+# Changelog
+
+All notable changes to cune are recorded here. Versions use
+`YY.N<letter> "<Seal>"`; see
+[Versioning](https://github.com/cubetitled-ui/cune/wiki/Versioning).
+
+## [Unreleased] — 26.1a "Uruk"
+
+### Added
+
+- Local `const` inside functions as an immutable local binding.
+- `print`, `eprint`, `format("%s")` and `str()` for printable `Optional` and
+  `Fallible` values (`null`, `ok: <value>`, `error: <message>`).
+- `print`/`str` for `Set` and `Map` values, with temporary collection cleanup.
+- `fs.readText`, `fs.writeText` and `fs.appendText` aliases.
+- `fs.lines(path) -> [str]!` (fallible line reader).
+- `did you mean` suggestions for misspelled `fs.*` and `path.*` functions.
+- `cunec --version`, `cunec --help`, and language edition in `cune --version`.
+- A separate GitHub Wiki source tree for the language reference, memory model,
+  benchmarks, versioning, releases and licensing.
+- `CHANGELOG.md`, `NOTICE`, `SECURITY.md`, `CODE_OF_CONDUCT.md` and GitHub
+  issue/pull-request templates.
+- `examples/ergonomics.cn` and `examples/README.md`.
+
+### Fixed
+
+- TSan annotations around shared-object reference-count release, removing the
+  intermittent data-race report in `e2e_channel_shared_immutable_class_tsan`.
+
+### Changed
+
+- Version format is now `YY.N<letter>` (for example `26.1a`): two-digit year,
+  base release `1`..`10`, and lowercase subrelease letter `a`..`z`. The optional
+  human name may change or stay the same. The language edition is a separate
+  field.
+- Documentation moved out of the repository `docs/` directory to the GitHub
+  Wiki; old historical research notes were removed from the repository.
+- Benchmark status labels use lowercase `ok`, `slower`, `not ok`, `no data`.
+- README is a short entry point with links to the wiki.
+
+## [0.1.0] - 2026-12-29
+
+Initial public prototype before the edition-calendar versioning scheme:
+`cunec` compiler, `libcune_rt.a` runtime and the `cune` project tool, MPL-2.0
+license and English documentation.

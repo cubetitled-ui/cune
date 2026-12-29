@@ -4,8 +4,8 @@ These rules are mandatory for both humans and AI agents. A violation is a proces
 
 ## 1. Documentation and facts first, then code
 - Before writing cune code or snippets, read
-  [`docs/CUNE_LANGUAGE.md`](docs/CUNE_LANGUAGE.md).
-- Before changing the compiler, read [`docs/codegen_map.md`](docs/codegen_map.md):
+  [Language Reference](https://github.com/cubetitled-ui/cune/wiki/Language-Reference).
+- Before changing the compiler, read [Codegen Map](https://github.com/cubetitled-ui/cune/wiki/Codegen-Map):
   `compiler/src/llvm_codegen/` is split into 10 submodules; search precisely with `rg -n`
   and read only the needed window of lines. Never guess function/AST variant names.
 - Treat unfamiliar files and changes as potential user work: do not delete or
@@ -16,11 +16,11 @@ These rules are mandatory for both humans and AI agents. A violation is a proces
 - If something was not checked, explicitly write "not checked" and what exactly.
 - Admit a failing test or benchmark immediately; do not hide it behind `|| true`,
   do not substitute the output and do not tune the input data.
-- Every claim in `README.md`, `docs/`, `cune --help` and `cune doc` must be
+- Every claim in `README.md`, the wiki, `cune --help` and `cune doc` must be
   verified against the real compiler/tool. If you find a discrepancy (for example: `Path("...")`
   or "`;` is optional") — fix the language or the documentation, do not leave a lie.
-- Add new features and discovered limitations to `docs/CUNE_LANGUAGE.md`
-  and `NOTES.md` right away; every documented feature needs an E2E test.
+- Add new features and discovered limitations to the wiki Language Reference
+  and `CHANGELOG.md` right away; every documented feature needs an E2E test.
 
 ## 3. Honesty of benchmarks and tasks
 - **It is forbidden to read or change task sources** in
@@ -43,14 +43,15 @@ These rules are mandatory for both humans and AI agents. A violation is a proces
 - Every fix is accompanied by a minimal test/E2E check in
   `compiler/tests/compiler_tests.rs` or `cune/tests/cli.rs`.
 - Before reporting, you must run:
-  - `CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path compiler/Cargo.toml --release -j 1`
+  - `CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path compiler/Cargo.toml --release -j 1 -- --test-threads=1`
   - `CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path cune/Cargo.toml --release -j 1`
 - When changing the runtime, codegen or semantics, additionally run
   `bench/honest_extra` and `polybench-honest` (sequentially, not in parallel with other
   measurements) and compare with previous numbers; a speed/memory regression must be
   explained or fixed.
-- If a test is flaky (the known `e2e_channel_shared_immutable_class_tsan`), this is
-  honestly stated in the report along with the rerun result.
+- If a test is flaky, this is honestly stated in the report along with the rerun
+  result. The TSan shared-object annotation fix should keep
+  `e2e_channel_shared_immutable_class_tsan` stable; if it reappears, do not hide it.
 
 ## 6. Optimizations and language simplicity
 - **cune is a lightweight language for programmers**: simple for the programmer and fast for

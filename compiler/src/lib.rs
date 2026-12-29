@@ -5,6 +5,66 @@ pub mod llvm_codegen;
 pub mod parser;
 pub mod sema;
 
+/// Version of the normative language specification implemented by this compiler.
+/// It changes only for breaking language or standard-library changes.
+pub const LANGUAGE_EDITION: u32 = 1;
+
+/// Canonical release code: `YY.N<letter>`, for example `26.1a`.
+/// The language edition is intentionally not part of this code.
+pub const RELEASE_CODE: &str = "26.1a";
+
+/// Optional human-readable name of the current release.
+/// It may change between releases or stay the same; it does not affect identity.
+pub const RELEASE_NAME: &str = "Uruk";
+
+/// Value of a lowercase release letter: `a=1`, `b=2`, ..., `z=26`.
+pub fn release_letter_number(ch: char) -> Option<u32> {
+    if !ch.is_ascii_lowercase() {
+        return None;
+    }
+    Some(ch as u32 - 'a' as u32 + 1)
+}
+
+/// Parse a release code into `(YY, N, letter)`.
+/// The code has the form `YY.N<letter>`, with `N` in `1..=10` and a lowercase letter.
+pub fn parse_release_code(code: &str) -> Option<(u32, u32, char)> {
+    let (year_s, rest) = code.split_once('.')?;
+    if year_s.len() != 2 || !year_s.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let letter_pos = rest.find(|c: char| c.is_ascii_alphabetic())?;
+    let (number_s, letter_s) = rest.split_at(letter_pos);
+    if number_s.is_empty() || !number_s.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let number: u32 = number_s.parse().ok()?;
+    if !(1..=10).contains(&number) {
+        return None;
+    }
+    let mut letters = letter_s.chars();
+    let letter = letters.next()?;
+    if letters.next().is_some() || !letter.is_ascii_lowercase() {
+        return None;
+    }
+    Some((year_s.parse().ok()?, number, letter))
+}
+
+/// Cargo-compatible numeric version derived from `RELEASE_CODE`:
+/// `26.1a` -> `26.1.1`, `26.1b` -> `26.1.2`, `26.10z` -> `26.10.26`.
+pub fn release_cargo_version(code: &str) -> Option<String> {
+    let (year, number, letter) = parse_release_code(code)?;
+    Some(format!("{year}.{number}.{}", release_letter_number(letter)?))
+}
+
+/// Human-facing release label, for example `26.1a "Uruk"` or just `26.1a`.
+pub fn release_label() -> String {
+    if RELEASE_NAME.is_empty() {
+        RELEASE_CODE.to_string()
+    } else {
+        format!("{} \"{}\"", RELEASE_CODE, RELEASE_NAME)
+    }
+}
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};

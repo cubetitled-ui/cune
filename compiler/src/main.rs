@@ -4,6 +4,18 @@ use std::process::Command;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().skip(1).any(|a| a == "--version" || a == "-V") || args.get(1).map(String::as_str) == Some("version") {
+        println!("cunec {} (language edition {})", cunec::release_label(), cunec::LANGUAGE_EDITION);
+        return;
+    }
+    if args.iter().skip(1).any(|a| a == "--help" || a == "-h") || args.get(1).map(String::as_str) == Some("help") {
+        println!(
+            "cunec {} (language edition {})\nusage: cunec <emit-ll|build|run> <input.cn> [-o out] [-- args...]",
+            cunec::release_label(),
+            cunec::LANGUAGE_EDITION
+        );
+        return;
+    }
     if args.len() < 3 {
         eprintln!("usage: cunec <emit-ll|build|run> <input.cn> [-o out] [-- args...]");
         std::process::exit(2);

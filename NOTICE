@@ -1,0 +1,31 @@
+cune
+Copyright (c) 2026 cubetitled and cune contributors
+
+This repository is licensed under the Mozilla Public License, Version 2.0
+(MPL-2.0). The full license text is in LICENSE.
+
+Project links:
+- Repository: https://github.com/cubetitled-ui/cune
+- License: https://www.mozilla.org/MPL/2.0/
+- License notes: docs/LICENSING.md
+
+Third-party components
+-----------------------
+
+The source tree does not vendor third-party source code and the Rust packages
+in this repository do not declare external crate dependencies (the only
+non-registry dependency is the local `../compiler` path used by `cune`).
+
+When built, `libcune_rt.a` links Rust's standard library, which is distributed
+by the Rust project under the MIT OR Apache-2.0 license. The LLVM 21 tools
+(`opt-21`, `llc-21`, `clang-21`, `lld-21`) are external build requirements and
+are not distributed in this repository; LLVM is licensed under the Apache
+License 2.0 with LLVM Exceptions.
+
+Trademarks and project names
+------------------------------
+
+The names "cune" and "cubetitled" identify this project. The MPL-2.0 does not
+grant trademark rights; do not imply endorsement by the project without
+permission. Forks are welcome and should state clearly when they differ from
+the upstream project.

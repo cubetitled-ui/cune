@@ -465,6 +465,24 @@ fn git_dependency_and_repl_smoke() {
 }
 
 #[test]
+fn version_reports_language_edition() {
+    let tmp = fresh_dir("version");
+    let out = run_in(&tmp, &["--version"]);
+    assert_ok(&out, "cune --version");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.trim()
+            == format!(
+                "cune {} (language edition {})",
+                cunec::release_label(),
+                cunec::LANGUAGE_EDITION
+            ),
+        "{text}"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn outline_and_check_json_smoke() {
     let tmp = fresh_dir("outline_json");
     let src = tmp.join("sample.cn");

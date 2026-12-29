@@ -1,0 +1,33 @@
+name: Feature or language proposal
+description: Propose a language, compiler, stdlib, tooling or documentation change.
+title: "proposal: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What is hard or impossible today? Include a small program if useful.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: What should cune do? Keep it small and explain the user-facing syntax or API.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives and trade-offs
+      description: What else could solve this, and what would it cost in simplicity or performance?
+  - type: checkboxes
+    id: principles
+    attributes:
+      label: Project fit
+      options:
+        - label: This keeps cune simple for the programmer.
+          required: true
+        - label: This does not add a benchmark-only special case.
+          required: true

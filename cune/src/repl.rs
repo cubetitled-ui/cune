@@ -239,7 +239,7 @@ pub fn run_repl(cwd: &Path) -> Result<i32, String> {
     let mut session = Session::default();
 
     if is_tty {
-        println!("cune {} repl (type :help or :quit)", crate::VERSION);
+        println!("cune {} repl (type :help or :quit)", cunec::release_label());
     }
 
     let stdin = io::stdin();

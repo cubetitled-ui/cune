@@ -453,22 +453,39 @@ impl LlvmCodegen {
                 let _ = writeln!(buf, "  {r} = call ptr @cune_fmt_str(ptr {s})");
             }
             LTy::Array(elem_ty) => {
-                let open_b = self.emit_str_ptr("[");
-                let sep_b = self.emit_str_ptr(", ");
-                let close_b = self.emit_str_ptr("]");
-                let acc = self.reg();
-                let init = self.reg();
+                return self.fmt_seq_into(buf, val, elem_ty, "[", ", ", "]", debug);
+            }
+            LTy::Set(inner) => {
+                let kind = Self::set_kind(inner).0;
+                let values = self.reg();
+                let _ = writeln!(buf, "  {values} = call ptr @{kind}_values(ptr {val})");
+                let formatted = self.fmt_seq_into(buf, &values, inner, "{", ", ", "}", debug);
+                let _ = writeln!(buf, "  call void @cune_arr_free(ptr {values})");
+                return formatted;
+            }
+            LTy::Map(k, v) => {
+                let key_ty = (**k).clone();
+                let val_ty = (**v).clone();
+                let base = if key_ty == LTy::Int { "cune_imap" } else { "cune_map" };
+                let keys = self.reg();
+                let values = self.reg();
+                let sb = self.reg();
+                let open = self.emit_str_ptr("{");
+                let close = self.emit_str_ptr("}");
+                let colon = self.emit_str_ptr(": ");
+                let comma = self.emit_str_ptr(", ");
+                let _ = writeln!(buf, "  {keys} = call ptr @{base}_keys(ptr {val})");
+                let _ = writeln!(buf, "  {values} = call ptr @{base}_values(ptr {val})");
+                let _ = writeln!(buf, "  {sb} = call ptr @cune_sb_new()");
+                let _ = writeln!(buf, "  call void @cune_sb_push(ptr {sb}, ptr {open})");
                 let len = self.reg();
                 let ip = self.reg();
-                let lp = self.lbl("afmt_lp");
-                let bd = self.lbl("afmt_bd");
-                let sep_y = self.lbl("afmt_sep");
-                let sep_n = self.lbl("afmt_nosep");
-                let end_l = self.lbl("afmt_end");
-                let _ = writeln!(buf, "  {acc} = alloca ptr");
-                let _ = writeln!(buf, "  {init} = call ptr @cune_fmt_str(ptr {open_b})");
-                let _ = writeln!(buf, "  store ptr {init}, ptr {acc}");
-                let _ = writeln!(buf, "  {len} = call i64 @cune_arr_len(ptr {val})");
+                let lp = self.lbl("mfmt_lp");
+                let bd = self.lbl("mfmt_bd");
+                let sep_y = self.lbl("mfmt_sep");
+                let sep_n = self.lbl("mfmt_nosep");
+                let end_l = self.lbl("mfmt_end");
+                let _ = writeln!(buf, "  {len} = call i64 @cune_arr_len(ptr {keys})");
                 let _ = writeln!(buf, "  {ip} = alloca i64");
                 let _ = writeln!(buf, "  store i64 0, ptr {ip}");
                 let _ = writeln!(buf, "  br label %{lp}");
@@ -483,33 +500,37 @@ impl LlvmCodegen {
                 let _ = writeln!(buf, "  {gt0} = icmp sgt i64 {iv}, 0");
                 let _ = writeln!(buf, "  br i1 {gt0}, label %{sep_y}, label %{sep_n}");
                 let _ = writeln!(buf, "{sep_y}:");
-                let a0 = self.reg();
-                let a1 = self.reg();
-                let _ = writeln!(buf, "  {a0} = load ptr, ptr {acc}");
-                let _ = writeln!(buf, "  {a1} = call ptr @cune_str_cat(ptr {a0}, ptr {sep_b})");
-                let _ = writeln!(buf, "  store ptr {a1}, ptr {acc}");
+                let _ = writeln!(buf, "  call void @cune_sb_push(ptr {sb}, ptr {comma})");
                 let _ = writeln!(buf, "  br label %{sep_n}");
                 let _ = writeln!(buf, "{sep_n}:");
-                let data = self.reg();
-                let ep = self.reg();
-                let ev = self.reg();
-                let _ = writeln!(buf, "  {data} = call ptr @cune_arr_data(ptr {val})");
-                let _ = writeln!(buf, "  {ep} = getelementptr inbounds {}, ptr {data}, i64 {iv}", elem_ty.ir_ty());
-                let _ = writeln!(buf, "  {ev} = load {}, ptr {ep}", elem_ty.ir_ty());
-                let ef = self.fmt_value_into(buf, &ev, elem_ty, debug);
-                let a2 = self.reg();
-                let a3 = self.reg();
-                let _ = writeln!(buf, "  {a2} = load ptr, ptr {acc}");
-                let _ = writeln!(buf, "  {a3} = call ptr @cune_str_cat(ptr {a2}, ptr {ef})");
-                let _ = writeln!(buf, "  store ptr {a3}, ptr {acc}");
+                let kdata = self.reg();
+                let kep = self.reg();
+                let kval = self.reg();
+                let _ = writeln!(buf, "  {kdata} = call ptr @cune_arr_data(ptr {keys})");
+                let _ = writeln!(buf, "  {kep} = getelementptr inbounds {}, ptr {kdata}, i64 {iv}", key_ty.ir_ty());
+                let _ = writeln!(buf, "  {kval} = load {}, ptr {kep}", key_ty.ir_ty());
+                let kfmt = self.fmt_value_into(buf, &kval, &key_ty, debug);
+                let _ = writeln!(buf, "  call void @cune_sb_push(ptr {sb}, ptr {kfmt})");
+                let _ = writeln!(buf, "  call void @cune_sb_push(ptr {sb}, ptr {colon})");
+                let vdata = self.reg();
+                let vep = self.reg();
+                let vval = self.reg();
+                let _ = writeln!(buf, "  {vdata} = call ptr @cune_arr_data(ptr {values})");
+                let _ = writeln!(buf, "  {vep} = getelementptr inbounds {}, ptr {vdata}, i64 {iv}", val_ty.ir_ty());
+                let _ = writeln!(buf, "  {vval} = load {}, ptr {vep}", val_ty.ir_ty());
+                let vfmt = self.fmt_value_into(buf, &vval, &val_ty, debug);
+                let _ = writeln!(buf, "  call void @cune_sb_push(ptr {sb}, ptr {vfmt})");
                 let nxt = self.reg();
                 let _ = writeln!(buf, "  {nxt} = add i64 {iv}, 1");
                 let _ = writeln!(buf, "  store i64 {nxt}, ptr {ip}");
                 let _ = writeln!(buf, "  br label %{lp}");
                 let _ = writeln!(buf, "{end_l}:");
-                let af = self.reg();
-                let _ = writeln!(buf, "  {af} = load ptr, ptr {acc}");
-                let _ = writeln!(buf, "  {r} = call ptr @cune_str_cat(ptr {af}, ptr {close_b})");
+                let _ = writeln!(buf, "  call void @cune_sb_push(ptr {sb}, ptr {close})");
+                let result = self.reg();
+                let _ = writeln!(buf, "  {result} = call ptr @cune_sb_take(ptr {sb})");
+                let _ = writeln!(buf, "  call void @cune_arr_free(ptr {keys})");
+                let _ = writeln!(buf, "  call void @cune_arr_free(ptr {values})");
+                return result;
             }
             LTy::Error => {
                 let msg = self.reg();
@@ -607,6 +628,77 @@ impl LlvmCodegen {
             }
         }
         r
+    }
+
+    fn fmt_seq_into(
+        &mut self,
+        buf: &mut String,
+        val: &str,
+        elem_ty: &LTy,
+        open: &str,
+        sep: &str,
+        close: &str,
+        debug: bool,
+    ) -> String {
+        let open_b = self.emit_str_ptr(open);
+        let sep_b = self.emit_str_ptr(sep);
+        let close_b = self.emit_str_ptr(close);
+        let acc = self.reg();
+        let init = self.reg();
+        let len = self.reg();
+        let ip = self.reg();
+        let lp = self.lbl("afmt_lp");
+        let bd = self.lbl("afmt_bd");
+        let sep_y = self.lbl("afmt_sep");
+        let sep_n = self.lbl("afmt_nosep");
+        let end_l = self.lbl("afmt_end");
+        let _ = writeln!(buf, "  {acc} = alloca ptr");
+        let _ = writeln!(buf, "  {init} = call ptr @cune_fmt_str(ptr {open_b})");
+        let _ = writeln!(buf, "  store ptr {init}, ptr {acc}");
+        let _ = writeln!(buf, "  {len} = call i64 @cune_arr_len(ptr {val})");
+        let _ = writeln!(buf, "  {ip} = alloca i64");
+        let _ = writeln!(buf, "  store i64 0, ptr {ip}");
+        let _ = writeln!(buf, "  br label %{lp}");
+        let _ = writeln!(buf, "{lp}:");
+        let iv = self.reg();
+        let cmp = self.reg();
+        let _ = writeln!(buf, "  {iv} = load i64, ptr {ip}");
+        let _ = writeln!(buf, "  {cmp} = icmp slt i64 {iv}, {len}");
+        let _ = writeln!(buf, "  br i1 {cmp}, label %{bd}, label %{end_l}");
+        let _ = writeln!(buf, "{bd}:");
+        let gt0 = self.reg();
+        let _ = writeln!(buf, "  {gt0} = icmp sgt i64 {iv}, 0");
+        let _ = writeln!(buf, "  br i1 {gt0}, label %{sep_y}, label %{sep_n}");
+        let _ = writeln!(buf, "{sep_y}:");
+        let a0 = self.reg();
+        let a1 = self.reg();
+        let _ = writeln!(buf, "  {a0} = load ptr, ptr {acc}");
+        let _ = writeln!(buf, "  {a1} = call ptr @cune_str_cat(ptr {a0}, ptr {sep_b})");
+        let _ = writeln!(buf, "  store ptr {a1}, ptr {acc}");
+        let _ = writeln!(buf, "  br label %{sep_n}");
+        let _ = writeln!(buf, "{sep_n}:");
+        let data = self.reg();
+        let ep = self.reg();
+        let ev = self.reg();
+        let _ = writeln!(buf, "  {data} = call ptr @cune_arr_data(ptr {val})");
+        let _ = writeln!(buf, "  {ep} = getelementptr inbounds {}, ptr {data}, i64 {iv}", elem_ty.ir_ty());
+        let _ = writeln!(buf, "  {ev} = load {}, ptr {ep}", elem_ty.ir_ty());
+        let ef = self.fmt_value_into(buf, &ev, elem_ty, debug);
+        let a2 = self.reg();
+        let a3 = self.reg();
+        let _ = writeln!(buf, "  {a2} = load ptr, ptr {acc}");
+        let _ = writeln!(buf, "  {a3} = call ptr @cune_str_cat(ptr {a2}, ptr {ef})");
+        let _ = writeln!(buf, "  store ptr {a3}, ptr {acc}");
+        let nxt = self.reg();
+        let _ = writeln!(buf, "  {nxt} = add i64 {iv}, 1");
+        let _ = writeln!(buf, "  store i64 {nxt}, ptr {ip}");
+        let _ = writeln!(buf, "  br label %{lp}");
+        let _ = writeln!(buf, "{end_l}:");
+        let af = self.reg();
+        let out = self.reg();
+        let _ = writeln!(buf, "  {af} = load ptr, ptr {acc}");
+        let _ = writeln!(buf, "  {out} = call ptr @cune_str_cat(ptr {af}, ptr {close_b})");
+        out
     }
 
     pub(super) fn fmt_link_opt_class_field(&mut self, fp: &str, opt_val: &str) -> String {

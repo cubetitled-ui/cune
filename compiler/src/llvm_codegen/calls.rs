@@ -21,6 +21,24 @@ impl LlvmCodegen {
         }
     }
 
+    /// Release a temporary collection literal produced only for formatting
+    /// (`print({1})`, `str([1])`, `format("%s", ["k": v])`).
+    fn release_fresh_format_temp(&mut self, expr: &Expr, val: &str, ty: &LTy) {
+        if Self::is_fresh_arr_expr(expr) && matches!(ty, LTy::Array(_)) {
+            let _ = writeln!(self.body, "  call void @cune_arr_free(ptr {val})");
+        } else if matches!(expr, Expr::Set(_, _)) {
+            if let LTy::Set(inner) = ty {
+                let kind = Self::set_kind(inner).0;
+                let _ = writeln!(self.body, "  call void @{kind}_free(ptr {val})");
+            }
+        } else if matches!(expr, Expr::Map(_, _)) {
+            if let LTy::Map(k, _) = ty {
+                let ff = if **k == LTy::Int { "cune_imap_free" } else { "cune_map_free" };
+                let _ = writeln!(self.body, "  call void @{ff}(ptr {val})");
+            }
+        }
+    }
+
     pub(super) fn emit_closure_call(
         &mut self,
         callee: &Expr,
@@ -121,7 +139,7 @@ impl LlvmCodegen {
                 }
                 crate::FormatPart::Str => {
                     let a = &args[ai];
-                    let ty = self.infer_lty(&a.value);
+                    let ty = self.infer_raw_lty(&a.value);
                     let p = if ty == LTy::Str || ty == LTy::Path {
                         self.emit_expr(&a.value, None)
                     } else {
@@ -129,9 +147,7 @@ impl LlvmCodegen {
                         let mut tmp = String::new();
                         let fp = self.fmt_value_into(&mut tmp, &v, &ty, false);
                         self.body.push_str(&tmp);
-                        if Self::is_fresh_arr_expr(&a.value) {
-                            let _ = writeln!(self.body, "  call void @cune_arr_free(ptr {v})");
-                        }
+                        self.release_fresh_format_temp(&a.value, &v, &ty);
                         fp
                     };
                     self.format_push_part(&mut acc, p);
@@ -254,7 +270,7 @@ impl LlvmCodegen {
             }
             if name == "eprint" && args.len() == 1 {
                 let a = &args[0].value;
-                let ty = self.infer_lty(a);
+                let ty = self.infer_raw_lty(a);
                 let av = self.emit_expr(a, None);
                 if ty == LTy::Str || ty == LTy::Path {
                     let _ = writeln!(self.body, "  call void @cune_eprintln(ptr {av})");
@@ -263,12 +279,13 @@ impl LlvmCodegen {
                     let s = self.fmt_value_into(&mut tmp, &av, &ty, false);
                     self.body.push_str(&tmp);
                     let _ = writeln!(self.body, "  call void @cune_eprintln(ptr {s})");
+                    self.release_fresh_format_temp(a, &av, &ty);
                 }
                 return "0".into();
             }
             if name == "print" && args.len() == 1 {
                 let a = &args[0].value;
-                let ty = self.infer_lty(a);
+                let ty = self.infer_raw_lty(a);
                 let av = self.emit_expr(a, None);
                 match ty {
                     LTy::Int => { let _ = writeln!(self.body, "  call void @cune_println_int(i64 {av})"); }
@@ -294,13 +311,14 @@ impl LlvmCodegen {
                         let s = self.fmt_value_into(&mut tmp, &av, &ty, false);
                         self.body.push_str(&tmp);
                         let _ = writeln!(self.body, "  call void @cune_println_str(ptr {s})");
+                        self.release_fresh_format_temp(a, &av, &ty);
                     }
                 }
                 return "0".into();
             }
             if name == "str" && args.len() == 1 {
                 let a = &args[0].value;
-                let ty = self.infer_lty(a);
+                let ty = self.infer_raw_lty(a);
                 let av = self.emit_expr(a, None);
                 if ty == LTy::Str {
                     return av;
@@ -308,11 +326,9 @@ impl LlvmCodegen {
                 let mut tmp = String::new();
                 let r = self.fmt_value_into(&mut tmp, &av, &ty, false);
                 self.body.push_str(&tmp);
-                // A fresh temporary array/slice passed to str(...) is not bound to
+                // A fresh temporary collection passed to str(...) is not bound to
                 // any variable, so release it right after formatting.
-                if Self::is_fresh_arr_expr(a) {
-                    let _ = writeln!(self.body, "  call void @cune_arr_free(ptr {av})");
-                }
+                self.release_fresh_format_temp(a, &av, &ty);
                 return r;
             }
             if (name == "parseInt" || name == "int") && args.len() == 1 {
@@ -1183,6 +1199,54 @@ impl LlvmCodegen {
                         let _ = writeln!(self.body, "  {r2} = insertvalue %CuneRes_ptr {r1}, ptr {s}, 1");
                         let _ = writeln!(self.body, "  {r3} = insertvalue %CuneRes_ptr {r2}, %CuneError {e}, 2");
                         return r3;
+                    }
+                    ("fs", "lines") if args.len() == 1 => {
+                        let p = self.emit_expr(&args[0].value, Some(&LTy::Str));
+                        let okp = self.reg();
+                        let errp = self.reg();
+                        let s = self.reg();
+                        let ok = self.reg();
+                        let err = self.reg();
+                        let rp = self.reg();
+                        let tl = self.lbl("fsl_ok");
+                        let fl = self.lbl("fsl_err");
+                        let dl = self.lbl("fsl_done");
+                        let _ = writeln!(self.body, "  {okp} = alloca i1");
+                        let _ = writeln!(self.body, "  {errp} = alloca ptr");
+                        let _ = writeln!(self.body, "  store ptr null, ptr {errp}");
+                        let _ = writeln!(self.body, "  {s} = call ptr @cune_fs_read_raw(ptr {p}, ptr {okp}, ptr {errp})");
+                        let _ = writeln!(self.body, "  {ok} = load i1, ptr {okp}");
+                        let _ = writeln!(self.body, "  {err} = load ptr, ptr {errp}");
+                        let _ = writeln!(self.body, "  {rp} = alloca %CuneRes_ptr");
+                        let _ = writeln!(self.body, "  br i1 {ok}, label %{tl}, label %{fl}");
+                        let _ = writeln!(self.body, "{tl}:");
+                        let arr = self.reg();
+                        let e0 = self.reg();
+                        let r1 = self.reg();
+                        let r2 = self.reg();
+                        let r3 = self.reg();
+                        let _ = writeln!(self.body, "  {arr} = call ptr @cune_str_lines(ptr {s})");
+                        let _ = writeln!(self.body, "  {e0} = insertvalue %CuneError zeroinitializer, ptr null, 0");
+                        let _ = writeln!(self.body, "  {r1} = insertvalue %CuneRes_ptr zeroinitializer, i1 true, 0");
+                        let _ = writeln!(self.body, "  {r2} = insertvalue %CuneRes_ptr {r1}, ptr {arr}, 1");
+                        let _ = writeln!(self.body, "  {r3} = insertvalue %CuneRes_ptr {r2}, %CuneError {e0}, 2");
+                        let _ = writeln!(self.body, "  store %CuneRes_ptr {r3}, ptr {rp}");
+                        let _ = writeln!(self.body, "  br label %{dl}");
+                        let _ = writeln!(self.body, "{fl}:");
+                        let e = self.reg();
+                        let f1 = self.reg();
+                        let f2 = self.reg();
+                        let f3 = self.reg();
+                        let _ = writeln!(self.body, "  {e} = insertvalue %CuneError zeroinitializer, ptr {err}, 0");
+                        let _ = writeln!(self.body, "  {f1} = insertvalue %CuneRes_ptr zeroinitializer, i1 false, 0");
+                        let _ = writeln!(self.body, "  {f2} = insertvalue %CuneRes_ptr {f1}, ptr null, 1");
+                        let _ = writeln!(self.body, "  {f3} = insertvalue %CuneRes_ptr {f2}, %CuneError {e}, 2");
+                        let _ = writeln!(self.body, "  store %CuneRes_ptr {f3}, ptr {rp}");
+                        let _ = writeln!(self.body, "  br label %{dl}");
+                        let _ = writeln!(self.body, "{dl}:");
+                        let out = self.reg();
+                        let _ = writeln!(self.body, "  {out} = load %CuneRes_ptr, ptr {rp}");
+                        return out;
                     }
                     ("fs", "readBytes") if args.len() == 1 => {
                         let p = self.emit_expr(&args[0].value, Some(&LTy::Str));

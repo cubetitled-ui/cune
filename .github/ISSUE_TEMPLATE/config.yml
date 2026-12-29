@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security report
+    url: https://github.com/cubetitled-ui/cune/security/advisories/new
+    about: Report vulnerabilities privately, not in a public issue.
+  - name: Language specification
+    url: https://github.com/cubetitled-ui/cune/wiki/Language-Reference
+    about: Read the normative v1 specification first.

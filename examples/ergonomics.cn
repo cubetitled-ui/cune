@@ -1,0 +1,39 @@
+// Small tour of cune's convenience features.
+
+class User(pub let name: str, pub let nickname: str?);
+
+fun parsePort(text: str) -> int! {
+    let n = int(text)?;
+    if n <= 0 {
+        fail "port must be positive";
+    }
+    return n;
+}
+
+fun findUser(id: int) -> User? {
+    if id == 1 {
+        return new User("Ada", "ada");
+    }
+    return null;
+}
+
+fun main() {
+    const maxRetries = 3;
+    const retryDelay: int = 250;
+
+    print("retries={maxRetries}, delay={retryDelay}");
+
+    // Optional and fallible values can be printed directly.
+    print(findUser(1));
+    print(findUser(2));
+    print(parsePort("8080"));
+    print(parsePort("-1"));
+
+    // Set and Map values use the same readable formatting.
+    print({1, 2, 3});
+    print(["cune": "easy", "llvm": "fast"]);
+
+    // Use a local binding when the value is needed more than once.
+    let ok = parsePort("9000");
+    print("ok={ok}");
+}

@@ -174,6 +174,8 @@ impl Checker {
     fn is_printable_ty(ty: &Ty) -> bool {
         match ty {
             Ty::Optional(inner) | Ty::Fallible(inner) => Self::is_printable_ty(inner),
+            Ty::Set(inner) => Self::is_printable_ty(inner),
+            Ty::Map(key, value) => Self::is_printable_ty(key) && Self::is_printable_ty(value),
             _ => matches!(
                 ty,
                 Ty::Int
@@ -196,6 +198,10 @@ impl Checker {
     fn is_str_supported_ty(ty: &Ty) -> bool {
         match ty {
             Ty::Optional(inner) | Ty::Fallible(inner) => Self::is_str_supported_ty(inner),
+            Ty::Set(inner) => Self::is_str_supported_ty(inner),
+            Ty::Map(key, value) => {
+                Self::is_str_supported_ty(key) && Self::is_str_supported_ty(value)
+            }
             _ => matches!(
                 ty,
                 Ty::Int
@@ -1872,7 +1878,7 @@ impl Checker {
                                 }
                                 "size" => { check_arity(self, 1); check_path(self, 0); Ty::Fallible(Box::new(Ty::Int)) }
                                 "listDir" => { check_arity(self, 1); check_path(self, 0); Ty::Fallible(Box::new(Ty::Array(Box::new(Ty::Str)))) }
-                                "lines" => { check_arity(self, 1); check_path(self, 0); Ty::Array(Box::new(Ty::Str)) }
+                                "lines" => { check_arity(self, 1); check_path(self, 0); Ty::Fallible(Box::new(Ty::Array(Box::new(Ty::Str)))) }
                                 _ => {
                                     const FS_FNS: &[&str] = &[
                                         "read", "readText", "readBytes", "readRaw", "write", "writeText",

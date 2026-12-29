@@ -44,6 +44,36 @@ fn run_c_program(name: &str, source: &str) -> (i32, String, String) {
 }
 
 #[test]
+fn version_follows_release_code_scheme() {
+    assert_eq!(cunec::release_letter_number('a'), Some(1));
+    assert_eq!(cunec::release_letter_number('b'), Some(2));
+    assert_eq!(cunec::release_letter_number('z'), Some(26));
+    assert_eq!(cunec::release_letter_number('A'), None);
+    assert_eq!(cunec::release_letter_number('1'), None);
+
+    assert_eq!(cunec::parse_release_code("26.1a"), Some((26, 1, 'a')));
+    assert_eq!(cunec::parse_release_code("26.1b"), Some((26, 1, 'b')));
+    assert_eq!(cunec::parse_release_code("26.10z"), Some((26, 10, 'z')));
+    assert_eq!(cunec::parse_release_code("27.1a"), Some((27, 1, 'a')));
+    for bad in ["", "26.0a", "26.11a", "26.1A", "26.1ab", "26a", "6.1a", "26.a"] {
+        assert_eq!(cunec::parse_release_code(bad), None, "should reject {bad:?}");
+    }
+
+    assert_eq!(cunec::release_cargo_version("26.1a").as_deref(), Some("26.1.1"));
+    assert_eq!(cunec::release_cargo_version("26.1b").as_deref(), Some("26.1.2"));
+    assert_eq!(cunec::release_cargo_version("26.10z").as_deref(), Some("26.10.26"));
+
+    let code = cunec::RELEASE_CODE;
+    assert_eq!(cunec::parse_release_code(code).map(|(_, _, letter)| letter), Some('a'));
+    assert_eq!(
+        cunec::release_cargo_version(code).as_deref(),
+        Some(env!("CARGO_PKG_VERSION")),
+        "Cargo version must match release code {code}"
+    );
+    assert!(!cunec::RELEASE_NAME.contains('\n'), "release name must be a single line");
+}
+
+#[test]
 fn lex_tokenizes_bitwise_pipe() {
     let toks = Lexer::new("let x = 1 | 2;").tokenize().unwrap();
     assert!(toks.iter().any(|t| t.kind == cunec::lexer::TokenKind::Pipe));
@@ -6285,8 +6315,8 @@ fun main() {
 #[test]
 fn sema_rejects_unprintable_and_unknown_primitive_methods() {
     let cases = [
-        ("fun main() { let s = {1, 2}; print(s); }\n", "print does not support"),
-        ("fun main() { let m = [\"a\": 1]; print(m); }\n", "print does not support"),
+        ("fun main() { let ch: Channel<int> = Channel.new(); print(ch); }\n", "print does not support"),
+        ("fun main() { let f = openFile(\"x\"); print(f); }\n", "print does not support"),
         ("fun main() { print((7).toFixed(1)); }\n", "unknown method 'toFixed' on value of type Int"),
         ("fun main() { print((1.5).unknown()); }\n", "unknown float method 'unknown'"),
     ];
@@ -6395,13 +6425,16 @@ fun main() {
     print(d);
     print(str(a));
     print(format("%s | %s", b, d));
+    print({7});
+    print(["k": 9]);
+    print(str({3}));
 }
 "#;
     let (code, stdout, stderr) = run_c_program_asan("e2e_local_const_opt_res_print", src);
     assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert_eq!(
         stdout.trim(),
-        "21\n42\nnull\nok: 2\nerror: negative\n42\nnull | error: negative",
+        "21\n42\nnull\nok: 2\nerror: negative\n42\nnull | error: negative\n{7}\n{k: 9}\n{3}",
         "stderr:\n{stderr}"
     );
 
@@ -6437,6 +6470,30 @@ fun main() -> ! {{
     let (code, stdout, stderr) = run_c_program_asan("e2e_fs_text_alias", &src);
     assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert_eq!(stdout.trim(), "hello world", "stderr:\n{stderr}");
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn e2e_fs_lines_asan() {
+    let path = std::env::temp_dir().join(format!("cune_fs_lines_{}.txt", std::process::id()));
+    fs::write(&path, "one\ntwo\n\nfour\n").unwrap();
+    let path_s = path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    let src = format!(
+        r#"
+import core.fs;
+
+fun main() -> ! {{
+    let lines = fs.lines("{path_s}")?;
+    print(lines.join("|"));
+    let missing = fs.lines("{path_s}.missing");
+    let fallback = missing or ["fallback"];
+    print(fallback.join(","));
+}}
+"#
+    );
+    let (code, stdout, stderr) = run_c_program_asan("e2e_fs_lines", &src);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(stdout.trim(), "one|two||four\nfallback", "stderr:\n{stderr}");
     let _ = fs::remove_file(&path);
 }
 

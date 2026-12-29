@@ -3313,7 +3313,16 @@ unsafe fn release_header(ptr: *mut c_void, dec_icnt: bool) {
         }
         if (flags & FLAG_SHARED) != 0 {
             let rc = &(*h).rc as *const u32 as *const AtomicU32;
-            if (*rc).fetch_sub(1, Ordering::AcqRel) == 1 {
+            let prev = (*rc).fetch_sub(1, Ordering::AcqRel);
+            // The runtime is built without -Zsanitizer=thread, so TSan cannot see
+            // this atomic refcount edge. Publish/observe it with user annotations
+            // so TSan does not report a race between a released object and its
+            // slab slot being reused by another task.
+            if tsan_hooks().0.is_some() {
+                tsan_acquire(h.cast());
+                tsan_release(h.cast());
+            }
+            if prev == 1 {
                 shared_free(h);
             }
             return;

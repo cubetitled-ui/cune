@@ -1090,10 +1090,10 @@ fn cmd_doctor() -> Result<i32, String> {
         );
     }
     if problems == 0 {
-        println!("cune {VERSION}: toolchain looks good");
+        println!("cune {}: toolchain looks good", cunec::release_label());
         Ok(0)
     } else {
-        println!("cune {VERSION}: {problems} problem(s) found");
+        println!("cune {}: {problems} problem(s) found", cunec::release_label());
         Ok(1)
     }
 }
@@ -1232,7 +1232,7 @@ pub fn run_cli(args: &[String], cwd: &Path) -> Result<i32, String> {
             Ok(0)
         }
         "version" => {
-            println!("cune {VERSION}");
+            println!("cune {} (language edition {})", cunec::release_label(), cunec::LANGUAGE_EDITION);
             Ok(0)
         }
         "doc" | "docs" => {
