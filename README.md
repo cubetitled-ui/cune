@@ -133,6 +133,8 @@ CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path cune/Cargo.toml --r
   (после замеров возвращён `powersave`); остаточный экспериментальный процесс
   `meteor_piece`, вызвавший часть ранних выбросов, был найден и остановлен.
 
+Простая таблица всех бенчмарков и статусов (ОК / МЕДЛЕННЕЕ / НЕТ ДАННЫХ) —
+в [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 Подробная история изменений и замеров — в [`NOTES.md`](NOTES.md).
 Собственный мини-набор — `bench/suite/run.py`.
 
