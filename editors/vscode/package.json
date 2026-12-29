@@ -1,0 +1,36 @@
+{
+  "name": "cune",
+  "displayName": "cune",
+  "description": "Syntax highlighting for the cune programming language",
+  "version": "26.1.1",
+  "publisher": "cubetitled",
+  "license": "MPL-2.0",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "cune",
+        "aliases": [
+          "cune",
+          "Cune"
+        ],
+        "extensions": [
+          ".cn"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "cune",
+        "scopeName": "source.cune",
+        "path": "./syntaxes/cune.tmLanguage.json"
+      }
+    ]
+  }
+}

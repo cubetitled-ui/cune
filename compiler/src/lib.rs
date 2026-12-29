@@ -270,17 +270,38 @@ fn attach_impl_methods(prog: &mut ast::Program) {
 }
 
 /// Locate the compiled pure-Rust `libcune_rt.a` staticlib.
+///
+/// Search order:
+/// 1. `CUNE_RUNTIME_LIB` (explicit override; returned even if missing so
+///    `cune doctor` can show the bad path);
+/// 2. next to the running executable (`<bin>/libcune_rt.a`);
+/// 3. the installed layout `<prefix>/bin/../lib/cune/libcune_rt.a`
+///    (also `<prefix>/lib/libcune_rt.a`);
+/// 4. the Cargo build tree used during development.
 pub fn find_runtime_lib() -> PathBuf {
-    let candidates = [
+    if let Some(explicit) = std::env::var_os("CUNE_RUNTIME_LIB") {
+        return PathBuf::from(explicit);
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("libcune_rt.a"));
+            candidates.push(dir.join("../lib/cune/libcune_rt.a"));
+            candidates.push(dir.join("../lib/libcune_rt.a"));
+        }
+    }
+    candidates.push(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../runtime/target/release/libcune_rt.a"),
+    );
+    candidates.push(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../runtime/target/debug/libcune_rt.a"),
-    ];
+    );
     for c in &candidates {
         if c.exists() {
             return c.clone();
         }
     }
-    candidates[0].clone()
+    candidates.last().cloned().unwrap_or_else(|| PathBuf::from("libcune_rt.a"))
 }
 
 /// Render a tool failure with a short IR excerpt around the reported line

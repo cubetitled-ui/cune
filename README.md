@@ -26,26 +26,26 @@ The repository itself keeps only the policy and project files: `README.md`, `CHA
 Requirements: `rustc`/`cargo` (edition 2024; verified on `1.96.1`) and LLVM 21 (`opt-21`, `llc-21`, `clang-21`, `lld-21`; verified on `21.1.8`).
 
 ```bash
-# 1. Runtime
-cd runtime && cargo build --release
+# One build for runtime + compiler + project tool
+./build.sh
 
-# 2. Compiler
-cd ../compiler && cargo build --release
-
-# 3. Run examples from the repository root
+# Run examples from the repository root
 ./compiler/target/release/cunec run examples/hello.cn
 ./compiler/target/release/cunec run examples/ergonomics.cn
 ./compiler/target/release/cunec run examples/task_cli.cn -- examples/tasks.csv
 
-# 4. Project tool
-cd ../cune && cargo build --release
-install -m 755 target/release/cune ~/.local/bin/cune
-cune new demo && cd demo && cune run
+# Install cune + cunec + libcune_rt.a into ~/.local (or PREFIX=/custom)
+./install.sh
 cune --version
+cunec --version
+cune new demo && cd demo && cune run
 ```
 
-On a machine with limited RAM, limit the build:
-`CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo build --release -j 1`.
+`./install.sh` accepts `--prefix DIR` and `--no-build`. On a machine with limited
+RAM, set `CUNE_JOBS=1` (default) or
+`CARGO_PROFILE_RELEASE_OPT_LEVEL=1 ./build.sh` for a lighter compiler build.
+
+Editor highlighting (VS Code and Neovim/Vim) is in [`editors/README.md`](editors/README.md).
 
 ## Tests
 

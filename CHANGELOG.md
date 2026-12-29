@@ -21,6 +21,15 @@ All notable changes to cune are recorded here. Versions use
 - `CHANGELOG.md`, `NOTICE`, `SECURITY.md`, `CODE_OF_CONDUCT.md` and GitHub
   issue/pull-request templates.
 - `examples/ergonomics.cn` and `examples/README.md`.
+- `build.sh` as the single release build entry point and `install.sh` for
+  installing `cune`, `cunec` and `libcune_rt.a`.
+- GitHub Actions CI and binary-release workflows; tag pushes build and attach a
+  Linux x86_64 archive.
+- Runtime lookup now checks `CUNE_RUNTIME_LIB`, the executable directory and
+  the installed `<prefix>/lib/cune/libcune_rt.a` layout before the Cargo tree.
+- Minimal syntax highlighting for VS Code, Neovim and Vim in `editors/`.
+- AI policy in `CONTRIBUTING.md` and `AGENTS.md`: AI tools are allowed, but a
+  human must review every line and run all checks before a pull request.
 
 ### Fixed
 

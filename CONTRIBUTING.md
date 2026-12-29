@@ -1,7 +1,26 @@
 # Contributing to cune (cubetitled)
 
-Thanks for your interest in the project. The repository follows strict rules so that
-the results for the language, runtime and measurements remain reproducible and honest.
+Thanks for your interest in the project. The repository follows strict rules so
+that the language, runtime and measurements remain reproducible and honest.
+
+## Use of AI tools
+
+AI assistants and coding agents are allowed for drafting, implementation,
+review, documentation and tests. They do not replace the contributor's
+responsibility:
+
+- A **human** must review every changed line before opening a pull request.
+- The human must understand the change and be able to explain why it is correct.
+- The human must run the build and the tests, and paste the actual output into
+  the pull request. Do not submit unreviewed AI output.
+- AI may help write a test, but a human must verify that the test checks the
+  intended behavior and is not weakened or skipped just to make the suite pass.
+- Do not paste secrets, private data or confidential source code into an AI
+  tool.
+- In the pull request, list what AI helped with and what you reviewed yourself.
+  The human contributor remains the author and owner of the change.
+
+The detailed rules for automated agents are in [`AGENTS.md`](AGENTS.md).
 
 ## Build and tests
 
@@ -33,30 +52,46 @@ Requirements: Rust (`edition 2024`, verified on `1.96.1`), LLVM 21 (`opt-21`, `l
 2. **Do not touch benchmark tasks.** Sources in `bench/blind/`,
    `bench/honest_extra/tasks/` and `polybench-honest/tasks/` are read-only when
    running the harness; they must not be modified, replaced or committed.
-3. **Only proven claims.** In reports/PRs/commits, give the exact commands
-   and results. Do not claim a speedup or a fix without running the check.
+3. **Only proven claims.** In reports, pull requests and commits, give the exact
+   commands and results. Do not claim a speedup, a fix or a passing test without
+   running the check on the current tree.
 4. **Honest measurements.** Identical inputs and output (checksum), sequential runs,
    a series of runs, no background load. If a number is noisy or unverified, say so
    explicitly.
 5. **Tests for every behavior change.** Add a minimal unit/E2E test
-   (ASan/LSan/TSan where appropriate).
-   Documentation (`README.md`, the wiki, `cune --help`, `cune doc`) is also a contract:
-   if an example or a method list in it does not work, that is a bug; fix the code or the text
-   and lock it in with a test.
+   (ASan/LSan/TSan where appropriate). Never delete, skip or weaken a test to get a
+   green run. Documentation (`README.md`, the wiki, `cune --help`, `cune doc`) is
+   also a contract: if an example or a method list does not work, fix the code or the
+   text and lock it in with a test.
 6. **Be careful with memory and RC/GC.** Any runtime change must preserve the
-   ownership, `iter_count` and cycle collector invariants; verify with sanitizer tests and RSS.
-7. **Do not commit artifacts:** `target/`, example binaries, `bench/*/__pycache__`,
-   local `packages/`, logs.
-8. **No secrets** in code, logs, commits or issues.
+   ownership, `iter_count` and cycle collector invariants; verify with sanitizer tests
+   and RSS.
+7. **Keep the repository clean.** Do not commit `target/`, example binaries,
+   generated `.ll`/`.bc`/`.o` files, `bench/*/__pycache__`, local `packages/`, logs,
+   scratch notes or temporary downloads.
+8. **No secrets** in code, logs, commits, issues or pull requests.
+9. **No surprise breaking changes.** Language behavior is specified in the wiki;
+   use the language edition scheme in [Versioning](https://github.com/cubetitled-ui/cune/wiki/Versioning).
 
-## Pull request
+## Pull requests
 
-- One logical change per PR/commit.
-- Include a list of checks: which commands were run and with what outcome (passed/failed).
-- Do not hide known flaky tests: give the name, the symptom and the rerun result.
-- For optimizations, give before/after (time, RSS, size), the command and the environment.
+- One logical change per pull request.
+- Include a list of checks: which commands were run and what the outcome was
+  (passed/failed), copied from the real output.
+- State clearly if a test is flaky: its name, the symptom and the rerun result.
+- For optimizations, give before/after (time, RSS, size), the command and the
+  environment.
+- Confirm that a human reviewed every line, including AI-assisted code.
 - Do not push, tag or publish a release without the maintainer's approval; see
-  [the wiki Release Process](https://github.com/cubetitled-ui/cune/wiki/Release-Process).
+  [Release Process](https://github.com/cubetitled-ui/cune/wiki/Release-Process).
+
+## Documentation and repository layout
+
+- The documentation lives in the GitHub Wiki, not in a repository `docs/`
+  directory.
+- Root files are the project entry point and policies: `README.md`,
+  `CHANGELOG.md`, `CONTRIBUTING.md`, `AGENTS.md`, `SECURITY.md`,
+  `CODE_OF_CONDUCT.md`, `LICENSE`, `NOTICE`.
 
 ## License, security and community
 
@@ -65,5 +100,3 @@ Requirements: Rust (`edition 2024`, verified on `1.96.1`), LLVM 21 (`opt-21`, `l
 - Do not put real secrets or private data in issues, logs or tests.
 - Report vulnerabilities privately as described in [`SECURITY.md`](SECURITY.md).
 - Behave according to [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
-
-Detailed rules for AI agents are in [`AGENTS.md`](AGENTS.md).

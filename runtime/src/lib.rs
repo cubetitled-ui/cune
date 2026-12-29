@@ -3113,13 +3113,31 @@ pub extern "C" fn cune_alloc_obj(size: usize, desc: *const CuneTypeDesc) -> *mut
     };
     if is_send {
         let tid = register_type(desc);
+        let aligned = (size.max(8) + 15) & !15;
+        // The custom shared slab reuses addresses under a Rust Mutex, whose
+        // futex synchronization is invisible to TSan when the runtime is not
+        // built with -Zsanitizer=thread. Under TSan, use the system allocator
+        // so TSan's malloc/free interceptors model address reuse.
+        if tsan_hooks().0.is_some() {
+            let layout = std::alloc::Layout::from_size_align(aligned, 16).unwrap();
+            let raw = unsafe { std::alloc::alloc_zeroed(layout) } as *mut CuneObjHeader;
+            if raw.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            unsafe {
+                (*raw).rc = 1;
+                (*raw).icnt_flags = FLAG_SHARED | (tid & ICNT_MASK);
+                (*raw).slot = 0;
+                (*raw).desc = desc;
+            }
+            return raw.cast();
+        }
         let raw = {
             let mut g = SHARED_SLAB.lock().unwrap();
             let slab = g.get_or_insert_with(SlabAlloc::new);
             slab.alloc_unzeroed(size.max(8)) as *mut CuneObjHeader
         };
         tsan_acquire(raw.cast());
-        let aligned = (size.max(8) + 15) & !15;
         unsafe {
             ptr::write_bytes(raw as *mut u8, 0, aligned);
             (*raw).rc = 1;
@@ -3199,6 +3217,12 @@ fn shared_free(h: *mut CuneObjHeader) {
                 }
             }
         }
+    }
+    if tsan_hooks().0.is_some() {
+        let aligned = (size.max(8) + 15) & !15;
+        let layout = std::alloc::Layout::from_size_align(aligned, 16).unwrap();
+        unsafe { std::alloc::dealloc(h.cast(), layout) };
+        return;
     }
     tsan_release(h.cast());
     let mut g = SHARED_SLAB.lock().unwrap();
@@ -3313,14 +3337,16 @@ unsafe fn release_header(ptr: *mut c_void, dec_icnt: bool) {
         }
         if (flags & FLAG_SHARED) != 0 {
             let rc = &(*h).rc as *const u32 as *const AtomicU32;
-            let prev = (*rc).fetch_sub(1, Ordering::AcqRel);
             // The runtime is built without -Zsanitizer=thread, so TSan cannot see
-            // this atomic refcount edge. Publish/observe it with user annotations
-            // so TSan does not report a race between a released object and its
-            // slab slot being reused by another task.
+            // this atomic refcount edge. Release before the decrement and acquire
+            // after it, so a thread that observes the final decrement also observes
+            // all accesses made before the other threads' decrements.
+            if tsan_hooks().0.is_some() {
+                tsan_release(h.cast());
+            }
+            let prev = (*rc).fetch_sub(1, Ordering::AcqRel);
             if tsan_hooks().0.is_some() {
                 tsan_acquire(h.cast());
-                tsan_release(h.cast());
             }
             if prev == 1 {
                 shared_free(h);
