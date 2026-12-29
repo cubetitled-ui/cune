@@ -172,20 +172,44 @@ impl Checker {
     }
 
     fn is_printable_ty(ty: &Ty) -> bool {
-        matches!(
-            ty,
-            Ty::Int
-                | Ty::Float
-                | Ty::Bool
-                | Ty::Str
-                | Ty::Path
-                | Ty::Enum(_)
-                | Ty::Class(_)
-                | Ty::Array(_)
-                | Ty::Fn(..)
-                | Ty::Unit
-                | Ty::Unknown
-        )
+        match ty {
+            Ty::Optional(inner) | Ty::Fallible(inner) => Self::is_printable_ty(inner),
+            _ => matches!(
+                ty,
+                Ty::Int
+                    | Ty::Float
+                    | Ty::Bool
+                    | Ty::Str
+                    | Ty::Path
+                    | Ty::Enum(_)
+                    | Ty::Class(_)
+                    | Ty::Array(_)
+                    | Ty::Fn(..)
+                    | Ty::Unit
+                    | Ty::Unknown
+            ),
+        }
+    }
+
+    /// Types that `str(...)` and the `%s` placeholder know how to render.
+    /// Optional and fallible values render as `null` / `ok: ...` / `error: ...`.
+    fn is_str_supported_ty(ty: &Ty) -> bool {
+        match ty {
+            Ty::Optional(inner) | Ty::Fallible(inner) => Self::is_str_supported_ty(inner),
+            _ => matches!(
+                ty,
+                Ty::Int
+                    | Ty::Float
+                    | Ty::Bool
+                    | Ty::Str
+                    | Ty::Path
+                    | Ty::Enum(_)
+                    | Ty::Class(_)
+                    | Ty::Array(_)
+                    | Ty::Unit
+                    | Ty::Unknown
+            ),
+        }
     }
 
     pub fn check_program(&mut self, prog: &Program) -> Result<(), Vec<SemaError>> {
@@ -1814,7 +1838,7 @@ impl Checker {
                                 }
                             };
                             return match field.as_str() {
-                                "read" => { check_arity(self, 1); check_path(self, 0); Ty::Fallible(Box::new(Ty::Str)) }
+                                "read" | "readText" => { check_arity(self, 1); check_path(self, 0); Ty::Fallible(Box::new(Ty::Str)) }
                                 "readBytes" => { check_arity(self, 1); check_path(self, 0); Ty::Fallible(Box::new(Ty::Array(Box::new(Ty::Int)))) }
                                 "readRaw" => { check_arity(self, 1); check_path(self, 0); Ty::Fallible(Box::new(Ty::Str)) }
                                 "writeBytes" | "writeInts" => {
@@ -1827,7 +1851,7 @@ impl Checker {
                                     }
                                     Ty::Fallible(Box::new(Ty::Unit))
                                 }
-                                "write" | "append" => { check_arity(self, 2); check_path(self, 0); check_str(self, 1); Ty::Fallible(Box::new(Ty::Unit)) }
+                                "write" | "writeText" | "append" | "appendText" => { check_arity(self, 2); check_path(self, 0); check_str(self, 1); Ty::Fallible(Box::new(Ty::Unit)) }
                                 "copy" | "rename" => { check_arity(self, 2); check_path(self, 0); check_path(self, 1); Ty::Fallible(Box::new(Ty::Unit)) }
                                 "remove" | "removeAll" | "mkdir" => { check_arity(self, 1); check_path(self, 0); Ty::Fallible(Box::new(Ty::Unit)) }
                                 "exists" | "isDir" | "isFile" => { check_arity(self, 1); check_path(self, 0); Ty::Bool }
@@ -1850,7 +1874,17 @@ impl Checker {
                                 "listDir" => { check_arity(self, 1); check_path(self, 0); Ty::Fallible(Box::new(Ty::Array(Box::new(Ty::Str)))) }
                                 "lines" => { check_arity(self, 1); check_path(self, 0); Ty::Array(Box::new(Ty::Str)) }
                                 _ => {
-                                    self.err(*span, format!("unknown fs function '{field}'"));
+                                    const FS_FNS: &[&str] = &[
+                                        "read", "readText", "readBytes", "readRaw", "write", "writeText",
+                                        "append", "appendText", "writeBytes", "writeInts", "copy", "rename",
+                                        "remove", "removeAll", "mkdir", "exists", "isDir", "isFile",
+                                        "forEachLine", "size", "listDir", "lines",
+                                    ];
+                                    if let Some(sug) = Self::did_you_mean(field, FS_FNS.iter().copied()) {
+                                        self.err(*span, format!("unknown fs function '{field}' (did you mean '{sug}'?)"));
+                                    } else {
+                                        self.err(*span, format!("unknown fs function '{field}'"));
+                                    }
                                     Ty::Unknown
                                 }
                             };
@@ -2156,7 +2190,15 @@ impl Checker {
                                     Ty::Fallible(Box::new(Ty::Str))
                                 }
                                 _ => {
-                                    self.err(*span, format!("unknown path function '{field}'"));
+                                    const PATH_FNS: &[&str] = &[
+                                        "join", "dirname", "basename", "stem", "ext", "normalize",
+                                        "isAbs", "abs",
+                                    ];
+                                    if let Some(sug) = Self::did_you_mean(field, PATH_FNS.iter().copied()) {
+                                        self.err(*span, format!("unknown path function '{field}' (did you mean '{sug}'?)"));
+                                    } else {
+                                        self.err(*span, format!("unknown path function '{field}'"));
+                                    }
                                     Ty::Unknown
                                 }
                             };
@@ -2935,18 +2977,7 @@ impl Checker {
                     if name == "str" {
                         if let Some(a) = args.first() {
                             let at = self.check_expr(&a.value);
-                            if !matches!(
-                                at,
-                                Ty::Int
-                                    | Ty::Float
-                                    | Ty::Bool
-                                    | Ty::Str
-                                    | Ty::Path
-                                    | Ty::Enum(_)
-                                    | Ty::Class(_)
-                                    | Ty::Array(_)
-                                    | Ty::Unknown
-                            ) {
+                            if !Self::is_str_supported_ty(&at) {
                                 self.err(*span, format!("str does not support {at:?} yet"));
                             }
                         }

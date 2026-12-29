@@ -6285,8 +6285,8 @@ fun main() {
 #[test]
 fn sema_rejects_unprintable_and_unknown_primitive_methods() {
     let cases = [
-        ("fun main() { let o: int? = 5; print(o); }\n", "print does not support"),
-        ("fun main() { let r = int(\"x\"); print(r); }\n", "print does not support"),
+        ("fun main() { let s = {1, 2}; print(s); }\n", "print does not support"),
+        ("fun main() { let m = [\"a\": 1]; print(m); }\n", "print does not support"),
         ("fun main() { print((7).toFixed(1)); }\n", "unknown method 'toFixed' on value of type Int"),
         ("fun main() { print((1.5).unknown()); }\n", "unknown float method 'unknown'"),
     ];
@@ -6362,4 +6362,121 @@ fun main() -> ! {
         let err = compile_to_c(src).unwrap_err();
         assert!(err.contains(needle), "source:\n{src}\nexpected '{needle}', got:\n{err}");
     }
+}
+
+#[test]
+fn e2e_local_const_and_optional_fallible_printing_asan() {
+    let src = r#"
+fun maybe(ok: bool) -> int? {
+    if ok {
+        return 42;
+    }
+    return null;
+}
+
+fun twice(n: int) -> int! {
+    if n < 0 {
+        fail "negative";
+    }
+    return n * 2;
+}
+
+fun main() {
+    const base = 20;
+    const limit: int = base + 1;
+    let a = maybe(true);
+    let b = maybe(false);
+    let c = twice(1);
+    let d = twice(-1);
+    print(limit);
+    print(a);
+    print(b);
+    print(c);
+    print(d);
+    print(str(a));
+    print(format("%s | %s", b, d));
+}
+"#;
+    let (code, stdout, stderr) = run_c_program_asan("e2e_local_const_opt_res_print", src);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        stdout.trim(),
+        "21\n42\nnull\nok: 2\nerror: negative\n42\nnull | error: negative",
+        "stderr:\n{stderr}"
+    );
+
+    let bad = "fun main() { const x = 1; x = 2; print(x); }\n";
+    let err = compile_to_c(bad).unwrap_err();
+    assert!(err.contains("cannot assign to immutable 'let' variable 'x'"), "got:\n{err}");
+
+    let bad_fs = "import core.fs;\nfun main() { let x = fs.readTxt(\"x\"); }\n";
+    let err_fs = compile_to_c(bad_fs).unwrap_err();
+    assert!(
+        err_fs.contains("unknown fs function 'readTxt' (did you mean 'readText'?)"),
+        "got:\n{err_fs}"
+    );
+}
+
+#[test]
+fn e2e_fs_text_aliases_asan() {
+    let path = std::env::temp_dir().join(format!("cune_fs_text_alias_{}.txt", std::process::id()));
+    let path_s = path.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    let src = format!(
+        r#"
+import core.fs;
+
+fun main() -> ! {{
+    fs.writeText("{path_s}", "hello")?;
+    fs.appendText("{path_s}", " world")?;
+    let text = fs.readText("{path_s}")?;
+    print(text);
+    fs.remove("{path_s}")?;
+}}
+"#
+    );
+    let (code, stdout, stderr) = run_c_program_asan("e2e_fs_text_alias", &src);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(stdout.trim(), "hello world", "stderr:\n{stderr}");
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn e2e_memory_graph_stress_asan() {
+    let src = r#"
+class Node(pub let id: int) {
+    pub var next: Node? = null;
+    pub var peers: [Node] = [];
+    pub var tags: {str} = {};
+    pub var meta: [str: str] = [:];
+}
+
+fun main() {
+    let before = gc.live();
+    var i = 0;
+    for i in 0..250 {
+        var a = new Node(i);
+        var b = new Node(i + 1);
+        a.next = b;
+        b.next = a;
+        a.peers.append(b);
+        b.peers.append(a);
+        a.tags.add("a");
+        b.tags.add("b");
+        a.meta.set("k", "v");
+        b.meta.set("k", "w");
+        if i % 3 == 0 {
+            a.next = null;
+            b.next = null;
+        } else if i % 3 == 1 {
+            a.peers.append(a);
+            b.next = null;
+        }
+    }
+    gc.sweep();
+    print(gc.live() - before);
+}
+"#;
+    let (code, stdout, stderr) = run_c_program_asan("e2e_memory_graph_stress", src);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(stdout.trim(), "0", "stdout:\n{stdout}\nstderr:\n{stderr}");
 }

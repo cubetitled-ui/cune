@@ -1,5 +1,7 @@
 # Research: automatic memory without GC, without a VM, and without memory syntax in the language
 
+> Historical research note. The current normative specification is [`CUNE_LANGUAGE.md`](CUNE_LANGUAGE.md).
+
 > **Status:** formal research + algorithmic simulation in Python (`mem_sim.py`).
 > This is **not** a production native compiler and **not** a nanosecond benchmark. All boundaries, limitations, and unverified places are listed explicitly below.
 

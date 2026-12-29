@@ -1,5 +1,7 @@
 # cune memory improvement plan (after finishing `Set<float>/<Class>`)
 
+> Historical research note. The current normative specification is [`CUNE_LANGUAGE.md`](CUNE_LANGUAGE.md).
+
 Based on reading the actual code in `runtime/src/lib.rs` and `compiler/src/llvm_codegen.rs`
 (2026-12-24, before the subagent's `Set` changes).
 

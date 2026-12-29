@@ -1,5 +1,7 @@
 # Design v2: memory, concurrency, OOP, simplicity
 
+> Historical research note. The current normative specification is [`CUNE_LANGUAGE.md`](CUNE_LANGUAGE.md).
+
 > Status: working document. Continues `memory_architecture_research.md`.
 > Everything marked **[VERIFIED]** was actually built and run; everything else is design, not fact.
 

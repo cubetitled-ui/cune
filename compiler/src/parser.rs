@@ -584,7 +584,9 @@ impl Parser {
     fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
         let span = self.peek().span;
         match self.peek().kind {
-            TokenKind::KwLet | TokenKind::KwVar => {
+            TokenKind::KwLet | TokenKind::KwVar | TokenKind::KwConst => {
+                // A local `const` is an immutable local binding. Top-level
+                // `const` remains a compile-time constant evaluated by sema.
                 let is_var = self.eat(&TokenKind::KwVar);
                 if !is_var {
                     self.advance();

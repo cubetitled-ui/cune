@@ -1,5 +1,7 @@
 # cune ergonomics: research and roadmap
 
+> Historical research note. The current normative specification is [`CUNE_LANGUAGE.md`](CUNE_LANGUAGE.md).
+
 Date: 2026-12-28. Goal: make writing cune code easier without losing speed or
 making memory worse. Everything marked "done" is verified by tests/runs.
 

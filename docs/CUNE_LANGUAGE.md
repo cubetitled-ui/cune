@@ -1,7 +1,8 @@
 # The cune language — reference
 
-> Status: v1 prototype (2026-12-28). Compiler `cunec` (Rust + LLVM 21), runtime `libcune_rt.a` (Rust).
-> This document describes the **implemented** subset, not a wish list. Limitations are listed at the end.
+> Status: normative v1 specification (2026-12-29). Compiler `cunec` (Rust + LLVM 21), runtime `libcune_rt.a` (Rust).
+> This document describes the implemented subset, not a wish list. Limitations are listed at the end.
+> Other documents under `docs/` are historical research notes and do not override this specification.
 
 ## 1. Running
 
@@ -84,7 +85,17 @@ fun main() {
 }
 ```
 
-`const` is declared at the top level, evaluated at compile time (LLVM folds the expression) and has no runtime overhead. A constant may refer to literals and previously declared constants; `pub const` is available when a module is imported. The type may be given explicitly (`const X: int = 1;`).
+At the top level, `const` is evaluated at compile time (LLVM folds the expression) and has no runtime overhead. A top-level constant may refer to literals and previously declared constants; `pub const` is available when a module is imported. The type may be given explicitly (`const X: int = 1;`).
+
+Inside a function, `const` declares an immutable local binding and is an alias for `let`:
+
+```cune
+fun main() {
+    const limit = 10;
+    const step: int = 2;
+    print(limit + step);
+}
+```
 
 ## 5. Operators
 
@@ -353,15 +364,15 @@ Messages must be sendable (values, enums, deeply immutable classes); a mutable `
 
 ## 15. Built-ins and modules
 
-- `print(x)`, `eprint(x)`, `assert(cond)` / `assert(cond, msg)`, `format(template, ...)`, `sys.args() -> [str]`, `sys.env(key) -> str?`, `sys.exit(code)`. `print`/`eprint` accept `int`, `float`, `bool`, `str`, `Path`, `enum`, `class`, `[T]`, `fun`; for `T?`/`T!` the value must first be unwrapped (`or`, `?`, `if let`) — otherwise it is a compile error.
+- `print(x)`, `eprint(x)`, `assert(cond)` / `assert(cond, msg)`, `format(template, ...)`, `sys.args() -> [str]`, `sys.env(key) -> str?`, `sys.exit(code)`. `print`/`eprint` accept `int`, `float`, `bool`, `str`, `Path`, `enum`, `class`, `[T]`, `fun`, and printable `T?`/`T!` values. An optional prints as the value or `null`; a fallible value prints as `ok: <value>` or `error: <message>`.
 - `math`: `math.abs`, `math.min`, `math.max`, `math.clamp`, `math.sqrt`, `math.pow`, `math.floor`, `math.ceil`, `math.round`, `math.sin`, `math.cos`, `math.tan`, `math.log`, `math.pi()`.
 - Python-like conversions:
   - `int(text) -> int!` — parse a string (error on non-numbers); alias `parseInt(text)`.
   - `int(n)` for `int` — as is; `int(f)` for `float` — truncate the fractional part (toward zero).
   - `float(text) -> float!` — parse a string; alias `parseFloat(text)`. `float(4)` → `4.0`.
-  - `str(x)` — to a string for `int`, `float`, `bool`, `str`, `enum`, `class`, `[T]`.
+  - `str(x)` — to a string for `int`, `float`, `bool`, `str`, `enum`, `class`, `[T]`, and printable `T?`/`T!` values (optional: value or `null`; fallible: `ok: <value>` or `error: <message>`).
 - `import core.fs;` / `core.io;` / `core.json;` / `core.toml;` / `core.csv;` / `core.sys;` / `core.math;` / `core.time;` / `core.rand;` / `core.path;` (an unknown `core.*` is rejected at compile time).
-- `fs`: `read`, `readBytes` (`[int]!`, bytes 0..255), `readRaw` (`str!`, raw bytes for `byteLen`/`byteAt`/`u64At`), `write`, `writeBytes(path, bytes: [int])`, `writeInts(path, values: [int])` (8 LE bytes per element), `append`, `exists`, `isDir`, `isFile`, `size`, `listDir`, `mkdir`, `copy`, `rename`, `remove`, `removeAll` (accept `str` or `Path`).
+- `fs`: `read` / `readText`, `readBytes` (`[int]!`, bytes 0..255), `readRaw` (`str!`, raw bytes for `byteLen`/`byteAt`/`u64At`), `write` / `writeText`, `writeBytes(path, bytes: [int])`, `writeInts(path, values: [int])` (8 LE bytes per element), `append` / `appendText`, `exists`, `isDir`, `isFile`, `size`, `listDir`, `mkdir`, `copy`, `rename`, `remove`, `removeAll` (accept `str` or `Path`).
 - `io`: `readLine() -> str?`, `readAll() -> str!`, `readBytes() -> [int]!` (all bytes of stdin, 0..255), `write(s)`, `writeln(s)`, `ewrite(s)`, `writeBytes(bytes: [int])` (byte-by-byte write to stdout without the `/dev/stdout` path), `flush()`.
 - `sys`: `args() -> [str]`, `env(key) -> str?`, `home() -> str?`, `cwd() -> str!`, `chdir(p) -> !`, `platform() -> str`, `arch() -> str`, `pid() -> int`, `exec(cmd, args) -> int!`, `capture(cmd, args) -> str!`, `exit(code)`.
 - `math`: `abs`, `sign`, `min`, `max`, `clamp`, `sqrt`, `pow`, `floor`, `ceil`, `round`, `trunc`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `hypot`, `exp`, `log`, `log2`, `log10`, `pi()`, `e()`, `tau()`.
@@ -483,8 +494,8 @@ How it works:
 
 - No async scheduler; a task = an OS thread (parallel `.parMap` is implemented on top of OS threads with sendable-capture checks).
 - No built-in regex engine, bigint or printf formatting (`printf("%.3f")`); for floats there is `.toFixed(n)`, for strings — `.padLeft`/`.padRight`/interpolation.
-- No `const` inside functions — only top-level `const`; a constant can refer only to literals and previously declared constants.
-- `print`/`str` do not format `Optional`/`Fallible`/`Set`/`Map`/`Channel`/`File`; for these the value must be unwrapped/converted.
+- Top-level `const` can refer only to literals and previously declared constants. A local `const` is simply an immutable local binding.
+- `print`/`str` do not format `Set`/`Map`/`Channel`/`File`; `Optional` and `Fallible` values are supported (`null`; `ok: <value>` / `error: <message>`).
 - `.bytes()` materializes every byte as `i64` (8 bytes per input byte) — for large data prefer `byteLen`/`byteAt`/`byteSlice`/`u64At`/`readRaw`.
 - Closures capture variables by value (not by reference); capturing `File` is forbidden.
 - `Set` supports `int`, `float`, `str`, `class`; `Map` does not support nested collections, `trait`, `optional` or `fun` as values.

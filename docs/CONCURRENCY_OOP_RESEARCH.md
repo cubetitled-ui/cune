@@ -1,5 +1,7 @@
 # Research v2: concurrency, OOP, and the cost of simplicity
 
+> Historical research note. The current normative specification is [`CUNE_LANGUAGE.md`](CUNE_LANGUAGE.md).
+
 > Continuation of `memory_architecture_research.md`. Core spec — `DESIGN_v2.md`.
 > Legend: **[VERIFIED]** = built and run in this session; **[DESIGN]** = thought through, but not implemented.
 

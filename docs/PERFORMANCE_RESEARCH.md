@@ -1,5 +1,7 @@
 # Performance research: where the time goes and what to do about it
 
+> Historical research note. The current normative specification is [`CUNE_LANGUAGE.md`](CUNE_LANGUAGE.md).
+
 > All numbers are my runs on this machine (gcc 15.2, `-O2`), with variance between runs.
 > **[VERIFIED]** = measured; **[DESIGN]** = estimate/plan, not implemented.
 > Language model: `docs/LANGUAGE_MODEL_V3.md` (classes are references, built-in values, `var fn`).

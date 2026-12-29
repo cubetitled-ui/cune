@@ -686,14 +686,14 @@ impl LlvmCodegen {
                         let _ = writeln!(self.body, "  {r} = call i1 @cune_fs_is_file(ptr {p})");
                         return r;
                     }
-                    ("fs", "write") if args.len() == 2 => {
+                    ("fs", "write") | ("fs", "writeText") if args.len() == 2 => {
                         let p = self.emit_expr(&args[0].value, Some(&LTy::Str));
                         let c = self.emit_expr(&args[1].value, Some(&LTy::Str));
                         let r = self.reg();
                         let _ = writeln!(self.body, "  {r} = call %CuneUnitRes @cune_fs_write(ptr {p}, ptr {c})");
                         return r;
                     }
-                    ("fs", "append") if args.len() == 2 => {
+                    ("fs", "append") | ("fs", "appendText") if args.len() == 2 => {
                         let p = self.emit_expr(&args[0].value, Some(&LTy::Str));
                         let c = self.emit_expr(&args[1].value, Some(&LTy::Str));
                         let r = self.reg();
@@ -1238,7 +1238,7 @@ impl LlvmCodegen {
                         let _ = writeln!(self.body, "  {r3} = insertvalue %CuneRes_ptr {r2}, %CuneError {e}, 2");
                         return r3;
                     }
-                    ("fs", "read") if args.len() == 1 => {
+                    ("fs", "read") | ("fs", "readText") if args.len() == 1 => {
                         let p = self.emit_expr(&args[0].value, Some(&LTy::Str));
                         let okp = self.reg();
                         let errp = self.reg();

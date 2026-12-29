@@ -516,6 +516,91 @@ impl LlvmCodegen {
                 let _ = writeln!(buf, "  {msg} = extractvalue %CuneError {val}, 0");
                 let _ = writeln!(buf, "  {r} = call ptr @cune_fmt_str(ptr {msg})");
             }
+            LTy::Opt(inner) => {
+                let ir = ty.ir_ty();
+                let has = self.reg();
+                let payload = self.reg();
+                let slot = self.reg();
+                let some_l = self.lbl("fmt_opt_some");
+                let none_l = self.lbl("fmt_opt_none");
+                let end_l = self.lbl("fmt_opt_end");
+                let _ = writeln!(buf, "  {has} = extractvalue {ir} {val}, 0");
+                let _ = writeln!(buf, "  {payload} = extractvalue {ir} {val}, 1");
+                let _ = writeln!(buf, "  {slot} = alloca ptr");
+                let _ = writeln!(buf, "  br i1 {has}, label %{some_l}, label %{none_l}");
+                let _ = writeln!(buf, "{some_l}:");
+                let formatted = self.fmt_value_into(buf, &payload, inner, debug);
+                let _ = writeln!(buf, "  store ptr {formatted}, ptr {slot}");
+                let _ = writeln!(buf, "  br label %{end_l}");
+                let _ = writeln!(buf, "{none_l}:");
+                let null_s = self.emit_str_ptr("null");
+                let null_f = self.reg();
+                let _ = writeln!(buf, "  {null_f} = call ptr @cune_fmt_str(ptr {null_s})");
+                let _ = writeln!(buf, "  store ptr {null_f}, ptr {slot}");
+                let _ = writeln!(buf, "  br label %{end_l}");
+                let _ = writeln!(buf, "{end_l}:");
+                let _ = writeln!(buf, "  {r} = load ptr, ptr {slot}");
+            }
+            LTy::Res(inner) => {
+                let ir = ty.ir_ty();
+                let ok = self.reg();
+                let payload = self.reg();
+                let err = self.reg();
+                let msg = self.reg();
+                let slot = self.reg();
+                let prefix_ok = self.emit_str_ptr("ok: ");
+                let prefix_err = self.emit_str_ptr("error: ");
+                let ok_l = self.lbl("fmt_res_ok");
+                let err_l = self.lbl("fmt_res_err");
+                let end_l = self.lbl("fmt_res_end");
+                let _ = writeln!(buf, "  {ok} = extractvalue {ir} {val}, 0");
+                let _ = writeln!(buf, "  {payload} = extractvalue {ir} {val}, 1");
+                let _ = writeln!(buf, "  {err} = extractvalue {ir} {val}, 2");
+                let _ = writeln!(buf, "  {msg} = extractvalue %CuneError {err}, 0");
+                let _ = writeln!(buf, "  {slot} = alloca ptr");
+                let _ = writeln!(buf, "  br i1 {ok}, label %{ok_l}, label %{err_l}");
+                let _ = writeln!(buf, "{ok_l}:");
+                let formatted = self.fmt_value_into(buf, &payload, inner, debug);
+                let ok_full = self.reg();
+                let _ = writeln!(buf, "  {ok_full} = call ptr @cune_str_cat(ptr {prefix_ok}, ptr {formatted})");
+                let _ = writeln!(buf, "  store ptr {ok_full}, ptr {slot}");
+                let _ = writeln!(buf, "  br label %{end_l}");
+                let _ = writeln!(buf, "{err_l}:");
+                let err_full = self.reg();
+                let _ = writeln!(buf, "  {err_full} = call ptr @cune_str_cat(ptr {prefix_err}, ptr {msg})");
+                let _ = writeln!(buf, "  store ptr {err_full}, ptr {slot}");
+                let _ = writeln!(buf, "  br label %{end_l}");
+                let _ = writeln!(buf, "{end_l}:");
+                let _ = writeln!(buf, "  {r} = load ptr, ptr {slot}");
+            }
+            LTy::UnitRes => {
+                let ok = self.reg();
+                let err = self.reg();
+                let msg = self.reg();
+                let slot = self.reg();
+                let ok_l = self.lbl("fmt_ures_ok");
+                let err_l = self.lbl("fmt_ures_err");
+                let end_l = self.lbl("fmt_ures_end");
+                let _ = writeln!(buf, "  {ok} = extractvalue %CuneUnitRes {val}, 0");
+                let _ = writeln!(buf, "  {err} = extractvalue %CuneUnitRes {val}, 1");
+                let _ = writeln!(buf, "  {slot} = alloca ptr");
+                let _ = writeln!(buf, "  br i1 {ok}, label %{ok_l}, label %{err_l}");
+                let _ = writeln!(buf, "{ok_l}:");
+                let ok_s = self.emit_str_ptr("ok");
+                let ok_f = self.reg();
+                let _ = writeln!(buf, "  {ok_f} = call ptr @cune_fmt_str(ptr {ok_s})");
+                let _ = writeln!(buf, "  store ptr {ok_f}, ptr {slot}");
+                let _ = writeln!(buf, "  br label %{end_l}");
+                let _ = writeln!(buf, "{err_l}:");
+                let prefix = self.emit_str_ptr("error: ");
+                let full = self.reg();
+                let _ = writeln!(buf, "  {msg} = call ptr @cune_fmt_str(ptr {err})");
+                let _ = writeln!(buf, "  {full} = call ptr @cune_str_cat(ptr {prefix}, ptr {msg})");
+                let _ = writeln!(buf, "  store ptr {full}, ptr {slot}");
+                let _ = writeln!(buf, "  br label %{end_l}");
+                let _ = writeln!(buf, "{end_l}:");
+                let _ = writeln!(buf, "  {r} = load ptr, ptr {slot}");
+            }
             _ => {
                 let e = self.emit_str_ptr("");
                 let _ = writeln!(buf, "  {r} = call ptr @cune_fmt_str(ptr {e})");

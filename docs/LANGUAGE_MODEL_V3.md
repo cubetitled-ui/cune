@@ -1,5 +1,7 @@
 # Language model based on the cune sketch (v3)
 
+> Historical research note. The current normative specification is [`CUNE_LANGUAGE.md`](CUNE_LANGUAGE.md).
+
 > This document describes **your** model from the sketch, not mine. I adapt:
 > I apply the conclusions of the memory research only where they are compatible with your taste.
 

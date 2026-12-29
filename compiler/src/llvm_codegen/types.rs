@@ -27,12 +27,12 @@ impl LlvmCodegen {
             if let Expr::Ident(m, _) = object.as_ref() {
                 match (m.as_str(), field.as_str()) {
                     ("json", "write") if args.len() >= 2 => return LTy::UnitRes,
-                    ("json", "write") | ("csv", "write") | ("fs", "read") | ("fs", "readRaw")
+                    ("json", "write") | ("csv", "write") | ("fs", "read") | ("fs", "readText") | ("fs", "readRaw")
                     | ("io", "readAll") | ("sys", "cwd") | ("sys", "capture") | ("path", "abs") => {
                         return LTy::Res(Box::new(LTy::Str));
                     }
                     ("fs", "readBytes") | ("io", "readBytes") => return LTy::Res(Box::new(LTy::Array(Box::new(LTy::Int)))),
-                    ("fs", "write") | ("fs", "append") | ("fs", "writeBytes") | ("fs", "writeInts") | ("fs", "remove") | ("fs", "removeAll")
+                    ("fs", "write") | ("fs", "writeText") | ("fs", "append") | ("fs", "appendText") | ("fs", "writeBytes") | ("fs", "writeInts") | ("fs", "remove") | ("fs", "removeAll")
                     | ("fs", "mkdir") | ("fs", "copy") | ("fs", "rename") | ("sys", "chdir")
                     | ("fs", "forEachLine") => {
                         return LTy::UnitRes;

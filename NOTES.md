@@ -554,3 +554,23 @@ no words about memory in the code, OOP + multithreading, micro-runtime allowed.
 - Translated all tracked Markdown documentation into English, including `README.md`, `AGENTS.md`, `CONTRIBUTING.md`, `NOTES.md`, `docs/*.md`.
 - Translated Russian comments in `examples/tour.cn`; intentional Cyrillic Unicode test literals remain unchanged.
 - Checks: `compiler` 1 unit + 157 integration passed; `cune` 9 unit + 8 CLI passed.
+
+## 2026-12-29 (ergonomics, stdlib aliases, diagnostics, memory stress)
+
+- Added local `const` inside functions as an immutable local binding; top-level `const` stays a compile-time constant.
+- Extended `print`, `eprint`, `format("%s")` and `str()` to printable `Optional` / `Fallible` values:
+  - `T?` prints the value or `null`;
+  - `T!` prints `ok: <value>` or `error: <message>`;
+  - unit fallible prints `ok` or `error: <message>`.
+- Added ergonomic file aliases `fs.readText`, `fs.writeText`, `fs.appendText` (same runtime behavior as `read`/`write`/`append`).
+- Added `did you mean` suggestions for unknown `fs.*` and `path.*` functions.
+- Marked `docs/CUNE_LANGUAGE.md` as the normative v1 specification; marked the other design/research docs as historical research notes.
+- Added `docs/MEMORY_MODEL.md` with the ownership invariants and the current verification scope.
+- Added integration tests:
+  - local `const`, immutable-local error and printable `Optional`/`Fallible`;
+  - `fs` text aliases;
+  - deterministic memory-graph stress: 250 cyclic objects with `Node?`, `[Node]`, `{str}` and `[str: str]` fields, then `gc.sweep()` and `gc.live() - before == 0`.
+- Checks:
+  - `CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path compiler/Cargo.toml --release -j 1 -- --test-threads=1`: 1 unit + 160 integration passed.
+  - `CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path cune/Cargo.toml --release -j 1`: 9 unit + 8 CLI passed.
+  - Observed one intermittent TSan report in the existing `e2e_channel_shared_immutable_class_tsan` test around shared-slab address reuse; the test passes standalone and the full suite passes on rerun. Runtime code was not changed in this step.

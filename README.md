@@ -38,10 +38,13 @@ no C codegen, no C runtime.
 - `while cond { ... }` as an alias for the conditional loop; float scientific notation (`1.5e-03`);
   bitwise operators `& | ^ << >> >>> ~`; indexing without parentheses around `&`.
 - Clear compilation errors instead of invalid LLVM IR: calling an unknown method on a primitive,
-  printing `Optional`/`Fallible` without unwrapping it.
+  and `did you mean` suggestions for unknown identifiers and module functions.
+- Local `const` inside functions, `print`/`str` for printable `Optional`/`Fallible` values,
+  and `fs.readText`/`writeText`/`appendText` aliases.
 
-The full list of features and limitations: [`docs/CUNE_LANGUAGE.md`](docs/CUNE_LANGUAGE.md).
-Ergonomics research and roadmap: [`docs/ERGONOMICS.md`](docs/ERGONOMICS.md).
+The full list of features and limitations: [`docs/CUNE_LANGUAGE.md`](docs/CUNE_LANGUAGE.md) (normative v1 specification).
+Memory model and ownership invariants: [`docs/MEMORY_MODEL.md`](docs/MEMORY_MODEL.md).
+Ergonomics research and roadmap: [`docs/ERGONOMICS.md`](docs/ERGONOMICS.md) (historical research note).
 
 ## Quick start
 
