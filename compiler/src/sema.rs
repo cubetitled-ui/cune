@@ -29,6 +29,7 @@ pub enum Ty {
     Class(String),
     Trait(String),
     Array(Box<Ty>),
+    Bytes,
     Set(Box<Ty>),
     Map(Box<Ty>, Box<Ty>),
     Chan(Box<Ty>),
@@ -79,6 +80,7 @@ impl Ty {
                 "float" => Ty::Float,
                 "bool" => Ty::Bool,
                 "str" => Ty::Str,
+                "Bytes" => Ty::Bytes,
                 "Path" => Ty::Path,
                 "File" => Ty::File,
                 "Error" => Ty::Error,
@@ -186,6 +188,7 @@ impl Checker {
                     | Ty::Enum(_)
                     | Ty::Class(_)
                     | Ty::Array(_)
+                    | Ty::Bytes
                     | Ty::Fn(..)
                     | Ty::Unit
                     | Ty::Unknown
@@ -212,6 +215,7 @@ impl Checker {
                     | Ty::Enum(_)
                     | Ty::Class(_)
                     | Ty::Array(_)
+                    | Ty::Bytes
                     | Ty::Unit
                     | Ty::Unknown
             ),
@@ -575,6 +579,7 @@ impl Checker {
                         | Ty::Str
                         | Ty::Enum(_)
                         | Ty::Path
+                        | Ty::Bytes
                         | Ty::Class(_)
                         | Ty::Unknown
                 ) {
@@ -590,7 +595,7 @@ impl Checker {
                 self.validate_ty(inner, span);
                 if matches!(
                     inner.as_ref(),
-                    Ty::Optional(_) | Ty::Fn(_, _) | Ty::Trait(_) | Ty::Array(_) | Ty::Set(_) | Ty::Map(_, _) | Ty::Chan(_) | Ty::File
+                    Ty::Optional(_) | Ty::Fn(_, _) | Ty::Trait(_) | Ty::Array(_) | Ty::Bytes | Ty::Set(_) | Ty::Map(_, _) | Ty::Chan(_) | Ty::File
                 ) {
                     self.err(
                         span,
@@ -722,8 +727,8 @@ impl Checker {
             Ty::Optional(inner) | Ty::Chan(inner) | Ty::Fallible(inner) => {
                 self.is_sendable(inner, visited)
             }
-            // Reference arrays, Sets, Maps, OS File handles, and dyn Traits cannot safely cross tasks.
-            Ty::Array(_) | Ty::Set(_) | Ty::Map(_, _) | Ty::File | Ty::Trait(_) | Ty::Fn(_, _) | Ty::Unknown => false,
+            // Reference arrays, Bytes, Sets, Maps, OS File handles, and dyn Traits cannot safely cross tasks.
+            Ty::Array(_) | Ty::Bytes | Ty::Set(_) | Ty::Map(_, _) | Ty::File | Ty::Trait(_) | Ty::Fn(_, _) | Ty::Unknown => false,
             Ty::Class(name) => {
                 if !visited.insert(name.clone()) {
                     return true;
@@ -966,12 +971,13 @@ impl Checker {
                 let (k_ty_opt, elem_ty) = if let Some(_) = key_var {
                     match iter_ty {
                         Ty::Array(inner) => (Some(Ty::Int), *inner),
+                        Ty::Bytes => (Some(Ty::Int), Ty::Int),
                         Ty::Map(k, v) => (Some(*k), *v),
                         Ty::Unknown => (Some(Ty::Unknown), Ty::Unknown),
                         other => {
                             self.err(
                                 *span,
-                                format!("two-variable 'for k, v in ...' requires an array or Map, got {other:?}"),
+                                format!("two-variable 'for k, v in ...' requires an array, Bytes, or Map, got {other:?}"),
                             );
                             (Some(Ty::Unknown), Ty::Unknown)
                         }
@@ -979,13 +985,14 @@ impl Checker {
                 } else {
                     let elem = match iter_ty {
                         Ty::Array(inner) => *inner,
+                        Ty::Bytes => Ty::Int,
                         Ty::Set(inner) => *inner,
                         Ty::Map(k, _) => *k,
                         Ty::Unknown => Ty::Unknown,
                         other => {
                             self.err(
                                 *span,
-                                format!("cannot iterate over value of type {other:?} (expected Array, Set, Map, or range)"),
+                                format!("cannot iterate over value of type {other:?} (expected Array, Bytes, Set, Map, or range)"),
                             );
                             Ty::Unknown
                         }
@@ -1112,6 +1119,7 @@ impl Checker {
                 self.check_expr(index);
                 match obj_ty {
                     Ty::Array(inner) => *inner,
+                    Ty::Bytes => Ty::Int,
                     _ => Ty::Unknown,
                 }
             }
@@ -1163,6 +1171,7 @@ impl Checker {
                             | "str"
                             | "format"
                             | "openFile"
+                            | "Bytes"
                             | "Path"
                             | "File"
                             | "spawn"
@@ -2153,6 +2162,30 @@ impl Checker {
                                 }
                             };
                         }
+                        if mod_name == "Bytes" {
+                            return match field.as_str() {
+                                "new" => {
+                                    if !args.is_empty() {
+                                        self.err(*span, format!("'Bytes.new' expects 0 arguments, got {}", args.len()));
+                                    }
+                                    Ty::Bytes
+                                }
+                                "withCap" => {
+                                    if args.len() != 1 {
+                                        self.err(*span, format!("'Bytes.withCap' expects 1 argument, got {}", args.len()));
+                                    } else if let Some(t) = arg_tys.first() {
+                                        if !self.ty_compatible(&Ty::Int, t) {
+                                            self.err(*span, format!("'Bytes.withCap' expects int capacity, got {t:?}"));
+                                        }
+                                    }
+                                    Ty::Bytes
+                                }
+                                _ => {
+                                    self.err(*span, format!("unknown Bytes constructor '{field}' (expected 'new' or 'withCap')"));
+                                    Ty::Unknown
+                                }
+                            };
+                        }
                         if mod_name == "path" {
                             let check_str = |this: &mut Self, i: usize| {
                                 if let Some(t) = arg_tys.get(i) {
@@ -2390,10 +2423,11 @@ impl Checker {
                             | "reverse" | "slice" | "byteSlice" | "padLeft" | "padRight" => Ty::Str,
                             "split" | "chars" | "lines" => Ty::Array(Box::new(Ty::Str)),
                             "bytes" => Ty::Array(Box::new(Ty::Int)),
+                            "toBytes" => Ty::Bytes,
                             "contains" | "startsWith" | "endsWith" => Ty::Bool,
                             _ => {
                                 const STR_METHODS: &[&str] = &[
-                                    "len", "count", "byteAt", "byteLen", "byteSlice", "u64At", "isEmpty", "find", "findFrom",
+                                    "len", "count", "byteAt", "byteLen", "byteSlice", "bytes", "toBytes", "u64At", "isEmpty", "find", "findFrom",
                                     "trim", "strip", "replace", "upper", "lower", "repeat",
                                     "reverse", "slice", "padLeft", "padRight", "split", "chars",
                                     "lines", "contains", "startsWith", "endsWith",
@@ -2430,6 +2464,73 @@ impl Checker {
                                 format!("cannot directly mutate collection '{name}' while iterating over it in 'for'"),
                             );
                         }
+                    }
+                    if matches!(&obj_ty, Ty::Bytes) {
+                        return match field.as_str() {
+                            "len" => {
+                                if !args.is_empty() {
+                                    self.err(*span, format!("'Bytes.len' expects 0 arguments, got {}", args.len()));
+                                }
+                                Ty::Int
+                            }
+                            "isEmpty" => {
+                                if !args.is_empty() {
+                                    self.err(*span, format!("'Bytes.isEmpty' expects 0 arguments, got {}", args.len()));
+                                }
+                                Ty::Bool
+                            }
+                            "clear" => {
+                                if !args.is_empty() {
+                                    self.err(*span, format!("'Bytes.clear' expects 0 arguments, got {}", args.len()));
+                                }
+                                Ty::Unit
+                            }
+                            "pop" => {
+                                if !args.is_empty() {
+                                    self.err(*span, format!("'Bytes.pop' expects 0 arguments, got {}", args.len()));
+                                }
+                                Ty::Optional(Box::new(Ty::Int))
+                            }
+                            "toStr" => {
+                                if !args.is_empty() {
+                                    self.err(*span, format!("'Bytes.toStr' expects 0 arguments, got {}", args.len()));
+                                }
+                                Ty::Fallible(Box::new(Ty::Str))
+                            }
+                            "reserve" | "append" => {
+                                if args.len() != 1 {
+                                    self.err(*span, format!("'Bytes.{field}' expects 1 argument, got {}", args.len()));
+                                } else if let Some(at) = arg_tys.first() {
+                                    if !self.ty_compatible(&Ty::Int, at) {
+                                        self.err(*span, format!("'Bytes.{field}' expects int, got {at:?}"));
+                                    }
+                                }
+                                Ty::Unit
+                            }
+                            "slice" => {
+                                if args.len() != 2 {
+                                    self.err(*span, format!("'Bytes.slice' expects 2 arguments, got {}", args.len()));
+                                } else {
+                                    for (i, at) in arg_tys.iter().enumerate() {
+                                        if !self.ty_compatible(&Ty::Int, at) {
+                                            self.err(*span, format!("'Bytes.slice' argument {} expects int, got {at:?}", i + 1));
+                                        }
+                                    }
+                                }
+                                Ty::Bytes
+                            }
+                            _ => {
+                                const BYTES_METHODS: &[&str] = &[
+                                    "len", "isEmpty", "reserve", "clear", "append", "pop", "slice", "toStr",
+                                ];
+                                if let Some(sug) = Self::did_you_mean(field, BYTES_METHODS.iter().copied()) {
+                                    self.err(*span, format!("unknown Bytes method '{field}' (did you mean '{sug}'?)"));
+                                } else {
+                                    self.err(*span, format!("unknown Bytes method '{field}'"));
+                                }
+                                Ty::Unknown
+                            }
+                        };
                     }
                     if let Ty::Array(inner) = &obj_ty {
                         if field == "reduce" && args.len() == 2 {
@@ -2591,11 +2692,22 @@ impl Checker {
                                 }
                             } else if args.len() == 1 {
                                 let at = self.check_expr(&args[0].value);
-                                if !matches!(at, Ty::Fn(..) | Ty::Unknown) {
-                                    self.err(
-                                        *span,
-                                        format!("'.{field}' comparator must be a function, got {at:?}"),
-                                    );
+                                match at {
+                                    Ty::Fn(ps, _) => {
+                                        if ps.len() != 2 {
+                                            self.err(
+                                                *span,
+                                                format!("'.{field}' comparator must take 2 parameters, got {}", ps.len()),
+                                            );
+                                        }
+                                    }
+                                    Ty::Unknown => {}
+                                    _ => {
+                                        self.err(
+                                            *span,
+                                            format!("'.{field}' comparator must be a function, got {at:?}"),
+                                        );
+                                    }
                                 }
                             }
                             return if field == "sorted" {
@@ -2996,18 +3108,77 @@ impl Checker {
                                 format!("spawn expects 2 or 3 arguments (worker, ch[, ch2]), got {}", args.len()),
                             );
                         } else {
-                            if !matches!(&args[0].value, Expr::Ident(..)) {
-                                self.err(*span, "spawn first argument must be a function name");
-                            } else {
-                                let _ = self.check_expr(&args[0].value);
-                            }
-                            for a in &args[1..] {
-                                let at = self.check_expr(&a.value);
-                                if !matches!(at, Ty::Chan(_) | Ty::Unknown) {
-                                    self.err(
-                                        *span,
-                                        format!("spawn channel argument must be Channel<T>, got {at:?}"),
-                                    );
+                            let arg_tys: Vec<Ty> = args[1..]
+                                .iter()
+                                .map(|a| {
+                                    let at = self.check_expr(&a.value);
+                                    if !matches!(at, Ty::Chan(_) | Ty::Unknown) {
+                                        self.err(
+                                            *span,
+                                            format!("spawn channel argument must be Channel<T>, got {at:?}"),
+                                        );
+                                    }
+                                    at
+                                })
+                                .collect();
+                            match &args[0].value {
+                                Expr::Ident(fname, fspan) => {
+                                    let shadowed = self.lookup(fname).is_some();
+                                    let sig = if !shadowed {
+                                        self.fns.get(fname).cloned()
+                                    } else {
+                                        None
+                                    };
+                                    match sig {
+                                        Some((fparams, fret)) => {
+                                            if fparams.len() != arg_tys.len() {
+                                                self.err(
+                                                    *fspan,
+                                                    format!(
+                                                        "spawn worker '{fname}' expects {} channel argument(s), got {}",
+                                                        fparams.len(),
+                                                        arg_tys.len()
+                                                    ),
+                                                );
+                                            }
+                                            if !matches!(fret, RetType::Unit) {
+                                                self.err(
+                                                    *fspan,
+                                                    format!(
+                                                        "spawn worker '{fname}' must have unit return type"
+                                                    ),
+                                                );
+                                            }
+                                            for (i, (fp, at)) in
+                                                fparams.iter().zip(arg_tys.iter()).enumerate()
+                                            {
+                                                let expected = Ty::from_type_expr(
+                                                    &fp.ty,
+                                                    &self.enum_names,
+                                                    &self.class_names,
+                                                    &self.trait_names,
+                                                );
+                                                if !self.ty_compatible(&expected, at) {
+                                                    self.err(
+                                                        *span,
+                                                        format!(
+                                                            "spawn worker '{fname}' argument {} expects {expected:?}, got {at:?}",
+                                                            i + 1
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            self.err(
+                                                *fspan,
+                                                format!("spawn first argument '{fname}' must be a top-level function name"),
+                                            );
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    self.err(*span, "spawn first argument must be a function name");
                                 }
                             }
                         }
@@ -3116,6 +3287,12 @@ impl Checker {
                             self.err(*span, format!("array index must be int, got {idx_ty:?}"));
                         }
                         *inner
+                    }
+                    Ty::Bytes => {
+                        if !self.ty_compatible(&Ty::Int, &idx_ty) {
+                            self.err(*span, format!("Bytes index must be int, got {idx_ty:?}"));
+                        }
+                        Ty::Int
                     }
                     Ty::Str => {
                         if !self.ty_compatible(&Ty::Int, &idx_ty) {

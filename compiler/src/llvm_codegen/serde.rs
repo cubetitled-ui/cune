@@ -197,8 +197,77 @@ impl LlvmCodegen {
         let _ = writeln!(buf, "  ret %CuneRes_ptr {r}");
     }
 
+    fn emit_send_dup_field_in_place(&mut self, buf: &mut String, fp: &str, ty: &LTy) {
+        match ty {
+            LTy::Str | LTy::Path => {
+                let v = self.reg();
+                let dup = self.reg();
+                let _ = writeln!(buf, "  {v} = load ptr, ptr {fp}");
+                let _ = writeln!(buf, "  {dup} = call ptr @cune_str_dup_owned(ptr {v})");
+                let _ = writeln!(buf, "  store ptr {dup}, ptr {fp}");
+            }
+            LTy::Error => {
+                let ev = self.reg();
+                let msg = self.reg();
+                let dup = self.reg();
+                let err = self.reg();
+                let _ = writeln!(buf, "  {ev} = load %CuneError, ptr {fp}");
+                let _ = writeln!(buf, "  {msg} = extractvalue %CuneError {ev}, 0");
+                let _ = writeln!(buf, "  {dup} = call ptr @cune_str_dup_owned(ptr {msg})");
+                let _ = writeln!(buf, "  {err} = insertvalue %CuneError {ev}, ptr {dup}, 0");
+                let _ = writeln!(buf, "  store %CuneError {err}, ptr {fp}");
+            }
+            LTy::Opt(inner) if matches!(inner.as_ref(), LTy::Str | LTy::Path) => {
+                let optv = self.reg();
+                let has = self.reg();
+                let raw = self.reg();
+                let sel = self.reg();
+                let dup = self.reg();
+                let nv = self.reg();
+                let _ = writeln!(buf, "  {optv} = load %CuneOpt_ptr, ptr {fp}");
+                let _ = writeln!(buf, "  {has} = extractvalue %CuneOpt_ptr {optv}, 0");
+                let _ = writeln!(buf, "  {raw} = extractvalue %CuneOpt_ptr {optv}, 1");
+                let _ = writeln!(buf, "  {sel} = select i1 {has}, ptr {raw}, ptr null");
+                let _ = writeln!(buf, "  {dup} = call ptr @cune_str_dup_owned(ptr {sel})");
+                let _ = writeln!(buf, "  {nv} = insertvalue %CuneOpt_ptr {optv}, ptr {dup}, 1");
+                let _ = writeln!(buf, "  store %CuneOpt_ptr {nv}, ptr {fp}");
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_send_free_field(&mut self, buf: &mut String, fp: &str, ty: &LTy) {
+        match ty {
+            LTy::Str | LTy::Path => {
+                let v = self.reg();
+                let _ = writeln!(buf, "  {v} = load ptr, ptr {fp}");
+                let _ = writeln!(buf, "  call void @cune_str_free_owned(ptr {v})");
+            }
+            LTy::Error => {
+                let ev = self.reg();
+                let msg = self.reg();
+                let _ = writeln!(buf, "  {ev} = load %CuneError, ptr {fp}");
+                let _ = writeln!(buf, "  {msg} = extractvalue %CuneError {ev}, 0");
+                let _ = writeln!(buf, "  call void @cune_str_free_owned(ptr {msg})");
+            }
+            LTy::Opt(inner) if matches!(inner.as_ref(), LTy::Str | LTy::Path) => {
+                let optv = self.reg();
+                let has = self.reg();
+                let raw = self.reg();
+                let sel = self.reg();
+                let _ = writeln!(buf, "  {optv} = load %CuneOpt_ptr, ptr {fp}");
+                let _ = writeln!(buf, "  {has} = extractvalue %CuneOpt_ptr {optv}, 0");
+                let _ = writeln!(buf, "  {raw} = extractvalue %CuneOpt_ptr {optv}, 1");
+                let _ = writeln!(buf, "  {sel} = select i1 {has}, ptr {raw}, ptr null");
+                let _ = writeln!(buf, "  call void @cune_str_free_owned(ptr {sel})");
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn emit_json_read_helper(&mut self, c: &ClassDecl) {
         let cn = c.name.clone();
+        let is_send = self.has_concurrency && self.sendable_classes.contains(&cn);
         let size = self.class_sizes[&cn];
         let fields: Vec<FieldDecl> = c
             .header_fields
@@ -246,6 +315,9 @@ impl LlvmCodegen {
                 let fp = self.reg();
                 let _ = writeln!(s, "  {fp} = getelementptr inbounds %{cn}, ptr {obj}, i32 0, i32 {idx}");
                 self.emit_default_value(&mut s, &fp, &ty, def);
+                if is_send {
+                    self.emit_send_dup_field_in_place(&mut s, &fp, &ty);
+                }
             }
         }
         let _ = writeln!(s, "  br label %loop");
@@ -336,6 +408,9 @@ impl LlvmCodegen {
                         let snippet = self.fmt_link_opt_class_field(&fp, "zeroinitializer");
                         s.push_str(&snippet);
                     } else {
+                        if is_send && matches!(inner.as_ref(), LTy::Str | LTy::Path) {
+                            self.emit_send_free_field(&mut s, &fp, &LTy::Opt(inner.clone()));
+                        }
                         let _ = writeln!(s, "  store {} zeroinitializer, ptr {fp}", LTy::Opt(inner.clone()).ir_ty());
                     }
                     let _ = writeln!(s, "  br label %loop");
@@ -343,7 +418,8 @@ impl LlvmCodegen {
                     let tmp = self.reg();
                     let _ = writeln!(s, "  {tmp} = alloca {}", inner.ir_ty());
                     let _ = writeln!(s, "  store {} zeroinitializer, ptr {tmp}", inner.ir_ty());
-                    self.emit_json_parse_into(&mut s, &p, &okp, &tmp, &inner, &obj);
+                    let dup_opt_str = is_send && matches!(inner.as_ref(), LTy::Str | LTy::Path);
+                    self.emit_json_parse_into(&mut s, &p, &okp, &tmp, &inner, &obj, dup_opt_str, false);
                     let iv = self.reg();
                     let o1 = self.reg();
                     let o2 = self.reg();
@@ -356,6 +432,9 @@ impl LlvmCodegen {
                         s.push_str(&snippet);
                         let _ = writeln!(s, "  call void @cune_release(ptr {iv})");
                     } else {
+                        if dup_opt_str {
+                            self.emit_send_free_field(&mut s, &fp, &LTy::Opt(inner.clone()));
+                        }
                         let _ = writeln!(s, "  store {opt_ir} {o2}, ptr {fp}");
                     }
                 }
@@ -367,7 +446,7 @@ impl LlvmCodegen {
                     let mn = self.emit_str_ptr(&format!("null not allowed for non-optional field '{}'", f.name));
                     self.emit_res_err(&mut s, &mn, Some(&obj), Some(&p));
                     let _ = writeln!(s, "{nn}:");
-                    self.emit_json_parse_into(&mut s, &p, &okp, &fp, &ty, &obj);
+                    self.emit_json_parse_into(&mut s, &p, &okp, &fp, &ty, &obj, is_send, is_send);
                 }
             }
             let _ = writeln!(s, "  br label %loop");
@@ -434,6 +513,8 @@ impl LlvmCodegen {
         dst: &str,
         ty: &LTy,
         obj: &str,
+        dup_str: bool,
+        free_old: bool,
     ) {
         let ok_l = self.lbl("jp_ok");
         let fl_l = self.lbl("jp_fl");
@@ -484,7 +565,18 @@ impl LlvmCodegen {
                 let m = self.emit_str_ptr("expected string");
                 self.emit_res_err(buf, &m, Some(obj), Some(p));
                 let _ = writeln!(buf, "{ok_l}:");
-                let _ = writeln!(buf, "  store ptr {v}, ptr {dst}");
+                if dup_str {
+                    if free_old {
+                        let old = self.reg();
+                        let _ = writeln!(buf, "  {old} = load ptr, ptr {dst}");
+                        let _ = writeln!(buf, "  call void @cune_str_free_owned(ptr {old})");
+                    }
+                    let dup = self.reg();
+                    let _ = writeln!(buf, "  {dup} = call ptr @cune_str_dup_owned(ptr {v})");
+                    let _ = writeln!(buf, "  store ptr {dup}, ptr {dst}");
+                } else {
+                    let _ = writeln!(buf, "  store ptr {v}, ptr {dst}");
+                }
             }
             LTy::Class(sub) => {
                 let sub_s = self.reg();
@@ -550,7 +642,7 @@ impl LlvmCodegen {
                 let tmp = self.reg();
                 let _ = writeln!(buf, "  {tmp} = alloca {}", inner.ir_ty());
                 let _ = writeln!(buf, "  store {} zeroinitializer, ptr {tmp}", inner.ir_ty());
-                self.emit_json_parse_into(buf, p, okp, &tmp, inner, obj);
+                self.emit_json_parse_into(buf, p, okp, &tmp, inner, obj, false, false);
                 let _ = writeln!(buf, "  call void @cune_arr_push_raw(ptr {arr}, ptr {tmp})");
                 let _ = writeln!(buf, "  br label %{lp}");
                 let _ = writeln!(buf, "{end}:");
@@ -573,6 +665,7 @@ impl LlvmCodegen {
 
     pub(super) fn emit_toml_read_helper(&mut self, c: &ClassDecl) {
         let cn = c.name.clone();
+        let is_send = self.has_concurrency && self.sendable_classes.contains(&cn);
         let size = self.class_sizes[&cn];
         let fields: Vec<FieldDecl> = c
             .header_fields
@@ -612,6 +705,9 @@ impl LlvmCodegen {
                 let fp = self.reg();
                 let _ = writeln!(s, "  {fp} = getelementptr inbounds %{cn}, ptr {obj}, i32 0, i32 {idx}");
                 self.emit_default_value(&mut s, &fp, &ty, def);
+                if is_send {
+                    self.emit_send_dup_field_in_place(&mut s, &fp, &ty);
+                }
             }
         }
         let _ = writeln!(s, "  br label %loop");
@@ -663,7 +759,8 @@ impl LlvmCodegen {
                 let tmp = self.reg();
                 let _ = writeln!(s, "  {tmp} = alloca {}", inner.ir_ty());
                 let _ = writeln!(s, "  store {} zeroinitializer, ptr {tmp}", inner.ir_ty());
-                self.emit_json_parse_into(&mut s, &p, &okp, &tmp, inner, &obj);
+                let dup_opt_str = is_send && matches!(inner.as_ref(), LTy::Str | LTy::Path);
+                self.emit_json_parse_into(&mut s, &p, &okp, &tmp, inner, &obj, dup_opt_str, false);
                 let iv = self.reg();
                 let o1 = self.reg();
                 let o2 = self.reg();
@@ -676,10 +773,13 @@ impl LlvmCodegen {
                     s.push_str(&snippet);
                     let _ = writeln!(s, "  call void @cune_release(ptr {iv})");
                 } else {
+                    if dup_opt_str {
+                        self.emit_send_free_field(&mut s, &fp, &ty);
+                    }
                     let _ = writeln!(s, "  store {opt_ir} {o2}, ptr {fp}");
                 }
             } else {
-                self.emit_json_parse_into(&mut s, &p, &okp, &fp, &ty, &obj);
+                self.emit_json_parse_into(&mut s, &p, &okp, &fp, &ty, &obj, is_send, is_send);
             }
             let _ = writeln!(s, "  call void @cune_toml_skip_line(ptr {p})");
             let _ = writeln!(s, "  br label %loop");
@@ -732,6 +832,7 @@ impl LlvmCodegen {
 
     pub(super) fn emit_csv_read_helper(&mut self, c: &ClassDecl) {
         let cn = c.name.clone();
+        let is_send = self.has_concurrency && self.sendable_classes.contains(&cn);
         let size = self.class_sizes[&cn];
         let fields: Vec<FieldDecl> = c
             .header_fields
@@ -838,6 +939,9 @@ impl LlvmCodegen {
                 let fp = self.reg();
                 let _ = writeln!(s, "  {fp} = getelementptr inbounds %{cn}, ptr {obj}, i32 0, i32 {idx}");
                 self.emit_default_value(&mut s, &fp, &ty, def);
+                if is_send {
+                    self.emit_send_dup_field_in_place(&mut s, &fp, &ty);
+                }
             }
         }
         let _ = writeln!(s, "  {rlen} = call i64 @cune_arr_len(ptr {row})");
@@ -908,7 +1012,16 @@ impl LlvmCodegen {
                     let _ = writeln!(s, "  store i1 {v}, ptr {fp}");
                 }
                 LTy::Str => {
-                    let _ = writeln!(s, "  store ptr {cell}, ptr {fp}");
+                    if is_send {
+                        let old = self.reg();
+                        let dup = self.reg();
+                        let _ = writeln!(s, "  {old} = load ptr, ptr {fp}");
+                        let _ = writeln!(s, "  call void @cune_str_free_owned(ptr {old})");
+                        let _ = writeln!(s, "  {dup} = call ptr @cune_str_dup_owned(ptr {cell})");
+                        let _ = writeln!(s, "  store ptr {dup}, ptr {fp}");
+                    } else {
+                        let _ = writeln!(s, "  store ptr {cell}, ptr {fp}");
+                    }
                 }
                 _ => {}
             }

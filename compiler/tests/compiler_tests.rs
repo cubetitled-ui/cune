@@ -4101,7 +4101,7 @@ fun main() {
 }
 "#;
     let err6 = compile_to_c(bad_kv).unwrap_err();
-    assert!(err6.contains("requires an array or Map"), "got:\n{err6}");
+    assert!(err6.contains("requires an array, Bytes, or Map"), "got:\n{err6}");
 
     let bad_for_mut = r#"
 fun main() {
@@ -6428,13 +6428,14 @@ fun main() {
     print({7});
     print(["k": 9]);
     print(str({3}));
+    print("interp={a} {b} {c} {d}");
 }
 "#;
     let (code, stdout, stderr) = run_c_program_asan("e2e_local_const_opt_res_print", src);
     assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert_eq!(
         stdout.trim(),
-        "21\n42\nnull\nok: 2\nerror: negative\n42\nnull | error: negative\n{7}\n{k: 9}\n{3}",
+        "21\n42\nnull\nok: 2\nerror: negative\n42\nnull | error: negative\n{7}\n{k: 9}\n{3}\ninterp=42 null ok: 2 error: negative",
         "stderr:\n{stderr}"
     );
 
@@ -6495,6 +6496,37 @@ fun main() -> ! {{
     assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert_eq!(stdout.trim(), "one|two||four\nfallback", "stderr:\n{stderr}");
     let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn e2e_bytes_type_asan() {
+    let src = r#"
+fun main() {
+    let b = Bytes.new();
+    b.append(65);
+    b.append(66);
+    b.append(67);
+    let bs = b.toStr() or "ERR";
+    print("len={b.len()} first={b[0]} s={bs}");
+    let c = "hello".toBytes();
+    let cs = c.toStr() or "ERR";
+    print("fromstr={c.len()} {cs}");
+    let d = b.slice(1, 3);
+    let ds = d.toStr() or "ERR";
+    print("slice={ds}");
+    let p = b.pop() or -1;
+    let left = b.toStr() or "ERR";
+    print("pop={p} left={left}");
+    print("interp={b.toStr()}");
+}
+"#;
+    let (code, stdout, stderr) = run_c_program_asan("e2e_bytes_type", src);
+    assert_eq!(code, 0, "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert_eq!(
+        stdout.trim(),
+        "len=3 first=65 s=ABC\nfromstr=5 hello\nslice=BC\npop=67 left=AB\ninterp=ok: AB",
+        "stderr:\n{stderr}"
+    );
 }
 
 #[test]

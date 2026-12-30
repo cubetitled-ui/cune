@@ -31,7 +31,7 @@ impl LlvmCodegen {
                 // Reference / RC retain on binding from existing var, field, index, or `or` unwrap.
                 let is_borrowed_col = matches!(init, Expr::Ident(_, _) | Expr::Field { .. } | Expr::Index { .. });
                 let mut is_elided_borrow = false;
-                if matches!(&val_ty, LTy::Array(_)) && is_borrowed_col {
+                if matches!(&val_ty, LTy::Array(_) | LTy::Bytes) && is_borrowed_col {
                     let r = self.reg();
                     let _ = writeln!(self.body, "  {r} = call ptr @cune_arr_clone(ptr {val})");
                     val = r;
@@ -188,7 +188,7 @@ impl LlvmCodegen {
                                     let old_ov = self.load_slot(&slot);
                                     self.emit_opt_release_val(&old_ov, &slot.ty);
                                 }
-                                LTy::Array(_) => {
+                                LTy::Array(_) | LTy::Bytes => {
                                     if matches!(value, Expr::Ident(_, _) | Expr::Field { .. } | Expr::Index { .. }) {
                                         let r = self.reg();
                                         let _ = writeln!(self.body, "  {r} = call ptr @cune_arr_clone(ptr {final_v})");
@@ -370,7 +370,12 @@ impl LlvmCodegen {
                     Expr::Index { object, index, .. } => {
                         let obj_ty = self.infer_lty(object);
                         match obj_ty {
-                            LTy::Array(elem_ty) => {
+                            LTy::Array(_) | LTy::Bytes => {
+                                let (is_bytes, elem_ty) = match obj_ty {
+                                    LTy::Array(e) => (false, e),
+                                    LTy::Bytes => (true, Box::new(LTy::Int)),
+                                    _ => unreachable!(),
+                                };
                                 let local_view = if let Expr::Ident(an, _) = object.as_ref() {
                                     self.hoisted_local_arr_views.get(an).cloned()
                                 } else {
@@ -408,9 +413,8 @@ impl LlvmCodegen {
                                         _ => false,
                                     };
                                     if is_proven_write {
-                                        let tb_buf = self.tbaa_arr_md(0);
-                                        let tb_data = self.tbaa_arr_md(1);
-                                        let tb_elem = self.tbaa_arr_md(6);
+                                        let tb_data = self.tbaa_arr_md(0);
+                                        let tb_elem = self.tbaa_arr_md(5);
                                         let ep = self.reg();
                                         let data_p = if let Some(vw) = local_view.as_ref() {
                                             vw.data.clone()
@@ -419,10 +423,8 @@ impl LlvmCodegen {
                                         {
                                             hp.clone()
                                         } else {
-                                            let buf_p = self.reg();
                                             let dp = self.reg();
-                                            let _ = writeln!(self.body, "  {buf_p} = load ptr, ptr {arr_p}{tb_buf}");
-                                            let _ = writeln!(self.body, "  {dp} = load ptr, ptr {buf_p}{tb_data}");
+                                            let _ = writeln!(self.body, "  {dp} = load ptr, ptr {arr_p}{tb_data}");
                                             dp
                                         };
                                         let alias_md = if let Expr::Ident(an, _) = object.as_ref()
@@ -432,17 +434,32 @@ impl LlvmCodegen {
                                         } else {
                                             String::new()
                                         };
-                                        let _ = writeln!(self.body, "  {ep} = getelementptr inbounds {}, ptr {data_p}, i64 {idx_v}", elem_ty.ir_ty());
+                                        let _ = writeln!(self.body, "  {ep} = getelementptr inbounds {}, ptr {data_p}, i64 {idx_v}", if is_bytes { "i8" } else { elem_ty.ir_ty() });
                                         let fv = if matches!(op, AssignOp::Assign) {
-                                            rhs_v
+                                            if is_bytes {
+                                                let t = self.reg();
+                                                let _ = writeln!(self.body, "  {t} = trunc i64 {rhs_v} to i8");
+                                                t
+                                            } else {
+                                                rhs_v
+                                            }
+                                        } else if is_bytes {
+                                            let bcur = self.reg();
+                                            let cur = self.reg();
+                                            let nv = self.reg();
+                                            let _ = writeln!(self.body, "  {bcur} = load i8, ptr {ep}{alias_md}{tb_elem}");
+                                            let _ = writeln!(self.body, "  {cur} = zext i8 {bcur} to i64");
+                                            let fv64 = self.emit_assign_op_val(op, &elem_ty, &cur, &rhs_v);
+                                            let _ = writeln!(self.body, "  {nv} = trunc i64 {fv64} to i8");
+                                            nv
                                         } else {
                                             let cur = self.reg();
                                             let _ = writeln!(self.body, "  {cur} = load {}, ptr {ep}{alias_md}{tb_elem}", elem_ty.ir_ty());
                                             self.emit_assign_op_val(op, &elem_ty, &cur, &rhs_v)
                                         };
-                                        let _ = writeln!(self.body, "  store {} {fv}, ptr {ep}{alias_md}{tb_elem}", elem_ty.ir_ty());
+                                        let _ = writeln!(self.body, "  store {} {fv}, ptr {ep}{alias_md}{tb_elem}", if is_bytes { "i8" } else { elem_ty.ir_ty() });
                                     } else if let Some(vw) = local_view.as_ref() {
-                                        let tb_elem = self.tbaa_arr_md(6);
+                                        let tb_elem = self.tbaa_arr_md(5);
                                         let in_b = self.reg();
                                         let no_it = self.reg();
                                         let fast_ok = self.reg();
@@ -456,19 +473,54 @@ impl LlvmCodegen {
                                         let _ = writeln!(self.body, "  br i1 {fast_ok}, label %{fast_l}, label %{slow_l}{lp}");
                                         let _ = writeln!(self.body, "{fast_l}:");
                                         let ep = self.reg();
-                                        let _ = writeln!(self.body, "  {ep} = getelementptr inbounds {}, ptr {}, i64 {idx_v}", elem_ty.ir_ty(), vw.data);
+                                        let _ = writeln!(self.body, "  {ep} = getelementptr inbounds {}, ptr {}, i64 {idx_v}", if is_bytes { "i8" } else { elem_ty.ir_ty() }, vw.data);
                                         let fv = if matches!(op, AssignOp::Assign) {
-                                            rhs_v.clone()
+                                            if is_bytes {
+                                                let t = self.reg();
+                                                let _ = writeln!(self.body, "  {t} = trunc i64 {rhs_v} to i8");
+                                                t
+                                            } else {
+                                                rhs_v.clone()
+                                            }
+                                        } else if is_bytes {
+                                            let bcur = self.reg();
+                                            let cur = self.reg();
+                                            let nv = self.reg();
+                                            let _ = writeln!(self.body, "  {bcur} = load i8, ptr {ep}{tb_elem}");
+                                            let _ = writeln!(self.body, "  {cur} = zext i8 {bcur} to i64");
+                                            let fv64 = self.emit_assign_op_val(op, &elem_ty, &cur, &rhs_v);
+                                            let _ = writeln!(self.body, "  {nv} = trunc i64 {fv64} to i8");
+                                            nv
                                         } else {
                                             let cur = self.reg();
                                             let _ = writeln!(self.body, "  {cur} = load {}, ptr {ep}{tb_elem}", elem_ty.ir_ty());
                                             self.emit_assign_op_val(op, &elem_ty, &cur, &rhs_v)
                                         };
-                                        let _ = writeln!(self.body, "  store {} {fv}, ptr {ep}{tb_elem}", elem_ty.ir_ty());
+                                        let _ = writeln!(self.body, "  store {} {fv}, ptr {ep}{tb_elem}", if is_bytes { "i8" } else { elem_ty.ir_ty() });
                                         let _ = writeln!(self.body, "  br label %{done_l}");
                                         let _ = writeln!(self.body, "{slow_l}:");
                                         let sv = if matches!(op, AssignOp::Assign) {
-                                            rhs_v
+                                            if is_bytes {
+                                                let t = self.reg();
+                                                let _ = writeln!(self.body, "  {t} = trunc i64 {rhs_v} to i8");
+                                                t
+                                            } else {
+                                                rhs_v
+                                            }
+                                        } else if is_bytes {
+                                            let ctmp = self.reg();
+                                            let cok = self.reg();
+                                            let bcur = self.reg();
+                                            let cur = self.reg();
+                                            let nv = self.reg();
+                                            let _ = writeln!(self.body, "  {ctmp} = alloca i8");
+                                            let _ = writeln!(self.body, "  store i8 0, ptr {ctmp}");
+                                            let _ = writeln!(self.body, "  {cok} = call i1 @cune_arr_get_raw(ptr {arr_p}, i64 {idx_v}, ptr {ctmp})");
+                                            let _ = writeln!(self.body, "  {bcur} = load i8, ptr {ctmp}");
+                                            let _ = writeln!(self.body, "  {cur} = zext i8 {bcur} to i64");
+                                            let fv64 = self.emit_assign_op_val(op, &elem_ty, &cur, &rhs_v);
+                                            let _ = writeln!(self.body, "  {nv} = trunc i64 {fv64} to i8");
+                                            nv
                                         } else {
                                             let ctmp = self.reg();
                                             let cok = self.reg();
@@ -480,18 +532,16 @@ impl LlvmCodegen {
                                             self.emit_assign_op_val(op, &elem_ty, &cur, &rhs_v)
                                         };
                                         let tmp = self.reg();
-                                        let _ = writeln!(self.body, "  {tmp} = alloca {}", elem_ty.ir_ty());
-                                        let _ = writeln!(self.body, "  store {} {sv}, ptr {tmp}", elem_ty.ir_ty());
+                                        let _ = writeln!(self.body, "  {tmp} = alloca {}", if is_bytes { "i8" } else { elem_ty.ir_ty() });
+                                        let _ = writeln!(self.body, "  store {} {sv}, ptr {tmp}", if is_bytes { "i8" } else { elem_ty.ir_ty() });
                                         let _ = writeln!(self.body, "  call void @cune_arr_set_raw(ptr {arr_p}, i64 {idx_v}, ptr {tmp})");
                                         let _ = writeln!(self.body, "  br label %{done_l}");
                                         let _ = writeln!(self.body, "{done_l}:");
                                     } else {
-                                    let tb_buf = self.tbaa_arr_md(0);
-                                    let tb_data = self.tbaa_arr_md(1);
-                                    let tb_len = self.tbaa_arr_md(2);
-                                    let tb_iter = self.tbaa_arr_md(3);
-                                    let tb_elem = self.tbaa_arr_md(6);
-                                    let buf_p = self.reg();
+                                    let tb_data = self.tbaa_arr_md(0);
+                                    let tb_len = self.tbaa_arr_md(1);
+                                    let tb_iter = self.tbaa_arr_md(2);
+                                    let tb_elem = self.tbaa_arr_md(5);
                                     let len_p = self.reg();
                                     let len_v = self.reg();
                                     let iter_p = self.reg();
@@ -502,10 +552,9 @@ impl LlvmCodegen {
                                     let fast_l = self.lbl("aset_fast");
                                     let slow_l = self.lbl("aset_slow");
                                     let done_l = self.lbl("aset_done");
-                                    let _ = writeln!(self.body, "  {buf_p} = load ptr, ptr {arr_p}{tb_buf}");
-                                    let _ = writeln!(self.body, "  {len_p} = getelementptr inbounds i8, ptr {buf_p}, i64 8");
+                                    let _ = writeln!(self.body, "  {len_p} = getelementptr inbounds i8, ptr {arr_p}, i64 8");
                                     let _ = writeln!(self.body, "  {len_v} = load i64, ptr {len_p}{tb_len}");
-                                    let _ = writeln!(self.body, "  {iter_p} = getelementptr inbounds i8, ptr {buf_p}, i64 16");
+                                    let _ = writeln!(self.body, "  {iter_p} = getelementptr inbounds i8, ptr {arr_p}, i64 28");
                                     let _ = writeln!(self.body, "  {iter_v} = load i32, ptr {iter_p}{tb_iter}");
                                     let _ = writeln!(self.body, "  {in_b} = icmp ult i64 {idx_v}, {len_v}");
                                     let _ = writeln!(self.body, "  {no_it} = icmp eq i32 {iter_v}, 0");
@@ -516,21 +565,56 @@ impl LlvmCodegen {
                                     let _ = writeln!(self.body, "{fast_l}:");
                                     let data_p = self.reg();
                                     let ep = self.reg();
-                                    let _ = writeln!(self.body, "  {data_p} = load ptr, ptr {buf_p}{tb_data}");
-                                    let _ = writeln!(self.body, "  {ep} = getelementptr inbounds {}, ptr {data_p}, i64 {idx_v}", elem_ty.ir_ty());
+                                    let _ = writeln!(self.body, "  {data_p} = load ptr, ptr {arr_p}{tb_data}");
+                                    let _ = writeln!(self.body, "  {ep} = getelementptr inbounds {}, ptr {data_p}, i64 {idx_v}", if is_bytes { "i8" } else { elem_ty.ir_ty() });
                                     let fv = if matches!(op, AssignOp::Assign) {
-                                        rhs_v.clone()
+                                        if is_bytes {
+                                            let t = self.reg();
+                                            let _ = writeln!(self.body, "  {t} = trunc i64 {rhs_v} to i8");
+                                            t
+                                        } else {
+                                            rhs_v.clone()
+                                        }
+                                    } else if is_bytes {
+                                        let bcur = self.reg();
+                                        let cur = self.reg();
+                                        let nv = self.reg();
+                                        let _ = writeln!(self.body, "  {bcur} = load i8, ptr {ep}{tb_elem}");
+                                        let _ = writeln!(self.body, "  {cur} = zext i8 {bcur} to i64");
+                                        let fv64 = self.emit_assign_op_val(op, &elem_ty, &cur, &rhs_v);
+                                        let _ = writeln!(self.body, "  {nv} = trunc i64 {fv64} to i8");
+                                        nv
                                     } else {
                                         let cur = self.reg();
                                         let _ = writeln!(self.body, "  {cur} = load {}, ptr {ep}{tb_elem}", elem_ty.ir_ty());
                                         self.emit_assign_op_val(op, &elem_ty, &cur, &rhs_v)
                                     };
-                                    let _ = writeln!(self.body, "  store {} {fv}, ptr {ep}{tb_elem}", elem_ty.ir_ty());
+                                    let _ = writeln!(self.body, "  store {} {fv}, ptr {ep}{tb_elem}", if is_bytes { "i8" } else { elem_ty.ir_ty() });
                                     let _ = writeln!(self.body, "  br label %{done_l}");
 
                                     let _ = writeln!(self.body, "{slow_l}:");
                                     let sv = if matches!(op, AssignOp::Assign) {
-                                        rhs_v
+                                        if is_bytes {
+                                            let t = self.reg();
+                                            let _ = writeln!(self.body, "  {t} = trunc i64 {rhs_v} to i8");
+                                            t
+                                        } else {
+                                            rhs_v
+                                        }
+                                    } else if is_bytes {
+                                        let ctmp = self.reg();
+                                        let cok = self.reg();
+                                        let bcur = self.reg();
+                                        let cur = self.reg();
+                                        let nv = self.reg();
+                                        let _ = writeln!(self.body, "  {ctmp} = alloca i8");
+                                        let _ = writeln!(self.body, "  store i8 0, ptr {ctmp}");
+                                        let _ = writeln!(self.body, "  {cok} = call i1 @cune_arr_get_raw(ptr {arr_p}, i64 {idx_v}, ptr {ctmp})");
+                                        let _ = writeln!(self.body, "  {bcur} = load i8, ptr {ctmp}");
+                                        let _ = writeln!(self.body, "  {cur} = zext i8 {bcur} to i64");
+                                        let fv64 = self.emit_assign_op_val(op, &elem_ty, &cur, &rhs_v);
+                                        let _ = writeln!(self.body, "  {nv} = trunc i64 {fv64} to i8");
+                                        nv
                                     } else {
                                         let ctmp = self.reg();
                                         let cok = self.reg();
@@ -542,8 +626,8 @@ impl LlvmCodegen {
                                         self.emit_assign_op_val(op, &elem_ty, &cur, &rhs_v)
                                     };
                                     let tmp = self.reg();
-                                    let _ = writeln!(self.body, "  {tmp} = alloca {}", elem_ty.ir_ty());
-                                    let _ = writeln!(self.body, "  store {} {sv}, ptr {tmp}", elem_ty.ir_ty());
+                                    let _ = writeln!(self.body, "  {tmp} = alloca {}", if is_bytes { "i8" } else { elem_ty.ir_ty() });
+                                    let _ = writeln!(self.body, "  store {} {sv}, ptr {tmp}", if is_bytes { "i8" } else { elem_ty.ir_ty() });
                                     let _ = writeln!(self.body, "  call void @cune_arr_set_raw(ptr {arr_p}, i64 {idx_v}, ptr {tmp})");
                                     let _ = writeln!(self.body, "  br label %{done_l}");
 
@@ -820,7 +904,7 @@ impl LlvmCodegen {
                 let _ = writeln!(self.body, "  {val} = extractvalue {opt_ir} {ov}, 1");
                 let is_borrowed_col = matches!(expr, Expr::Ident(_, _) | Expr::Field { .. } | Expr::Index { .. });
                 let mut is_elided_borrow = false;
-                if matches!(&inner_ty, LTy::Array(_)) && is_borrowed_col {
+                if matches!(&inner_ty, LTy::Array(_) | LTy::Bytes) && is_borrowed_col {
                     let r = self.reg();
                     let _ = writeln!(self.body, "  {r} = call ptr @cune_arr_clone(ptr {val})");
                     val = r;
@@ -1017,6 +1101,7 @@ impl LlvmCodegen {
 
                 if let Some((idx_n, limit_e, step_e, arrs, is_desc, is_strict, sub_pairs, pos_offsets, two_ptr)) = fast_info {
                     let added_local_views = self.hoist_local_arr_views(body, Some(cond));
+                    let saved_sbl = self.push_str_byte_lens(body, Some(cond));
                     let lim_v = self.emit_expr(&limit_e, Some(&LTy::Int));
                     let step_v = self.emit_expr(&step_e, Some(&LTy::Int));
                     let idx_slot = self.lookup_slot(&idx_n).unwrap();
@@ -1039,6 +1124,17 @@ impl LlvmCodegen {
                     }
                     let _ = writeln!(self.body, "  {ok_s} = icmp sgt i64 {step_v}, 0");
                     let _ = writeln!(self.body, "  {ok_v} = and i1 {ok_i}, {ok_s}");
+                    if !is_desc {
+                        // Guard against signed i64 overflow in `cur += step_v`
+                        // (`lim_v <= i64::MAX - step_v`).
+                        let max_lim = self.reg();
+                        let no_ovf = self.reg();
+                        let next_ok = self.reg();
+                        let _ = writeln!(self.body, "  {max_lim} = sub i64 9223372036854775807, {step_v}");
+                        let _ = writeln!(self.body, "  {no_ovf} = icmp sle i64 {lim_v}, {max_lim}");
+                        let _ = writeln!(self.body, "  {next_ok} = and i1 {ok_v}, {no_ovf}");
+                        ok_v = next_ok;
+                    }
                     if let Some((_, lim_step_e)) = &two_ptr {
                         let lim_step_v = self.emit_expr(lim_step_e, Some(&LTy::Int));
                         let ok_js = self.reg();
@@ -1062,11 +1158,10 @@ impl LlvmCodegen {
                             ok_v = next_ok;
                         }
                     }
-                    let tb_buf = self.tbaa_arr_md(0);
-                    let tb_data = self.tbaa_arr_md(1);
-                    let tb_len = self.tbaa_arr_md(2);
-                    let tb_iter = self.tbaa_arr_md(3);
-                    let tb_rc = self.tbaa_arr_md(4);
+                    let tb_data = self.tbaa_arr_md(0);
+                    let tb_len = self.tbaa_arr_md(1);
+                    let tb_iter = self.tbaa_arr_md(2);
+                    let tb_rc = self.tbaa_arr_md(3);
                     for an in &arrs {
                         let c1 = self.reg();
                         let c2 = self.reg();
@@ -1077,20 +1172,18 @@ impl LlvmCodegen {
                         } else {
                             let a_slot = self.lookup_slot(an).unwrap();
                             let ap = self.load_slot(&a_slot);
-                            let bp = self.reg();
                             let lp = self.reg();
                             let lv = self.reg();
                             let ip = self.reg();
                             let iv = self.reg();
                             let rp = self.reg();
                             let rv = self.reg();
-                            let _ = writeln!(self.body, "  {bp} = load ptr, ptr {ap}{tb_buf}");
-                            let _ = writeln!(self.body, "  {lp} = getelementptr inbounds i8, ptr {bp}, i64 8");
+                            let _ = writeln!(self.body, "  {lp} = getelementptr inbounds i8, ptr {ap}, i64 8");
                             let _ = writeln!(self.body, "  {lv} = load i64, ptr {lp}{tb_len}");
-                            let _ = writeln!(self.body, "  {ip} = getelementptr inbounds i8, ptr {bp}, i64 16");
-                            let _ = writeln!(self.body, "  {iv} = load i32, ptr {ip}{tb_iter}");
-                            let _ = writeln!(self.body, "  {rp} = getelementptr inbounds i8, ptr {bp}, i64 20");
+                            let _ = writeln!(self.body, "  {rp} = getelementptr inbounds i8, ptr {ap}, i64 24");
                             let _ = writeln!(self.body, "  {rv} = load i32, ptr {rp}{tb_rc}");
+                            let _ = writeln!(self.body, "  {ip} = getelementptr inbounds i8, ptr {ap}, i64 28");
+                            let _ = writeln!(self.body, "  {iv} = load i32, ptr {ip}{tb_iter}");
                             (lv, iv, rv)
                         };
                         if is_desc {
@@ -1139,10 +1232,8 @@ impl LlvmCodegen {
                         } else {
                             let slot = self.lookup_slot(an).unwrap();
                             let ap = self.load_slot(&slot);
-                            let bp = self.reg();
                             let dp = self.reg();
-                            let _ = writeln!(self.body, "  {bp} = load ptr, ptr {ap}{tb_buf}");
-                            let _ = writeln!(self.body, "  {dp} = load ptr, ptr {bp}{tb_data}");
+                            let _ = writeln!(self.body, "  {dp} = load ptr, ptr {ap}{tb_data}");
                             dp
                         };
                         let prev = self.hoisted_arr_data.insert(an.clone(), dp);
@@ -1183,16 +1274,14 @@ impl LlvmCodegen {
                         self.in_bounds_vars
                             .insert(lim_n.clone(), arrs.iter().cloned().collect())
                     });
-                    let mut added_pos = false;
+                    let mut prev_po: Option<Option<HashMap<String, i64>>> = None;
                     if !is_desc && pos_offsets.values().any(|&v| v > 0) {
-                        let with_off: HashSet<String> = pos_offsets
+                        let with_off: HashMap<String, i64> = pos_offsets
                             .iter()
                             .filter(|e| *e.1 > 0)
-                            .map(|(k, _)| k.clone())
+                            .map(|(k, &v)| (k.clone(), v))
                             .collect();
-                        let prev_po = self.in_bounds_pos_offset.insert(idx_n.clone(), with_off);
-                        let _ = prev_po;
-                        added_pos = true;
+                        prev_po = Some(self.in_bounds_pos_offset.insert(idx_n.clone(), with_off));
                     }
                     let mut added_sub: Vec<(String, String, String)> = Vec::new();
                     for (an, ov) in &sub_pairs {
@@ -1211,7 +1300,18 @@ impl LlvmCodegen {
                         None
                     };
                     self.loop_pool_marks.push(w_pool_mark.clone());
-                    self.emit_stmts(body);
+                    if !is_desc && two_ptr.is_none() && idx_slot.ty == LTy::Int {
+                        let (_last, rest) = body.split_last().unwrap();
+                        self.emit_stmts(rest);
+                        if !self.terminated {
+                            let cur = self.load_slot(&idx_slot);
+                            let nxt = self.reg();
+                            let _ = writeln!(self.body, "  {nxt} = add nsw i64 {cur}, {step_v}");
+                            let _ = writeln!(self.body, "  store i64 {nxt}, ptr {}", idx_slot.ptr);
+                        }
+                    } else {
+                        self.emit_stmts(body);
+                    }
                     if !self.terminated {
                         self.emit_top_scope_releases();
                         if let Some(m) = w_pool_mark {
@@ -1225,8 +1325,12 @@ impl LlvmCodegen {
                     for k in added_sub {
                         self.in_bounds_sub_vars.remove(&k);
                     }
-                    if added_pos {
-                        self.in_bounds_pos_offset.remove(&idx_n);
+                    if let Some(old) = prev_po {
+                        if let Some(m) = old {
+                            self.in_bounds_pos_offset.insert(idx_n.clone(), m);
+                        } else {
+                            self.in_bounds_pos_offset.remove(&idx_n);
+                        }
                     }
                     for (an, prev) in saved_w_hoisted {
                         if let Some(p) = prev {
@@ -1279,6 +1383,121 @@ impl LlvmCodegen {
                     self.loop_stack.pop();
                     let _ = writeln!(self.body, "{end}:");
                     self.terminated = false;
+                    self.pop_str_byte_lens(saved_sbl);
+                    for f in added_local_views {
+                        self.hoisted_local_arr_views.remove(&f);
+                    }
+                } else if let Some(bc) = self.detect_bounded_cursor_loop(cond, body) {
+                    let added_local_views = self.hoist_local_arr_views(body, Some(cond));
+                    let cursor_slot = self.lookup_slot(&bc.init_cursor).unwrap();
+                    let bound_slot = self.lookup_slot(&bc.bound_var).unwrap();
+                    let init_c = self.load_slot(&cursor_slot);
+                    let bound_v = self.load_slot(&bound_slot);
+                    let c_nonneg = self.reg();
+                    let c_lt_b = self.reg();
+                    let b_le_max = self.reg();
+                    let t0 = self.reg();
+                    let mut ok_v = self.reg();
+                    let _ = writeln!(self.body, "  {c_nonneg} = icmp sge i64 {init_c}, 0");
+                    let _ = writeln!(self.body, "  {c_lt_b} = icmp slt i64 {init_c}, {bound_v}");
+                    let _ = writeln!(self.body, "  {b_le_max} = icmp sle i64 {bound_v}, {}", bc.max_bound);
+                    let _ = writeln!(self.body, "  {t0} = and i1 {c_nonneg}, {c_lt_b}");
+                    let _ = writeln!(self.body, "  {ok_v} = and i1 {t0}, {b_le_max}");
+                    let tb_data = self.tbaa_arr_md(0);
+                    let tb_len = self.tbaa_arr_md(1);
+                    let tb_iter = self.tbaa_arr_md(2);
+                    let mut bc_data: Vec<(String, String)> = Vec::new();
+                    for an in &bc.arrs {
+                        let (lv, iv, dp) = if let Some(vw) = self.hoisted_local_arr_views.get(an) {
+                            (vw.len.clone(), vw.iter.clone(), vw.data.clone())
+                        } else {
+                            let a_slot = self.lookup_slot(an).unwrap();
+                            let ap = self.load_slot(&a_slot);
+                            let lp = self.reg();
+                            let lv = self.reg();
+                            let ip = self.reg();
+                            let iv = self.reg();
+                            let dp = self.reg();
+                            let _ = writeln!(self.body, "  {lp} = getelementptr inbounds i8, ptr {ap}, i64 8");
+                            let _ = writeln!(self.body, "  {lv} = load i64, ptr {lp}{tb_len}");
+                            let _ = writeln!(self.body, "  {ip} = getelementptr inbounds i8, ptr {ap}, i64 28");
+                            let _ = writeln!(self.body, "  {iv} = load i32, ptr {ip}{tb_iter}");
+                            let _ = writeln!(self.body, "  {dp} = load ptr, ptr {ap}{tb_data}");
+                            (lv, iv, dp)
+                        };
+                        let c1 = self.reg();
+                        let c2 = self.reg();
+                        let both = self.reg();
+                        let next_ok = self.reg();
+                        let _ = writeln!(self.body, "  {c1} = icmp sle i64 {bound_v}, {lv}");
+                        let _ = writeln!(self.body, "  {c2} = icmp eq i32 {iv}, 0");
+                        let _ = writeln!(self.body, "  {both} = and i1 {c1}, {c2}");
+                        let _ = writeln!(self.body, "  {next_ok} = and i1 {ok_v}, {both}");
+                        ok_v = next_ok;
+                        bc_data.push((an.clone(), dp));
+                    }
+                    let fast_hdr = self.lbl("bc_fhdr");
+                    let fast_bd = self.lbl("bc_fbody");
+                    let slow_hdr = self.lbl("bc_shdr");
+                    let slow_bd = self.lbl("bc_sbody");
+                    let end = self.lbl("bc_end");
+                    let _ = writeln!(self.body, "  br i1 {ok_v}, label %{fast_hdr}, label %{slow_hdr}");
+
+                    // Fast unchecked bounded-cursor loop.
+                    let _ = writeln!(self.body, "{fast_hdr}:");
+                    self.terminated = false;
+                    if matches!(cond, Expr::Bool(true, _)) {
+                        let _ = writeln!(self.body, "  br label %{fast_bd}");
+                    } else {
+                        let cur = self.load_slot(&cursor_slot);
+                        let fcv = self.reg();
+                        let _ = writeln!(self.body, "  {fcv} = icmp slt i64 {cur}, {bound_v}");
+                        let _ = writeln!(self.body, "  br i1 {fcv}, label %{fast_bd}, label %{end}");
+                    }
+                    let _ = writeln!(self.body, "{fast_bd}:");
+                    let mut saved_hoisted: Vec<(String, Option<String>)> = Vec::new();
+                    for (an, dp) in bc_data {
+                        let prev = self.hoisted_arr_data.insert(an.clone(), dp);
+                        saved_hoisted.push((an, prev));
+                    }
+                    self.loop_stack.push((end.clone(), fast_hdr.clone(), self.env.len()));
+                    self.push_env();
+                    self.loop_pool_marks.push(None);
+                    self.emit_bounded_cursor_body(body, &bc);
+                    if !self.terminated {
+                        self.emit_top_scope_releases();
+                        let _ = writeln!(self.body, "  br label %{fast_hdr}");
+                    }
+                    self.loop_pool_marks.pop();
+                    self.pop_env();
+                    self.loop_stack.pop();
+                    for (an, prev) in saved_hoisted {
+                        if let Some(p) = prev {
+                            self.hoisted_arr_data.insert(an, p);
+                        } else {
+                            self.hoisted_arr_data.remove(&an);
+                        }
+                    }
+
+                    // Slow checked fallback loop.
+                    let _ = writeln!(self.body, "{slow_hdr}:");
+                    self.terminated = false;
+                    let scv = self.emit_expr(cond, Some(&LTy::Bool));
+                    let _ = writeln!(self.body, "  br i1 {scv}, label %{slow_bd}, label %{end}");
+                    let _ = writeln!(self.body, "{slow_bd}:");
+                    self.loop_stack.push((end.clone(), slow_hdr.clone(), self.env.len()));
+                    self.push_env();
+                    self.loop_pool_marks.push(None);
+                    self.emit_stmts(body);
+                    if !self.terminated {
+                        self.emit_top_scope_releases();
+                        let _ = writeln!(self.body, "  br label %{slow_hdr}");
+                    }
+                    self.loop_pool_marks.pop();
+                    self.pop_env();
+                    self.loop_stack.pop();
+                    let _ = writeln!(self.body, "{end}:");
+                    self.terminated = false;
                     for f in added_local_views {
                         self.hoisted_local_arr_views.remove(&f);
                     }
@@ -1288,6 +1507,7 @@ impl LlvmCodegen {
                     let end = self.lbl("wl_end");
                     let added_views = self.hoist_self_field_views(body);
                     let added_local_views = self.hoist_local_arr_views(body, Some(cond));
+                    let saved_sbl = self.push_str_byte_lens(body, Some(cond));
                     let hoisted = self.push_len_hoist(&[cond], body);
                     let mut astr_vars = HashSet::new();
                     self.collect_indexed_str_vars(body, &mut astr_vars);
@@ -1356,6 +1576,7 @@ impl LlvmCodegen {
                     for f in added_views {
                         self.hoisted_self_field_views.remove(&f);
                     }
+                    self.pop_str_byte_lens(saved_sbl);
                     for f in added_local_views {
                         self.hoisted_local_arr_views.remove(&f);
                     }
@@ -1364,6 +1585,7 @@ impl LlvmCodegen {
             Stmt::ForIn { key_var, var_name, iter, body, .. } => {
                 if let Expr::Range { start, end, inclusive, .. } = iter {
                     let added_local_views = self.hoist_local_arr_views(body, None);
+                    let saved_sbl = self.push_str_byte_lens(body, None);
                     let sv = self.emit_expr(start, Some(&LTy::Int));
                     let ev = self.emit_expr(end, Some(&LTy::Int));
                     let iptr = self.reg();
@@ -1379,7 +1601,8 @@ impl LlvmCodegen {
                                         Expr::Field { object, field, .. } if field == "len" => {
                                             match object.as_ref() {
                                                 Expr::Ident(arr_n, _)
-                                                    if !Self::stmts_invalidate_bounds(body, arr_n, var_name) =>
+                                                    if !Self::stmts_invalidate_bounds(body, arr_n, var_name)
+                                                        && !Self::stmts_has_len_mut_or_call(body) =>
                                                 {
                                                     Some(arr_n.clone())
                                                 }
@@ -1547,7 +1770,12 @@ impl LlvmCodegen {
                         let cur2 = cg.reg();
                         let nxt = cg.reg();
                         let _ = writeln!(cg.body, "  {cur2} = load i64, ptr {iptr}");
-                        let _ = writeln!(cg.body, "  {nxt} = add i64 {cur2}, 1");
+                        let add_op = if !*inclusive && !Self::stmts_mutate_var(body, var_name) {
+                            "add nsw"
+                        } else {
+                            "add"
+                        };
+                        let _ = writeln!(cg.body, "  {nxt} = {add_op} i64 {cur2}, 1");
                         let _ = writeln!(cg.body, "  store i64 {nxt}, ptr {iptr}");
                         let _ = writeln!(cg.body, "  br label %{hdr}");
                     };
@@ -1602,22 +1830,19 @@ impl LlvmCodegen {
                         }
                         let mut fw_check_list: Vec<String> = fw_all.iter().cloned().collect();
                         fw_check_list.sort();
-                        let tb_buf = self.tbaa_arr_md(0);
-                        let tb_data = self.tbaa_arr_md(1);
-                        let tb_len = self.tbaa_arr_md(2);
-                        let tb_iter = self.tbaa_arr_md(3);
-                        let tb_rc = self.tbaa_arr_md(4);
+                        let tb_data = self.tbaa_arr_md(0);
+                        let tb_len = self.tbaa_arr_md(1);
+                        let tb_iter = self.tbaa_arr_md(2);
+                        let tb_rc = self.tbaa_arr_md(3);
                         for an in &checked_arrs {
                             let lv = if let Some(vw) = self.hoisted_local_arr_views.get(an) {
                                 vw.len.clone()
                             } else {
                                 let slot = self.lookup_slot(an).unwrap();
                                 let ap = self.load_slot(&slot);
-                                let bp = self.reg();
                                 let lp = self.reg();
                                 let lv = self.reg();
-                                let _ = writeln!(self.body, "  {bp} = load ptr, ptr {ap}{tb_buf}");
-                                let _ = writeln!(self.body, "  {lp} = getelementptr inbounds i8, ptr {bp}, i64 8");
+                                let _ = writeln!(self.body, "  {lp} = getelementptr inbounds i8, ptr {ap}, i64 8");
                                 let _ = writeln!(self.body, "  {lv} = load i64, ptr {lp}{tb_len}");
                                 lv
                             };
@@ -1637,18 +1862,15 @@ impl LlvmCodegen {
                                 self.load_slot(&aslot)
                             };
                             let bv = self.load_slot(&bslot);
-                            let (bp, lp, lv) = if let Some(vw) = self.hoisted_local_arr_views.get(an) {
-                                (vw.buf.clone(), String::new(), vw.len.clone())
+                            let lv = if let Some(vw) = self.hoisted_local_arr_views.get(an) {
+                                vw.len.clone()
                             } else {
-                                let bp = self.reg();
                                 let lp = self.reg();
                                 let lv = self.reg();
-                                let _ = writeln!(self.body, "  {bp} = load ptr, ptr {ap}{tb_buf}");
-                                let _ = writeln!(self.body, "  {lp} = getelementptr inbounds i8, ptr {bp}, i64 8");
+                                let _ = writeln!(self.body, "  {lp} = getelementptr inbounds i8, ptr {ap}, i64 8");
                                 let _ = writeln!(self.body, "  {lv} = load i64, ptr {lp}{tb_len}");
-                                (bp, lp, lv)
+                                lv
                             };
-                            let _ = (&bp, &lp);
                             let bpos = self.reg();
                             let ble = self.reg();
                             let rem = self.reg();
@@ -1675,18 +1897,15 @@ impl LlvmCodegen {
                                 self.load_slot(&aslot)
                             };
                             let bv = self.emit_expr(base, Some(&LTy::Int));
-                            let (bp, lp, lv) = if let Some(vw) = self.hoisted_local_arr_views.get(an) {
-                                (vw.buf.clone(), String::new(), vw.len.clone())
+                            let lv = if let Some(vw) = self.hoisted_local_arr_views.get(an) {
+                                vw.len.clone()
                             } else {
-                                let bp = self.reg();
                                 let lp = self.reg();
                                 let lv = self.reg();
-                                let _ = writeln!(self.body, "  {bp} = load ptr, ptr {ap}{tb_buf}");
-                                let _ = writeln!(self.body, "  {lp} = getelementptr inbounds i8, ptr {bp}, i64 8");
+                                let _ = writeln!(self.body, "  {lp} = getelementptr inbounds i8, ptr {ap}, i64 8");
                                 let _ = writeln!(self.body, "  {lv} = load i64, ptr {lp}{tb_len}");
-                                (bp, lp, lv)
+                                lv
                             };
-                            let _ = (&bp, &lp);
                             let bpos = self.reg();
                             let ble = self.reg();
                             let rem = self.reg();
@@ -1706,22 +1925,20 @@ impl LlvmCodegen {
                         }
                         let mut fw_bp_regs: Vec<(String, String)> = Vec::new();
                         for an in &fw_check_list {
-                            let (bp, iv_reg, rv_reg) = if let Some(vw) = self.hoisted_local_arr_views.get(an) {
-                                (vw.buf.clone(), vw.iter.clone(), vw.rc.clone())
+                            let (ap, iv_reg, rv_reg) = if let Some(vw) = self.hoisted_local_arr_views.get(an) {
+                                (vw.arr_ptr.clone(), vw.iter.clone(), vw.rc.clone())
                             } else {
                                 let slot = self.lookup_slot(an).unwrap();
                                 let ap = self.load_slot(&slot);
-                                let bp = self.reg();
                                 let ip = self.reg();
                                 let iv = self.reg();
                                 let rp = self.reg();
                                 let rv = self.reg();
-                                let _ = writeln!(self.body, "  {bp} = load ptr, ptr {ap}{tb_buf}");
-                                let _ = writeln!(self.body, "  {ip} = getelementptr inbounds i8, ptr {bp}, i64 16");
-                                let _ = writeln!(self.body, "  {iv} = load i32, ptr {ip}{tb_iter}");
-                                let _ = writeln!(self.body, "  {rp} = getelementptr inbounds i8, ptr {bp}, i64 20");
+                                let _ = writeln!(self.body, "  {rp} = getelementptr inbounds i8, ptr {ap}, i64 24");
                                 let _ = writeln!(self.body, "  {rv} = load i32, ptr {rp}{tb_rc}");
-                                (bp, iv, rv)
+                                let _ = writeln!(self.body, "  {ip} = getelementptr inbounds i8, ptr {ap}, i64 28");
+                                let _ = writeln!(self.body, "  {iv} = load i32, ptr {ip}{tb_iter}");
+                                (ap, iv, rv)
                             };
                             let ci = self.reg();
                             let n_ok = self.reg();
@@ -1732,7 +1949,7 @@ impl LlvmCodegen {
                             let _ = writeln!(self.body, "  {cir} = and i1 {ci}, {cr}");
                             let _ = writeln!(self.body, "  {n_ok} = and i1 {ok_v}, {cir}");
                             ok_v = n_ok;
-                            fw_bp_regs.push((an.clone(), bp));
+                            fw_bp_regs.push((an.clone(), ap));
                         }
                         let mut written_hoisted: HashSet<String> = HashSet::new();
                         Self::collect_any_written_arrs(body, &mut written_hoisted);
@@ -1908,6 +2125,7 @@ impl LlvmCodegen {
                     if hoisted_len {
                         self.hoisted_len.pop();
                     }
+                    self.pop_str_byte_lens(saved_sbl);
                     for f in added_local_views {
                         self.hoisted_local_arr_views.remove(&f);
                     }
@@ -1933,7 +2151,8 @@ impl LlvmCodegen {
                     let _ = writeln!(self.body, "{hdr}:");
                     let mut fsl_locals = std::collections::HashSet::new();
                     fsl_locals.insert(var_name.clone());
-                    let line_safe = self.stmts_str_pool_safe(body, &mut fsl_locals);
+                    let line_safe = !self.stmts_has_non_scalar_return(body)
+                        && self.stmts_str_pool_safe(body, &mut fsl_locals);
                     let next_fn = if line_safe { "@cune_fs_lines_next" } else { "@cune_fs_lines_next_copy" };
                     let next_l = self.reg();
                     let has_l = self.reg();
@@ -2106,11 +2325,13 @@ impl LlvmCodegen {
                     self.terminated = false;
                 } else {
                     let added_local_views = self.hoist_local_arr_views(body, None);
+                    let saved_sbl = self.push_str_byte_lens(body, None);
                     let iter_ty = self.infer_lty(iter);
                     let mut map_val_ty: Option<LTy> = None;
                     let mut map_is_int = false;
                     let mut borrowed_arr = false;
                     let mut borrowed_needs_guard = false;
+                    let mut is_bytes_iter = false;
                     let iter_spec: Option<(LTy, String, &'static str, &'static str, String)> = match iter_ty {
                         LTy::Array(elem_ty) => {
                             let raw_a = self.emit_expr(iter, None);
@@ -2128,6 +2349,25 @@ impl LlvmCodegen {
                                 let _ = writeln!(self.body, "  {arr_c} = call ptr @cune_arr_clone(ptr {raw_a})");
                                 let _ = writeln!(self.body, "  call void @cune_arr_iter_enter(ptr {arr_c})");
                                 Some((*elem_ty, arr_c.clone(), "cune_arr_iter_exit", "", arr_c))
+                            }
+                        }
+                        LTy::Bytes => {
+                            is_bytes_iter = true;
+                            let raw_a = self.emit_expr(iter, None);
+                            if Self::can_borrow_for_in_arr(iter, body) {
+                                borrowed_arr = true;
+                                borrowed_needs_guard = Self::stmts_have_any_call(body);
+                                if borrowed_needs_guard {
+                                    let _ = writeln!(self.body, "  call void @cune_arr_iter_enter(ptr {raw_a})");
+                                    Some((LTy::Int, raw_a.clone(), "cune_arr_iter_exit", "", raw_a))
+                                } else {
+                                    Some((LTy::Int, String::new(), "", "", raw_a))
+                                }
+                            } else {
+                                let arr_c = self.reg();
+                                let _ = writeln!(self.body, "  {arr_c} = call ptr @cune_arr_clone(ptr {raw_a})");
+                                let _ = writeln!(self.body, "  call void @cune_arr_iter_enter(ptr {arr_c})");
+                                Some((LTy::Int, arr_c.clone(), "cune_arr_iter_exit", "", arr_c))
                             }
                         }
                         LTy::Set(elem_ty) => {
@@ -2217,8 +2457,15 @@ impl LlvmCodegen {
                         };
                         let ep = self.reg();
                         let ev = self.reg();
-                        let _ = writeln!(self.body, "  {ep} = getelementptr inbounds {}, ptr {data}, i64 {cur}", elem_ty.ir_ty());
-                        let _ = writeln!(self.body, "  {ev} = load {}, ptr {ep}", elem_ty.ir_ty());
+                        if is_bytes_iter {
+                            let bv = self.reg();
+                            let _ = writeln!(self.body, "  {ep} = getelementptr inbounds i8, ptr {data}, i64 {cur}");
+                            let _ = writeln!(self.body, "  {bv} = load i8, ptr {ep}");
+                            let _ = writeln!(self.body, "  {ev} = zext i8 {bv} to i64");
+                        } else {
+                            let _ = writeln!(self.body, "  {ep} = getelementptr inbounds {}, ptr {data}, i64 {cur}", elem_ty.ir_ty());
+                            let _ = writeln!(self.body, "  {ev} = load {}, ptr {ep}", elem_ty.ir_ty());
+                        }
                         self.loop_stack.push((end_l.clone(), step.clone(), self.env.len()));
                         self.push_env();
                         if let Some(kv) = key_var {
@@ -2322,6 +2569,7 @@ impl LlvmCodegen {
                         }
                         self.terminated = false;
                     }
+                    self.pop_str_byte_lens(saved_sbl);
                     for f in added_local_views {
                         self.hoisted_local_arr_views.remove(&f);
                     }
@@ -2397,6 +2645,15 @@ impl LlvmCodegen {
                 self.emit_all_local_releases();
                 let _ = writeln!(self.body, "  ret void");
             }
+            (RetType::FallibleUnit, Some(e)) if matches!(self.infer_raw_lty(e), LTy::UnitRes) => {
+                let val = self.emit_expr(e, None);
+                if self.terminated {
+                    return;
+                }
+                self.emit_run_defers();
+                self.emit_all_local_releases();
+                let _ = writeln!(self.body, "  ret %CuneUnitRes {val}");
+            }
             (RetType::FallibleUnit, _) => {
                 self.emit_run_defers();
                 self.emit_all_local_releases();
@@ -2415,7 +2672,7 @@ impl LlvmCodegen {
                 }
                 let mut val = self.coerce_val_to_lty(val_raw, &actual, &ty);
                 let is_borrowed_col = matches!(e, Expr::Ident(_, _) | Expr::Field { .. } | Expr::Index { .. });
-                if matches!(&ty, LTy::Array(_)) && is_borrowed_col {
+                if matches!(&ty, LTy::Array(_) | LTy::Bytes) && is_borrowed_col {
                     let r = self.reg();
                     let _ = writeln!(self.body, "  {r} = call ptr @cune_arr_clone(ptr {val})");
                     val = r;
@@ -2450,15 +2707,27 @@ impl LlvmCodegen {
             }
             (RetType::FallibleValue(te), Some(e)) => {
                 let inner = self.lty(te);
-                let actual = self.infer_lty(e);
+                let raw_actual = self.infer_raw_lty(e);
                 let res_ty = LTy::Res(Box::new(inner.clone()));
+                if matches!(&raw_actual, LTy::Res(r) if r.as_ref() == &inner) {
+                    let val = self.emit_expr(e, None);
+                    if self.terminated {
+                        return;
+                    }
+                    self.emit_run_defers();
+                    self.emit_all_local_releases();
+                    let _ = writeln!(self.body, "  ret {} {val}", res_ty.ir_ty());
+                    self.terminated = true;
+                    return;
+                }
+                let actual = self.infer_lty(e);
                 let val_raw = self.emit_expr(e, Some(&inner));
                 if self.terminated {
                     return;
                 }
                 let mut val = self.coerce_val_to_lty(val_raw, &actual, &inner);
                 let is_borrowed_col = matches!(e, Expr::Ident(_, _) | Expr::Field { .. } | Expr::Index { .. });
-                if matches!(&inner, LTy::Array(_)) && is_borrowed_col {
+                if matches!(&inner, LTy::Array(_) | LTy::Bytes) && is_borrowed_col {
                     let r = self.reg();
                     let _ = writeln!(self.body, "  {r} = call ptr @cune_arr_clone(ptr {val})");
                     val = r;
@@ -2604,7 +2873,7 @@ impl LlvmCodegen {
         match object {
             Expr::Ident(n, _) => {
                 if let Some(slot) = self.lookup_slot(n) {
-                    if matches!(slot.ty, LTy::Str | LTy::Array(_)) {
+                    if matches!(slot.ty, LTy::Str | LTy::Array(_) | LTy::Bytes) {
                         return Some(format!("id:{n}"));
                     }
                 }
@@ -2622,7 +2891,7 @@ impl LlvmCodegen {
                                     .find(|fl| &fl.name == field && !fl.is_var)
                                 {
                                     let ty = self.lty(&fl.ty);
-                                    if matches!(ty, LTy::Str | LTy::Array(_)) {
+                                    if matches!(ty, LTy::Str | LTy::Array(_) | LTy::Bytes) {
                                         return Some(format!("fld:{on}.{field}"));
                                     }
                                 }
@@ -2912,14 +3181,11 @@ impl LlvmCodegen {
                 let _ = writeln!(self.body, "  {r} = call i64 @cune_str_len(ptr {obj_v})");
                 Some(r)
             }
-            LTy::Array(_) => {
-                let tb_buf = self.tbaa_arr_md(0);
-                let tb_len = self.tbaa_arr_md(2);
+            LTy::Array(_) | LTy::Bytes => {
+                let tb_len = self.tbaa_arr_md(1);
                 let r = self.reg();
-                let buf = self.reg();
                 let lp = self.reg();
-                let _ = writeln!(self.body, "  {buf} = load ptr, ptr {obj_v}{tb_buf}");
-                let _ = writeln!(self.body, "  {lp} = getelementptr inbounds i8, ptr {buf}, i64 8");
+                let _ = writeln!(self.body, "  {lp} = getelementptr inbounds i8, ptr {obj_v}, i64 8");
                 let _ = writeln!(self.body, "  {r} = load i64, ptr {lp}{tb_len}");
                 Some(r)
             }
@@ -2941,6 +3207,7 @@ impl LlvmCodegen {
             let LTy::Class(cn) = self_slot.ty.clone() else { continue; };
             let elem_ty = match &fty {
                 LTy::Array(e) => (**e).clone(),
+                LTy::Bytes => LTy::Int,
                 _ => continue,
             };
             let self_p = self.load_slot(&self_slot);
@@ -2950,18 +3217,11 @@ impl LlvmCodegen {
             let _ = writeln!(self.body, "  {fp} = getelementptr inbounds %{cn}, ptr {self_p}, i32 0, i32 {idx}");
             let _ = writeln!(self.body, "  {arr} = load ptr, ptr {fp}{tb}");
             let inv = self.lbl("fv_inv");
-            let chk = self.lbl("fv_chk");
             let ok = self.lbl("fv_ok");
             let join = self.lbl("fv_join");
             let arr_null = self.reg();
             let _ = writeln!(self.body, "  {arr_null} = icmp eq ptr {arr}, null");
-            let _ = writeln!(self.body, "  br i1 {arr_null}, label %{inv}, label %{chk}");
-            let _ = writeln!(self.body, "{chk}:");
-            let buf = self.reg();
-            let buf_null = self.reg();
-            let _ = writeln!(self.body, "  {buf} = load ptr, ptr {arr}");
-            let _ = writeln!(self.body, "  {buf_null} = icmp eq ptr {buf}, null");
-            let _ = writeln!(self.body, "  br i1 {buf_null}, label %{inv}, label %{ok}");
+            let _ = writeln!(self.body, "  br i1 {arr_null}, label %{inv}, label %{ok}");
             let _ = writeln!(self.body, "{ok}:");
             let lenp = self.reg();
             let lenv = self.reg();
@@ -2970,24 +3230,22 @@ impl LlvmCodegen {
             let rcp = self.reg();
             let rcv = self.reg();
             let datav = self.reg();
-            let _ = writeln!(self.body, "  {lenp} = getelementptr inbounds i8, ptr {buf}, i64 8");
+            let _ = writeln!(self.body, "  {lenp} = getelementptr inbounds i8, ptr {arr}, i64 8");
             let _ = writeln!(self.body, "  {lenv} = load i64, ptr {lenp}");
-            let _ = writeln!(self.body, "  {iterp} = getelementptr inbounds i8, ptr {buf}, i64 16");
-            let _ = writeln!(self.body, "  {iterv} = load i32, ptr {iterp}");
-            let _ = writeln!(self.body, "  {rcp} = getelementptr inbounds i8, ptr {buf}, i64 20");
+            let _ = writeln!(self.body, "  {rcp} = getelementptr inbounds i8, ptr {arr}, i64 24");
             let _ = writeln!(self.body, "  {rcv} = load i32, ptr {rcp}");
-            let _ = writeln!(self.body, "  {datav} = load ptr, ptr {buf}");
+            let _ = writeln!(self.body, "  {iterp} = getelementptr inbounds i8, ptr {arr}, i64 28");
+            let _ = writeln!(self.body, "  {iterv} = load i32, ptr {iterp}");
+            let _ = writeln!(self.body, "  {datav} = load ptr, ptr {arr}");
             let _ = writeln!(self.body, "  br label %{join}");
             let _ = writeln!(self.body, "{inv}:");
             let _ = writeln!(self.body, "  br label %{join}");
             let _ = writeln!(self.body, "{join}:");
             let len_phi = self.reg();
-            let buf_phi = self.reg();
             let data_phi = self.reg();
             let iter_phi = self.reg();
             let rc_phi = self.reg();
             let _ = writeln!(self.body, "  {len_phi} = phi i64 [ 0, %{inv} ], [ {lenv}, %{ok} ]");
-            let _ = writeln!(self.body, "  {buf_phi} = phi ptr [ null, %{inv} ], [ {buf}, %{ok} ]");
             let _ = writeln!(self.body, "  {data_phi} = phi ptr [ null, %{inv} ], [ {datav}, %{ok} ]");
             let _ = writeln!(self.body, "  {iter_phi} = phi i32 [ 1, %{inv} ], [ {iterv}, %{ok} ]");
             let _ = writeln!(self.body, "  {rc_phi} = phi i32 [ 0, %{inv} ], [ {rcv}, %{ok} ]");
@@ -2995,7 +3253,6 @@ impl LlvmCodegen {
                 field.clone(),
                 crate::llvm_codegen::HoistedFieldArrView {
                     arr_ptr: arr,
-                    buf: buf_phi,
                     data: data_phi,
                     len: len_phi,
                     iter: iter_phi,
@@ -3015,7 +3272,13 @@ impl LlvmCodegen {
         body: &[Stmt],
         cond: Option<&Expr>,
     ) -> Vec<String> {
-        let cands = self.collect_hoistable_local_arrays(body, cond);
+        let (cands, mutated_arrs) = self.collect_hoistable_local_arrays(body, cond);
+        let mut mut_arrs: Vec<String> = Vec::new();
+        for mname in &mutated_arrs {
+            let Some(mslot) = self.lookup_slot(mname) else { continue; };
+            let marr = self.load_slot(&mslot);
+            mut_arrs.push(marr);
+        }
         let mut added = Vec::new();
         for (name, elem_ty) in cands {
             if self.hoisted_local_arr_views.contains_key(&name) {
@@ -3024,18 +3287,19 @@ impl LlvmCodegen {
             let Some(slot) = self.lookup_slot(&name) else { continue; };
             let arr = self.load_slot(&slot);
             let inv = self.lbl("lv_inv");
-            let chk = self.lbl("lv_chk");
             let ok = self.lbl("lv_ok");
             let join = self.lbl("lv_join");
             let arr_null = self.reg();
             let _ = writeln!(self.body, "  {arr_null} = icmp eq ptr {arr}, null");
-            let _ = writeln!(self.body, "  br i1 {arr_null}, label %{inv}, label %{chk}");
-            let _ = writeln!(self.body, "{chk}:");
-            let buf = self.reg();
-            let buf_null = self.reg();
-            let _ = writeln!(self.body, "  {buf} = load ptr, ptr {arr}");
-            let _ = writeln!(self.body, "  {buf_null} = icmp eq ptr {buf}, null");
-            let _ = writeln!(self.body, "  br i1 {buf_null}, label %{inv}, label %{ok}");
+            let mut bad_v = arr_null;
+            for marr in &mut_arrs {
+                let eq = self.reg();
+                let next_bad = self.reg();
+                let _ = writeln!(self.body, "  {eq} = icmp eq ptr {arr}, {marr}");
+                let _ = writeln!(self.body, "  {next_bad} = or i1 {bad_v}, {eq}");
+                bad_v = next_bad;
+            }
+            let _ = writeln!(self.body, "  br i1 {bad_v}, label %{inv}, label %{ok}");
             let _ = writeln!(self.body, "{ok}:");
             let lenp = self.reg();
             let lenv = self.reg();
@@ -3044,24 +3308,22 @@ impl LlvmCodegen {
             let rcp = self.reg();
             let rcv = self.reg();
             let datav = self.reg();
-            let _ = writeln!(self.body, "  {lenp} = getelementptr inbounds i8, ptr {buf}, i64 8");
+            let _ = writeln!(self.body, "  {lenp} = getelementptr inbounds i8, ptr {arr}, i64 8");
             let _ = writeln!(self.body, "  {lenv} = load i64, ptr {lenp}");
-            let _ = writeln!(self.body, "  {iterp} = getelementptr inbounds i8, ptr {buf}, i64 16");
-            let _ = writeln!(self.body, "  {iterv} = load i32, ptr {iterp}");
-            let _ = writeln!(self.body, "  {rcp} = getelementptr inbounds i8, ptr {buf}, i64 20");
+            let _ = writeln!(self.body, "  {rcp} = getelementptr inbounds i8, ptr {arr}, i64 24");
             let _ = writeln!(self.body, "  {rcv} = load i32, ptr {rcp}");
-            let _ = writeln!(self.body, "  {datav} = load ptr, ptr {buf}");
+            let _ = writeln!(self.body, "  {iterp} = getelementptr inbounds i8, ptr {arr}, i64 28");
+            let _ = writeln!(self.body, "  {iterv} = load i32, ptr {iterp}");
+            let _ = writeln!(self.body, "  {datav} = load ptr, ptr {arr}");
             let _ = writeln!(self.body, "  br label %{join}");
             let _ = writeln!(self.body, "{inv}:");
             let _ = writeln!(self.body, "  br label %{join}");
             let _ = writeln!(self.body, "{join}:");
             let len_phi = self.reg();
-            let buf_phi = self.reg();
             let data_phi = self.reg();
             let iter_phi = self.reg();
             let rc_phi = self.reg();
             let _ = writeln!(self.body, "  {len_phi} = phi i64 [ 0, %{inv} ], [ {lenv}, %{ok} ]");
-            let _ = writeln!(self.body, "  {buf_phi} = phi ptr [ null, %{inv} ], [ {buf}, %{ok} ]");
             let _ = writeln!(self.body, "  {data_phi} = phi ptr [ null, %{inv} ], [ {datav}, %{ok} ]");
             let _ = writeln!(self.body, "  {iter_phi} = phi i32 [ 1, %{inv} ], [ {iterv}, %{ok} ]");
             let _ = writeln!(self.body, "  {rc_phi} = phi i32 [ 0, %{inv} ], [ {rcv}, %{ok} ]");
@@ -3069,7 +3331,6 @@ impl LlvmCodegen {
                 name.clone(),
                 crate::llvm_codegen::HoistedFieldArrView {
                     arr_ptr: arr,
-                    buf: buf_phi,
                     data: data_phi,
                     len: len_phi,
                     iter: iter_phi,
@@ -3125,6 +3386,358 @@ impl LlvmCodegen {
             }
             _ => None,
         }
+    }
+
+    pub(super) fn push_str_byte_lens(
+        &mut self,
+        body: &[Stmt],
+        cond: Option<&Expr>,
+    ) -> Vec<(String, Option<(String, String)>)> {
+        if Self::stmts_has_lambda(body, cond) {
+            return Vec::new();
+        }
+        let mut cands = HashSet::new();
+        Self::collect_byte_at_str_vars(body, cond, &mut cands);
+        let mut list: Vec<String> = cands
+            .into_iter()
+            .filter(|sn| {
+                !self.hoisted_str_byte_lens.contains_key(sn)
+                    && self.lookup_slot(sn).is_some_and(|sl| sl.ty == LTy::Str)
+                    && !self.grow_str_vars.contains(sn)
+                    && !Self::stmts_mutate_var(body, sn)
+                    && !Self::stmts_declares_name(body, sn)
+                    && !Self::stmts_uses_lines_on(body, cond, sn)
+            })
+            .collect();
+        list.sort();
+        let mut saved = Vec::new();
+        for sn in list {
+            let slot = self.lookup_slot(&sn).unwrap();
+            let sp = self.load_slot(&slot);
+            let slen = self.reg();
+            let _ = writeln!(self.body, "  {slen} = call i64 @cune_str_byte_len(ptr {sp})");
+            let prev = self.hoisted_str_byte_lens.insert(sn.clone(), (sp, slen));
+            saved.push((sn, prev));
+        }
+        saved
+    }
+
+    pub(super) fn pop_str_byte_lens(&mut self, saved: Vec<(String, Option<(String, String)>)>) {
+        for (sn, prev) in saved {
+            if let Some(p) = prev {
+                self.hoisted_str_byte_lens.insert(sn, p);
+            } else {
+                self.hoisted_str_byte_lens.remove(&sn);
+            }
+        }
+    }
+
+    fn stmts_has_lambda(stmts: &[Stmt], cond: Option<&Expr>) -> bool {
+        fn in_expr(e: &Expr) -> bool {
+            match e {
+                Expr::Lambda { .. } => true,
+                Expr::Binary { lhs, rhs, .. } => in_expr(lhs) || in_expr(rhs),
+                Expr::ChainedCmp { first, ops, .. } => {
+                    in_expr(first) || ops.iter().any(|(_, ex)| in_expr(ex))
+                }
+                Expr::Unary { expr: i, .. }
+                | Expr::Field { object: i, .. }
+                | Expr::Try { expr: i, .. } => in_expr(i),
+                Expr::Index { object, index, .. } => in_expr(object) || in_expr(index),
+                Expr::Slice { object, start, end, .. } => {
+                    in_expr(object)
+                        || start.as_deref().is_some_and(in_expr)
+                        || end.as_deref().is_some_and(in_expr)
+                }
+                Expr::New { args, .. } => args.iter().any(|a| in_expr(&a.value)),
+                Expr::Call { callee, args, .. } => {
+                    in_expr(callee) || args.iter().any(|a| in_expr(&a.value))
+                }
+                Expr::Array(es, _) | Expr::Set(es, _) => es.iter().any(in_expr),
+                Expr::Map(ps, _) => ps.iter().any(|(k, v)| in_expr(k) || in_expr(v)),
+                Expr::If { cond, then_body, else_body, .. } => {
+                    in_expr(cond) || in_stmts(then_body) || in_stmts(else_body)
+                }
+                Expr::Or { lhs, rhs, .. } => {
+                    in_expr(lhs)
+                        || match rhs {
+                            OrRhs::Value(d) | OrRhs::Retry(d) | OrRhs::Fail(d) => in_expr(d),
+                            OrRhs::Block(b) | OrRhs::ErrBlock { body: b, .. } => in_stmts(b),
+                            OrRhs::Return(Some(e)) => in_expr(e),
+                            OrRhs::Return(None) | OrRhs::Break | OrRhs::Continue => false,
+                        }
+                }
+                Expr::Range { start, end, .. } => in_expr(start) || in_expr(end),
+                Expr::Switch { scrutinee, arms, .. } => {
+                    in_expr(scrutinee) || arms.iter().any(|a| in_expr(&a.body))
+                }
+                Expr::InterpStr(parts, _) => parts.iter().any(|p| match p {
+                    crate::ast::InterpSegment::Expr { expr: ex, .. } => in_expr(ex),
+                    crate::ast::InterpSegment::Text(_) => false,
+                }),
+                Expr::Int(_, _)
+                | Expr::Float(_, _)
+                | Expr::Bool(_, _)
+                | Expr::Null(_)
+                | Expr::Str(_, _)
+                | Expr::Ident(_, _)
+                | Expr::EnumShorthand(_, _) => false,
+            }
+        }
+        fn in_stmts(stmts: &[Stmt]) -> bool {
+            stmts.iter().any(|s| match s {
+                Stmt::Let { init, .. }
+                | Stmt::Expr(init, _)
+                | Stmt::Return(Some(init), _)
+                | Stmt::Fail(init, _)
+                | Stmt::Defer(init, _) => in_expr(init),
+                Stmt::Assign { target, value, .. } => in_expr(target) || in_expr(value),
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    in_expr(cond)
+                        || in_stmts(then_body)
+                        || else_body.as_deref().is_some_and(in_stmts)
+                }
+                Stmt::IfLet { expr, then_body, else_body, .. } => {
+                    in_expr(expr)
+                        || in_stmts(then_body)
+                        || else_body.as_deref().is_some_and(in_stmts)
+                }
+                Stmt::ForWhile { cond, body, .. } => in_expr(cond) || in_stmts(body),
+                Stmt::ForIn { iter, body, .. } => in_expr(iter) || in_stmts(body),
+                Stmt::Arena(b, _) => in_stmts(b),
+                Stmt::Return(None, _) | Stmt::Break(_) | Stmt::Continue(_) => false,
+            })
+        }
+        cond.is_some_and(in_expr) || in_stmts(stmts)
+    }
+
+    fn stmts_uses_lines_on(stmts: &[Stmt], cond: Option<&Expr>, name: &str) -> bool {
+        fn in_expr(e: &Expr, name: &str) -> bool {
+            match e {
+                Expr::Field { object, field, .. } => {
+                    (field == "lines" && matches!(object.as_ref(), Expr::Ident(n, _) if n == name))
+                        || in_expr(object, name)
+                }
+                Expr::Binary { lhs, rhs, .. } => in_expr(lhs, name) || in_expr(rhs, name),
+                Expr::ChainedCmp { first, ops, .. } => {
+                    in_expr(first, name) || ops.iter().any(|(_, ex)| in_expr(ex, name))
+                }
+                Expr::Unary { expr: i, .. } | Expr::Try { expr: i, .. } => in_expr(i, name),
+                Expr::Index { object, index, .. } => in_expr(object, name) || in_expr(index, name),
+                Expr::Slice { object, start, end, .. } => {
+                    in_expr(object, name)
+                        || start.as_deref().is_some_and(|s| in_expr(s, name))
+                        || end.as_deref().is_some_and(|e| in_expr(e, name))
+                }
+                Expr::New { args, .. } => args.iter().any(|a| in_expr(&a.value, name)),
+                Expr::Call { callee, args, .. } => {
+                    in_expr(callee, name) || args.iter().any(|a| in_expr(&a.value, name))
+                }
+                Expr::Array(es, _) | Expr::Set(es, _) => es.iter().any(|x| in_expr(x, name)),
+                Expr::Map(ps, _) => ps.iter().any(|(k, v)| in_expr(k, name) || in_expr(v, name)),
+                Expr::If { cond, then_body, else_body, .. } => {
+                    in_expr(cond, name) || in_stmts(then_body, name) || in_stmts(else_body, name)
+                }
+                Expr::Or { lhs, rhs, .. } => {
+                    in_expr(lhs, name)
+                        || match rhs {
+                            OrRhs::Value(d) | OrRhs::Retry(d) | OrRhs::Fail(d) => in_expr(d, name),
+                            OrRhs::Block(b) | OrRhs::ErrBlock { body: b, .. } => in_stmts(b, name),
+                            OrRhs::Return(Some(e)) => in_expr(e, name),
+                            OrRhs::Return(None) | OrRhs::Break | OrRhs::Continue => false,
+                        }
+                }
+                Expr::Range { start, end, .. } => in_expr(start, name) || in_expr(end, name),
+                Expr::Switch { scrutinee, arms, .. } => {
+                    in_expr(scrutinee, name) || arms.iter().any(|a| in_expr(&a.body, name))
+                }
+                Expr::InterpStr(parts, _) => parts.iter().any(|p| match p {
+                    crate::ast::InterpSegment::Expr { expr: ex, .. } => in_expr(ex, name),
+                    crate::ast::InterpSegment::Text(_) => false,
+                }),
+                Expr::Lambda { body, .. } => in_stmts(body, name),
+                Expr::Int(_, _)
+                | Expr::Float(_, _)
+                | Expr::Bool(_, _)
+                | Expr::Null(_)
+                | Expr::Str(_, _)
+                | Expr::Ident(_, _)
+                | Expr::EnumShorthand(_, _) => false,
+            }
+        }
+        fn in_stmts(stmts: &[Stmt], name: &str) -> bool {
+            stmts.iter().any(|s| match s {
+                Stmt::Let { init, .. }
+                | Stmt::Expr(init, _)
+                | Stmt::Return(Some(init), _)
+                | Stmt::Fail(init, _)
+                | Stmt::Defer(init, _) => in_expr(init, name),
+                Stmt::Assign { target, value, .. } => in_expr(target, name) || in_expr(value, name),
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    in_expr(cond, name)
+                        || in_stmts(then_body, name)
+                        || else_body.as_deref().is_some_and(|eb| in_stmts(eb, name))
+                }
+                Stmt::IfLet { expr, then_body, else_body, .. } => {
+                    in_expr(expr, name)
+                        || in_stmts(then_body, name)
+                        || else_body.as_deref().is_some_and(|eb| in_stmts(eb, name))
+                }
+                Stmt::ForWhile { cond, body, .. } => in_expr(cond, name) || in_stmts(body, name),
+                Stmt::ForIn { iter, body, .. } => in_expr(iter, name) || in_stmts(body, name),
+                Stmt::Arena(b, _) => in_stmts(b, name),
+                Stmt::Return(None, _) | Stmt::Break(_) | Stmt::Continue(_) => false,
+            })
+        }
+        cond.is_some_and(|c| in_expr(c, name)) || in_stmts(stmts, name)
+    }
+
+    fn collect_byte_at_str_vars(
+        stmts: &[Stmt],
+        cond: Option<&Expr>,
+        out: &mut HashSet<String>,
+    ) {
+        fn walk_expr(e: &Expr, out: &mut HashSet<String>) {
+            match e {
+                Expr::Call { callee, args, .. } => {
+                    if args.len() == 1
+                        && let Expr::Field { object, field, .. } = callee.as_ref()
+                        && field == "byteAt"
+                        && let Expr::Ident(sn, _) = object.as_ref()
+                    {
+                        out.insert(sn.clone());
+                    }
+                    walk_expr(callee, out);
+                    for a in args {
+                        walk_expr(&a.value, out);
+                    }
+                }
+                Expr::New { args, .. } => {
+                    for a in args {
+                        walk_expr(&a.value, out);
+                    }
+                }
+                Expr::Binary { lhs, rhs, .. } => {
+                    walk_expr(lhs, out);
+                    walk_expr(rhs, out);
+                }
+                Expr::ChainedCmp { first, ops, .. } => {
+                    walk_expr(first, out);
+                    for (_, ex) in ops {
+                        walk_expr(ex, out);
+                    }
+                }
+                Expr::Unary { expr: i, .. }
+                | Expr::Field { object: i, .. }
+                | Expr::Try { expr: i, .. } => walk_expr(i, out),
+                Expr::Index { object, index, .. } => {
+                    walk_expr(object, out);
+                    walk_expr(index, out);
+                }
+                Expr::Slice { object, start, end, .. } => {
+                    walk_expr(object, out);
+                    if let Some(s) = start {
+                        walk_expr(s, out);
+                    }
+                    if let Some(e) = end {
+                        walk_expr(e, out);
+                    }
+                }
+                Expr::Array(es, _) | Expr::Set(es, _) => {
+                    for x in es {
+                        walk_expr(x, out);
+                    }
+                }
+                Expr::Map(ps, _) => {
+                    for (k, v) in ps {
+                        walk_expr(k, out);
+                        walk_expr(v, out);
+                    }
+                }
+                Expr::If { cond, then_body, else_body, .. } => {
+                    walk_expr(cond, out);
+                    walk_stmts(then_body, out);
+                    walk_stmts(else_body, out);
+                }
+                Expr::Or { lhs, rhs, .. } => {
+                    walk_expr(lhs, out);
+                    match rhs {
+                        OrRhs::Value(d) | OrRhs::Retry(d) | OrRhs::Fail(d) => walk_expr(d, out),
+                        OrRhs::Block(b) | OrRhs::ErrBlock { body: b, .. } => walk_stmts(b, out),
+                        OrRhs::Return(Some(e)) => walk_expr(e, out),
+                        OrRhs::Return(None) | OrRhs::Break | OrRhs::Continue => {}
+                    }
+                }
+                Expr::Range { start, end, .. } => {
+                    walk_expr(start, out);
+                    walk_expr(end, out);
+                }
+                Expr::Switch { scrutinee, arms, .. } => {
+                    walk_expr(scrutinee, out);
+                    for a in arms {
+                        walk_expr(&a.body, out);
+                    }
+                }
+                Expr::InterpStr(parts, _) => {
+                    for p in parts {
+                        if let crate::ast::InterpSegment::Expr { expr: ex, .. } = p {
+                            walk_expr(ex, out);
+                        }
+                    }
+                }
+                Expr::Lambda { .. }
+                | Expr::Int(_, _)
+                | Expr::Float(_, _)
+                | Expr::Bool(_, _)
+                | Expr::Null(_)
+                | Expr::Str(_, _)
+                | Expr::Ident(_, _)
+                | Expr::EnumShorthand(_, _) => {}
+            }
+        }
+        fn walk_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
+            for s in stmts {
+                match s {
+                    Stmt::Let { init, .. }
+                    | Stmt::Expr(init, _)
+                    | Stmt::Return(Some(init), _)
+                    | Stmt::Fail(init, _)
+                    | Stmt::Defer(init, _) => walk_expr(init, out),
+                    Stmt::Assign { target, value, .. } => {
+                        walk_expr(target, out);
+                        walk_expr(value, out);
+                    }
+                    Stmt::If { cond, then_body, else_body, .. } => {
+                        walk_expr(cond, out);
+                        walk_stmts(then_body, out);
+                        if let Some(eb) = else_body {
+                            walk_stmts(eb, out);
+                        }
+                    }
+                    Stmt::IfLet { expr, then_body, else_body, .. } => {
+                        walk_expr(expr, out);
+                        walk_stmts(then_body, out);
+                        if let Some(eb) = else_body {
+                            walk_stmts(eb, out);
+                        }
+                    }
+                    Stmt::ForWhile { cond, body, .. } => {
+                        walk_expr(cond, out);
+                        walk_stmts(body, out);
+                    }
+                    Stmt::ForIn { iter, body, .. } => {
+                        walk_expr(iter, out);
+                        walk_stmts(body, out);
+                    }
+                    Stmt::Arena(b, _) => walk_stmts(b, out),
+                    Stmt::Return(None, _) | Stmt::Break(_) | Stmt::Continue(_) => {}
+                }
+            }
+        }
+        if let Some(c) = cond {
+            walk_expr(c, out);
+        }
+        walk_stmts(stmts, out);
     }
 
     pub(super) fn collect_indexed_str_vars(&self, stmts: &[Stmt], out: &mut HashSet<String>) {
@@ -3551,6 +4164,198 @@ impl LlvmCodegen {
             }
         }
         r
+    }
+
+    fn push_in_bounds_for_var(
+        &mut self,
+        var: &str,
+        arrs: &[String],
+    ) -> (Option<HashSet<String>>, Option<HashSet<String>>) {
+        let mut ib_set = self.in_bounds_vars.get(var).cloned().unwrap_or_default();
+        let mut fw_set = self.flat_write_safe.get(var).cloned().unwrap_or_default();
+        for an in arrs {
+            ib_set.insert(an.clone());
+            fw_set.insert(an.clone());
+        }
+        (
+            self.in_bounds_vars.insert(var.to_string(), ib_set),
+            self.flat_write_safe.insert(var.to_string(), fw_set),
+        )
+    }
+
+    fn pop_in_bounds_for_var(
+        &mut self,
+        var: &str,
+        saved: (Option<HashSet<String>>, Option<HashSet<String>>),
+    ) {
+        if let Some(p) = saved.0 {
+            self.in_bounds_vars.insert(var.to_string(), p);
+        } else {
+            self.in_bounds_vars.remove(var);
+        }
+        if let Some(p) = saved.1 {
+            self.flat_write_safe.insert(var.to_string(), p);
+        } else {
+            self.flat_write_safe.remove(var);
+        }
+    }
+
+    fn emit_bounded_cursor_body(
+        &mut self,
+        body: &[Stmt],
+        info: &crate::llvm_codegen::analysis::BoundedCursorLoopInfo,
+    ) {
+        let mut proven_lt: HashSet<String> = HashSet::new();
+        let mut nonneg: HashSet<String> = HashSet::new();
+        let mut saved_vars: Vec<(String, (Option<HashSet<String>>, Option<HashSet<String>>))> =
+            Vec::new();
+        proven_lt.insert(info.init_cursor.clone());
+        nonneg.insert(info.init_cursor.clone());
+        let saved_cursor = self.push_in_bounds_for_var(&info.init_cursor, &info.arrs);
+        saved_vars.push((info.init_cursor.clone(), saved_cursor));
+
+        for s in body {
+            if self.terminated {
+                break;
+            }
+            match s {
+                Stmt::Let { name, init, .. } => {
+                    let is_copy_lt = matches!(init, Expr::Ident(src, _) if proven_lt.contains(src));
+                    let is_nonneg = !is_copy_lt
+                        && Self::match_nonneg_affine(init, &proven_lt).is_some();
+                    self.emit_stmt(s);
+                    if is_copy_lt {
+                        proven_lt.insert(name.clone());
+                        nonneg.insert(name.clone());
+                        let prev = self.push_in_bounds_for_var(name, &info.arrs);
+                        saved_vars.push((name.clone(), prev));
+                    } else if is_nonneg {
+                        nonneg.insert(name.clone());
+                    }
+                }
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    if else_body.is_none()
+                        && then_body.len() == 1
+                        && matches!(then_body[0], Stmt::Break(_) | Stmt::Return(None, _))
+                    {
+                        self.emit_stmt(s);
+                        if let Some(x) = Self::match_ge_bound(cond, &info.bound_var) {
+                            if nonneg.contains(&x)
+                                && !proven_lt.contains(&x)
+                                && !Self::stmts_mutate_var(body, &x)
+                            {
+                                proven_lt.insert(x.clone());
+                                let prev = self.push_in_bounds_for_var(&x, &info.arrs);
+                                saved_vars.push((x, prev));
+                            }
+                        }
+                        continue;
+                    }
+                    if let Expr::Binary { op: BinOp::And, lhs, rhs, .. } = cond
+                        && let Some(z) = Self::match_lt_bound(lhs, &info.bound_var)
+                        && nonneg.contains(&z)
+                        && !proven_lt.contains(&z)
+                        && !Self::stmts_mutate_var(body, &z)
+                    {
+                        let c1 = self.emit_expr(lhs, Some(&LTy::Bool));
+                        let rhs_l = self.lbl("bc_and");
+                        let tl = self.lbl("if_then");
+                        let el = self.lbl("if_else");
+                        let end = self.lbl("if_end");
+                        let target_else = if else_body.is_some() { el.clone() } else { end.clone() };
+                        let _ = writeln!(self.body, "  br i1 {c1}, label %{rhs_l}, label %{target_else}");
+                        let _ = writeln!(self.body, "{rhs_l}:");
+                        self.terminated = false;
+                        let saved_z = self.push_in_bounds_for_var(&z, &info.arrs);
+                        let c2 = self.emit_expr(rhs, Some(&LTy::Bool));
+                        let _ = writeln!(self.body, "  br i1 {c2}, label %{tl}, label %{target_else}");
+                        let _ = writeln!(self.body, "{tl}:");
+                        self.terminated = false;
+                        self.push_env();
+                        self.emit_stmts(then_body);
+                        if !self.terminated {
+                            self.emit_top_scope_releases();
+                            let _ = writeln!(self.body, "  br label %{end}");
+                        }
+                        let then_term = self.terminated;
+                        self.pop_env();
+                        self.pop_in_bounds_for_var(&z, saved_z);
+
+                        let mut else_term = false;
+                        if let Some(eb) = else_body {
+                            let _ = writeln!(self.body, "{el}:");
+                            self.terminated = false;
+                            self.push_env();
+                            self.emit_stmts(eb);
+                            if !self.terminated {
+                                self.emit_top_scope_releases();
+                                let _ = writeln!(self.body, "  br label %{end}");
+                            }
+                            else_term = self.terminated;
+                            self.pop_env();
+                        }
+                        if !(then_term && else_term && else_body.is_some()) {
+                            let _ = writeln!(self.body, "{end}:");
+                            self.terminated = false;
+                        } else {
+                            self.terminated = true;
+                        }
+                        continue;
+                    }
+                    if let Some(z) = Self::match_lt_bound(cond, &info.bound_var)
+                        && nonneg.contains(&z)
+                        && !proven_lt.contains(&z)
+                        && !Self::stmts_mutate_var(body, &z)
+                    {
+                        let cv = self.emit_expr(cond, Some(&LTy::Bool));
+                        let tl = self.lbl("if_then");
+                        let el = self.lbl("if_else");
+                        let end = self.lbl("if_end");
+                        let target_else = if else_body.is_some() { el.clone() } else { end.clone() };
+                        let _ = writeln!(self.body, "  br i1 {cv}, label %{tl}, label %{target_else}");
+                        let _ = writeln!(self.body, "{tl}:");
+                        self.terminated = false;
+                        let saved_z = self.push_in_bounds_for_var(&z, &info.arrs);
+                        self.push_env();
+                        self.emit_stmts(then_body);
+                        if !self.terminated {
+                            self.emit_top_scope_releases();
+                            let _ = writeln!(self.body, "  br label %{end}");
+                        }
+                        let then_term = self.terminated;
+                        self.pop_env();
+                        self.pop_in_bounds_for_var(&z, saved_z);
+
+                        let mut else_term = false;
+                        if let Some(eb) = else_body {
+                            let _ = writeln!(self.body, "{el}:");
+                            self.terminated = false;
+                            self.push_env();
+                            self.emit_stmts(eb);
+                            if !self.terminated {
+                                self.emit_top_scope_releases();
+                                let _ = writeln!(self.body, "  br label %{end}");
+                            }
+                            else_term = self.terminated;
+                            self.pop_env();
+                        }
+                        if !(then_term && else_term && else_body.is_some()) {
+                            let _ = writeln!(self.body, "{end}:");
+                            self.terminated = false;
+                        } else {
+                            self.terminated = true;
+                        }
+                        continue;
+                    }
+                    self.emit_stmt(s);
+                }
+                _ => self.emit_stmt(s),
+            }
+        }
+
+        for (v, saved) in saved_vars.into_iter().rev() {
+            self.pop_in_bounds_for_var(&v, saved);
+        }
     }
 
 }

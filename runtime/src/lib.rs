@@ -10,7 +10,7 @@ use std::fs;
 use std::io::Write as _;
 use std::ptr;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -21,10 +21,18 @@ use std::thread::{self, JoinHandle};
 // using the thread-local paths below.
 static SINGLE_THREADED: AtomicBool = AtomicBool::new(false);
 
+/// Set to `1` iff the process is single-threaded and no GC sweep is active.
+/// Codegen may check this flag to inline `FLAG_NO_GC` retain/release fast paths.
+#[unsafe(no_mangle)]
+pub static CUNE_GC_FAST_OK: AtomicU8 = AtomicU8::new(0);
+
 #[unsafe(no_mangle)]
 pub extern "C" fn cune_set_single_threaded() {
     SINGLE_THREADED.store(true, Ordering::Relaxed);
     let _ = single_heap_cell();
+    if !HEAP_SWEEPING.load(Ordering::Relaxed) {
+        CUNE_GC_FAST_OK.store(1, Ordering::Relaxed);
+    }
 }
 
 // ── Panic & Error ──────────────────────────────────────────────────────────
@@ -171,6 +179,9 @@ struct StrArena {
     /// Fixed-capacity byte chunks. Never reallocated once handed out, so every
     /// returned `*const c_char` stays pinned until `reset` or `free_all`.
     chunks: Vec<Vec<u8>>,
+    /// Retired `grow_buf` allocations that may still back live strings.
+    /// Never rewound or reused by `reset`; freed only on `free_all`.
+    pinned_chunks: Vec<Vec<u8>>,
     cur_chunk: usize,
     cur_off: usize,
     /// Conservative [lo, hi) address range of all arena chunks (O(1) membership test).
@@ -182,7 +193,15 @@ struct StrArena {
 
 impl StrArena {
     const fn new() -> Self {
-        Self { chunks: Vec::new(), cur_chunk: 0, cur_off: 0, lo: usize::MAX, hi: 0, buf_spare: Vec::new() }
+        Self {
+            chunks: Vec::new(),
+            pinned_chunks: Vec::new(),
+            cur_chunk: 0,
+            cur_off: 0,
+            lo: usize::MAX,
+            hi: 0,
+            buf_spare: Vec::new(),
+        }
     }
 
     #[inline]
@@ -336,7 +355,9 @@ impl StrArena {
                 self.cur_off = 0;
             } else {
                 let alloc_cap = need.max(STR_ARENA_CHUNK);
-                self.chunks.push(Vec::with_capacity(alloc_cap));
+                let c = Vec::with_capacity(alloc_cap);
+                self.note_chunk(c.as_ptr() as usize, c.capacity());
+                self.chunks.push(c);
                 break (self.cur_chunk, 0);
             }
         };
@@ -414,7 +435,9 @@ impl StrArena {
                 self.cur_off = 0;
             } else {
                 let alloc_cap = aligned.max(STR_ARENA_CHUNK);
-                self.chunks.push(Vec::with_capacity(alloc_cap));
+                let c = Vec::with_capacity(alloc_cap);
+                self.note_chunk(c.as_ptr() as usize, c.capacity());
+                self.chunks.push(c);
                 break (self.cur_chunk, 0);
             }
         };
@@ -485,6 +508,7 @@ impl StrArena {
 
     fn free_all(&mut self) {
         self.chunks.clear();
+        self.pinned_chunks.clear();
         self.cur_chunk = 0;
         self.cur_off = 0;
         self.lo = usize::MAX;
@@ -509,6 +533,7 @@ struct StrState {
     /// therefore cannot be rescanned with C-string semantics after a cache eviction).
     raw_lens: std::cell::RefCell<Vec<(usize, usize)>>,
     cache_gen: std::cell::Cell<u32>,
+    last_owned_epoch: std::cell::Cell<u32>,
     /// Last string produced by in-place concatenation (`cune_str_cat_unique`).
     grow_ptr: std::cell::Cell<usize>,
     grow_len: std::cell::Cell<usize>,
@@ -531,6 +556,7 @@ impl StrState {
             arena_mask: [const { std::cell::Cell::new(0) }; STR_CACHE_SLOTS / 64],
             raw_lens: std::cell::RefCell::new(Vec::new()),
             cache_gen: std::cell::Cell::new(1),
+            last_owned_epoch: std::cell::Cell::new(1),
             grow_ptr: std::cell::Cell::new(0),
             grow_len: std::cell::Cell::new(0),
             grow_cap: std::cell::Cell::new(0),
@@ -542,6 +568,14 @@ impl StrState {
     fn cache_get(&self, addr: usize) -> Option<(usize, bool)> {
         if addr == 0 {
             return None;
+        }
+        if !SINGLE_THREADED.load(Ordering::Relaxed) {
+            let ep = OWNED_STR_EPOCH.load(Ordering::Acquire);
+            if ep != self.last_owned_epoch.get() {
+                self.last_owned_epoch.set(ep);
+                self.clear_str_cache();
+                return None;
+            }
         }
         let (cp, meta) = self.last_info[str_cache_slot(addr)].get();
         if cp != addr || (meta >> 32) as u32 != self.cache_gen.get() {
@@ -568,6 +602,25 @@ impl StrState {
         } else {
             self.arena_mask[wi].set(self.arena_mask[wi].get() & !bit);
         }
+    }
+
+    #[inline(always)]
+    fn cache_set_arena(&self, addr: usize, len: usize, ascii: bool) {
+        if addr == 0 {
+            return;
+        }
+        if len >= 0x8000_0000 {
+            self.register_raw(addr, len);
+            return;
+        }
+        let meta = ((self.cache_gen.get() as u64) << 32)
+            | ((len as u64) << 1)
+            | (ascii as u64);
+        let slot = str_cache_slot(addr);
+        self.last_info[slot].set((addr, meta));
+        let wi = slot >> 6;
+        let bit = 1u64 << (slot & 63);
+        self.arena_mask[wi].set(self.arena_mask[wi].get() | bit);
     }
 
     /// O(1) invalidation of the whole cache: bump the generation.
@@ -664,6 +717,15 @@ fn with_arena_ref<R>(f: impl FnOnce(&StrArena) -> R) -> R {
         return f(unsafe { &*SINGLE_STR_STATE.0.arena.as_ptr() });
     }
     with_str_state(|st| f(&st.arena.borrow()))
+}
+
+#[inline(always)]
+fn with_str_arena<R>(f: impl FnOnce(&StrState, &mut StrArena) -> R) -> R {
+    if SINGLE_THREADED.load(Ordering::Relaxed) {
+        let st = &SINGLE_STR_STATE.0;
+        return f(st, unsafe { &mut *st.arena.as_ptr() });
+    }
+    STR_STATE.with(|st| f(st, &mut st.arena.borrow_mut()))
 }
 
 #[cold]
@@ -780,10 +842,14 @@ pub(crate) fn track_cstr_bytes(src: &[u8]) -> *const c_char {
 pub extern "C" fn cune_str_pool_free_all() {
     with_str_state(|st| {
         st.clear_str_cache();
+        for w in &st.arena_mask {
+            w.set(0);
+        }
         st.raw_lens.borrow_mut().clear();
         st.grow_ptr.set(0);
         st.grow_len.set(0);
         st.grow_cap.set(0);
+        *st.grow_buf.borrow_mut() = None;
         st.arena.borrow_mut().free_all();
     });
 }
@@ -813,9 +879,9 @@ pub extern "C" fn cune_str_pool_reset(mark: usize) {
     if SINGLE_THREADED.load(Ordering::Relaxed) {
         let st = &SINGLE_STR_STATE.0;
         let arena = unsafe { &mut *st.arena.as_ptr() };
-        st.invalidate_arena_cache();
         let rewound = arena.reset(mark);
         if rewound {
+            st.invalidate_arena_cache();
             let gp = st.grow_ptr.get();
             if gp != 0 {
                 let in_grow_buf = st
@@ -833,9 +899,9 @@ pub extern "C" fn cune_str_pool_reset(mark: usize) {
         return;
     }
     with_str_state(|st| {
-        st.invalidate_arena_cache();
         let rewound = st.arena.borrow_mut().reset(mark);
         if rewound {
+            st.invalidate_arena_cache();
             // Do not clear `grow_buf` itself here — it may back a string created
             // before `mark`. Only invalidate the fast-path cache if it pointed
             // into the rewound arena (not into `grow_buf`).
@@ -1135,8 +1201,18 @@ pub extern "C" fn cune_str_buf_finish(buf: *mut StrBuf) -> *const c_char {
     }
     let mut b = unsafe { Box::from_raw(buf) };
     let out = if b.using_overflow {
-        b.overflow.push(0);
-        track_bytes(&b.overflow[..b.len])
+        let slice = &b.overflow[..b.len];
+        let len_out = b.len;
+        if len_out >= 2 && !slice.contains(&0) {
+            let ascii = slice.is_ascii();
+            with_str_arena(|st, arena| {
+                let p = arena.alloc_bytes_no_nul(slice);
+                st.cache_set_arena(p as usize, len_out, ascii);
+                p
+            })
+        } else {
+            track_bytes(slice)
+        }
     } else {
         unsafe {
             *b.ptr.add(b.len) = 0;
@@ -1147,10 +1223,13 @@ pub extern "C" fn cune_str_buf_finish(buf: *mut StrBuf) -> *const c_char {
         let actual_end = b.chunk_off + used_aligned;
         let expected_end = b.chunk_off + b.reserved_len;
         let ptr_out = b.ptr as *const c_char;
+        let len_out = b.len;
+        let ascii = unsafe { std::slice::from_raw_parts(b.ptr, len_out) }.is_ascii();
         b.ptr = ptr::null_mut();
         b.overflow = Vec::new();
-    b.using_overflow = false;
-        with_arena(|arena| {
+        b.using_overflow = false;
+        with_str_arena(|st, arena| {
+            st.cache_set_arena(ptr_out as usize, len_out, ascii);
             if arena.cur_chunk == b.chunk_idx && arena.cur_off == expected_end {
                 arena.cur_off = actual_end;
             }
@@ -1318,7 +1397,7 @@ fn cat_unique_slices(a: *const c_char, b1: &[u8], b2: &[u8]) -> *const c_char {
             }
             // If this string is already owned (being grown with interleaved
             // allocations) and exceeds a chunk boundary, promote it to `grow_buf`
-            // (pinning any previous `grow_buf` into `arena.chunks` so it stays valid).
+            // (pinning any previous `grow_buf` into `arena.pinned_chunks` so it stays valid).
             let owned = a_len > 0 && arena.owns_mut_ptr(a_ptr);
             if owned && need >= 4096 {
                 let target_cap = (need + need / 2).max(1024);
@@ -1339,7 +1418,7 @@ fn cat_unique_slices(a: *const c_char, b1: &[u8], b2: &[u8]) -> *const c_char {
                 let cap = v.capacity();
                 let mut gb_opt = st.grow_buf.borrow_mut();
                 if let Some(prev) = gb_opt.replace(v) {
-                    arena.chunks.push(prev);
+                    arena.pinned_chunks.push(prev);
                 }
                 st.grow_ptr.set(res as usize);
                 st.grow_len.set(a_len + total_b);
@@ -1432,15 +1511,20 @@ pub extern "C" fn cune_str_cat_int(lit: *const c_char, v: i64) -> *const c_char 
     let mut tmp = [0u8; 20];
     let i = fmt_i64_start(v, &mut tmp);
     let db = &tmp[i..];
-    let dst = with_arena(|arena| arena.alloc_raw_exact(lb.len() + db.len() + 1));
-    unsafe {
-        if !lb.is_empty() {
-            copy_bytes(dst, lb.as_ptr(), lb.len());
+    let total = lb.len() + db.len();
+    let ascii = lb.is_ascii();
+    with_str_arena(|st, arena| {
+        let dst = arena.alloc_raw_exact(total + 1);
+        unsafe {
+            if !lb.is_empty() {
+                copy_bytes(dst, lb.as_ptr(), lb.len());
+            }
+            copy_bytes(dst.add(lb.len()), db.as_ptr(), db.len());
+            *dst.add(total) = 0;
         }
-        copy_bytes(dst.add(lb.len()), db.as_ptr(), db.len());
-        *dst.add(lb.len() + db.len()) = 0;
-    }
-    dst as *const c_char
+        st.cache_set_arena(dst as usize, total, ascii);
+        dst as *const c_char
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -1449,32 +1533,42 @@ pub extern "C" fn cune_str_int_cat(v: i64, lit: *const c_char) -> *const c_char 
     let mut tmp = [0u8; 20];
     let i = fmt_i64_start(v, &mut tmp);
     let db = &tmp[i..];
-    let dst = with_arena(|arena| arena.alloc_raw_exact(db.len() + lb.len() + 1));
-    unsafe {
-        copy_bytes(dst, db.as_ptr(), db.len());
-        if !lb.is_empty() {
-            copy_bytes(dst.add(db.len()), lb.as_ptr(), lb.len());
+    let total = db.len() + lb.len();
+    let ascii = lb.is_ascii();
+    with_str_arena(|st, arena| {
+        let dst = arena.alloc_raw_exact(total + 1);
+        unsafe {
+            copy_bytes(dst, db.as_ptr(), db.len());
+            if !lb.is_empty() {
+                copy_bytes(dst.add(db.len()), lb.as_ptr(), lb.len());
+            }
+            *dst.add(total) = 0;
         }
-        *dst.add(db.len() + lb.len()) = 0;
-    }
-    dst as *const c_char
+        st.cache_set_arena(dst as usize, total, ascii);
+        dst as *const c_char
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cune_str_cat(a: *const c_char, b: *const c_char) -> *const c_char {
     let ab: &[u8] = if a.is_null() { b"" } else { unsafe { CStr::from_ptr(a).to_bytes() } };
     let bb: &[u8] = if b.is_null() { b"" } else { unsafe { CStr::from_ptr(b).to_bytes() } };
-    let dst = with_arena(|arena| arena.alloc_raw_exact(ab.len() + bb.len() + 1));
-    unsafe {
-        if !ab.is_empty() {
-            copy_bytes(dst, ab.as_ptr(), ab.len());
+    let total = ab.len() + bb.len();
+    let ascii = ab.is_ascii() && bb.is_ascii();
+    with_str_arena(|st, arena| {
+        let dst = arena.alloc_raw_exact(total + 1);
+        unsafe {
+            if !ab.is_empty() {
+                copy_bytes(dst, ab.as_ptr(), ab.len());
+            }
+            if !bb.is_empty() {
+                copy_bytes(dst.add(ab.len()), bb.as_ptr(), bb.len());
+            }
+            *dst.add(total) = 0;
         }
-        if !bb.is_empty() {
-            copy_bytes(dst.add(ab.len()), bb.as_ptr(), bb.len());
-        }
-        *dst.add(ab.len() + bb.len()) = 0;
-    }
-    dst as *const c_char
+        st.cache_set_arena(dst as usize, total, ascii);
+        dst as *const c_char
+    })
 }
 
 unsafe extern "C" {
@@ -1483,6 +1577,47 @@ unsafe extern "C" {
     fn memchr(s: *const c_void, c: i32, n: usize) -> *const c_void;
     fn strchr(s: *const c_char, c: i32) -> *const c_char;
     fn strstr(haystack: *const c_char, needle: *const c_char) -> *const c_char;
+    fn malloc(size: usize) -> *mut c_void;
+    fn free(ptr: *mut c_void);
+}
+
+/// Epoch bumped before `free` whenever a heap-owned string is freed so other
+/// threads never serve stale lengths for a reused `malloc` address from their
+/// per-thread `StrState::last_info` cache.
+static OWNED_STR_EPOCH: AtomicU32 = AtomicU32::new(1);
+
+/// Allocate a heap-owned NUL-terminated copy of `s` independent of any
+/// thread-local string arena. Returns null if `s` is null.
+/// Must be freed with `cune_str_free_owned`.
+#[unsafe(no_mangle)]
+pub extern "C" fn cune_str_dup_owned(s: *const c_char) -> *const c_char {
+    if s.is_null() {
+        return ptr::null();
+    }
+    unsafe {
+        let len = strlen(s);
+        let dst = malloc(len + 1) as *mut u8;
+        if dst.is_null() {
+            std::alloc::handle_alloc_error(
+                std::alloc::Layout::from_size_align_unchecked(len + 1, 1),
+            );
+        }
+        ptr::copy_nonoverlapping(s as *const u8, dst, len + 1);
+        dst as *const c_char
+    }
+}
+
+/// Free a string previously returned by `cune_str_dup_owned`. Safe on null.
+#[unsafe(no_mangle)]
+pub extern "C" fn cune_str_free_owned(s: *const c_char) {
+    if s.is_null() {
+        return;
+    }
+    with_str_state(|st| st.invalidate_str_cache(s as usize));
+    // Advance epoch before `free` so any thread receiving the reused address
+    // observes the bumped epoch via the allocator's happens-before edge.
+    OWNED_STR_EPOCH.fetch_add(1, Ordering::Release);
+    unsafe { free(s as *mut c_void) };
 }
 
 #[inline]
@@ -1492,15 +1627,13 @@ unsafe fn cstr_eq_raw(a: *const c_char, b: *const c_char) -> bool {
     }
     let pa: *const u8 = if a.is_null() { c"".as_ptr() as *const u8 } else { a as *const u8 };
     let pb: *const u8 = if b.is_null() { c"".as_ptr() as *const u8 } else { b as *const u8 };
-    for i in 0..16usize {
-        let ca = unsafe { *pa.add(i) };
-        let cb = unsafe { *pb.add(i) };
-        if ca != cb {
-            return false;
-        }
-        if ca == 0 {
-            return true;
-        }
+    let ca = unsafe { *pa };
+    let cb = unsafe { *pb };
+    if ca != cb {
+        return false;
+    }
+    if ca == 0 {
+        return true;
     }
     unsafe { strcmp(pa as *const c_char, pb as *const c_char) == 0 }
 }
@@ -1512,15 +1645,13 @@ unsafe fn cstr_cmp_raw(a: *const c_char, b: *const c_char) -> i32 {
     }
     let pa: *const u8 = if a.is_null() { c"".as_ptr() as *const u8 } else { a as *const u8 };
     let pb: *const u8 = if b.is_null() { c"".as_ptr() as *const u8 } else { b as *const u8 };
-    for i in 0..16usize {
-        let ca = unsafe { *pa.add(i) };
-        let cb = unsafe { *pb.add(i) };
-        if ca != cb {
-            return (ca as i32) - (cb as i32);
-        }
-        if ca == 0 {
-            return 0;
-        }
+    let ca = unsafe { *pa };
+    let cb = unsafe { *pb };
+    if ca != cb {
+        return (ca as i32) - (cb as i32);
+    }
+    if ca == 0 {
+        return 0;
     }
     unsafe { strcmp(pa as *const c_char, pb as *const c_char) }
 }
@@ -1559,6 +1690,9 @@ pub extern "C" fn cune_str_byte_len(s: *const c_char) -> i64 {
     with_str_state(|st| {
         if let Some((clen, _)) = st.cache_get(addr) {
             return clen as i64;
+        }
+        if st.grow_ptr.get() == addr {
+            return st.grow_len.get() as i64;
         }
         if let Some(len) = st.raw_len_get(addr) {
             return len as i64;
@@ -1866,15 +2000,17 @@ pub extern "C" fn cune_str_byte_at(s: *const c_char, idx: i64) -> i64 {
         return -1;
     }
     unsafe {
-        if let Some((clen, _)) = with_str_state(|st| st.cache_get(s as usize)) {
-            let n = clen as i64;
-            let real = if idx < 0 { n + idx } else { idx };
-            if real < 0 || real >= n {
-                return -1;
+        let addr = s as usize;
+        let cached_len = with_str_state(|st| {
+            if let Some((clen, _)) = st.cache_get(addr) {
+                Some(clen)
+            } else if st.grow_ptr.get() == addr {
+                Some(st.grow_len.get())
+            } else {
+                st.raw_len_get(addr)
             }
-            return *(s as *const u8).add(real as usize) as i64;
-        }
-        if let Some(clen) = with_str_state(|st| st.raw_len_get(s as usize)) {
+        });
+        if let Some(clen) = cached_len {
             let n = clen as i64;
             let real = if idx < 0 { n + idx } else { idx };
             if real < 0 || real >= n {
@@ -1914,6 +2050,8 @@ pub extern "C" fn cune_str_u64_at(s: *const c_char, off: i64) -> i64 {
     let len: i64 = with_str_state(|st| {
         if let Some((clen, _)) = st.cache_get(addr) {
             clen as i64
+        } else if st.grow_ptr.get() == addr {
+            st.grow_len.get() as i64
         } else if let Some(len) = st.raw_len_get(addr) {
             len as i64
         } else {
@@ -1992,7 +2130,13 @@ pub extern "C" fn cune_str_slice(s: *const c_char, mut start: i64, mut end: i64)
             with_str_state(|st| st.cache_set(out as usize, (n as usize) - s_idx, true));
             return out;
         }
-        return track_cstr_bytes(&bytes[s_idx..e_idx]);
+        let len = e_idx - s_idx;
+        let slice = &bytes[s_idx..e_idx];
+        return with_str_arena(|st, arena| {
+            let out = arena.alloc_bytes_no_nul(slice);
+            st.cache_set_arena(out as usize, len, true);
+            out
+        });
     }
     let n = rs.chars().count() as i64;
     if start < 0 {
@@ -2008,7 +2152,11 @@ pub extern "C" fn cune_str_slice(s: *const c_char, mut start: i64, mut end: i64)
     }
     let b_start = rs.char_indices().nth(s_idx).map(|(i, _)| i).unwrap_or(rs.len());
     let b_end = rs.char_indices().nth(e_idx).map(|(i, _)| i).unwrap_or(rs.len());
-    track_cstr_bytes(&rs.as_bytes()[b_start..b_end])
+    let slice = &rs.as_bytes()[b_start..b_end];
+    let out = track_cstr_bytes(slice);
+    let slice_ascii = slice.is_ascii();
+    with_str_state(|st| st.cache_set(out as usize, slice.len(), slice_ascii));
+    out
 }
 
 #[unsafe(no_mangle)]
@@ -2134,18 +2282,72 @@ pub extern "C" fn cune_str_bytes(s: *const c_char) -> *mut CuneArr {
     let n = bytes.len();
     let arr = cune_arr_new_cap(8, n);
     unsafe {
-        let buf = &mut *(*arr).buf;
+        let a = &mut *arr;
         if n > 0 {
-            let dst = buf.data.as_mut_ptr() as *mut i64;
+            let dst = a.data as *mut i64;
             for (i, &b) in bytes.iter().enumerate() {
                 *dst.add(i) = b as i64;
             }
-            buf.data.set_len(n * 8);
-            buf.len = n;
-            buf.refresh_raw();
+            a.len = n;
         }
     }
     arr
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cune_str_to_bytes(s: *const c_char) -> *mut CuneArr {
+    let (rs, _) = unsafe { cstr_to_str_cached(s) };
+    let bytes = rs.as_bytes();
+    let n = bytes.len();
+    let arr = cune_arr_new_cap(1, n);
+    if n > 0 {
+        unsafe {
+            let a = &mut *arr;
+            ptr::copy_nonoverlapping(bytes.as_ptr(), a.data, n);
+            a.len = n;
+        }
+    }
+    arr
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cune_bytes_to_str_raw(
+    a: *mut CuneArr,
+    ok: *mut bool,
+    err_out: *mut *const c_char,
+) -> *const c_char {
+    let slice = if a.is_null() {
+        &[]
+    } else {
+        unsafe {
+            let arr = &*a;
+            if arr.len == 0 || arr.data.is_null() {
+                &[]
+            } else {
+                std::slice::from_raw_parts(arr.data, arr.len)
+            }
+        }
+    };
+    if slice.contains(&0) {
+        unsafe {
+            *ok = false;
+            *err_out = track_string("invalid UTF-8: embedded NUL byte".to_string());
+        }
+        return ptr::null();
+    }
+    match std::str::from_utf8(slice) {
+        Ok(s) => {
+            unsafe { *ok = true };
+            track_string(s.to_owned())
+        }
+        Err(e) => {
+            unsafe {
+                *ok = false;
+                *err_out = track_string(format!("invalid UTF-8: {e}"));
+            }
+            ptr::null()
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -2156,14 +2358,14 @@ pub extern "C" fn cune_str_chars(s: *const c_char) -> *mut CuneArr {
         let n = bytes.len();
         let arr = cune_arr_new_cap(std::mem::size_of::<*const c_char>(), n);
         unsafe {
-            let buf = &mut *(*arr).buf;
-            let dst = buf.data.as_mut_ptr() as *mut *const c_char;
-            for (i, &b) in bytes.iter().enumerate() {
-                *dst.add(i) = ascii_char_ptr(b);
+            let a = &mut *arr;
+            if n > 0 {
+                let dst = a.data as *mut *const c_char;
+                for (i, &b) in bytes.iter().enumerate() {
+                    *dst.add(i) = ascii_char_ptr(b);
+                }
+                a.len = n;
             }
-            buf.data.set_len(n * std::mem::size_of::<*const c_char>());
-            buf.len = n;
-            buf.refresh_raw();
         }
         return arr;
     }
@@ -2191,7 +2393,7 @@ pub extern "C" fn cune_str_lines(s: *const c_char) -> *mut CuneArr {
     };
     let est = (bytes.len() / 48).clamp(8, 262_144);
     let arr = cune_arr_new_cap(std::mem::size_of::<*const c_char>(), est);
-    let buf = unsafe { &mut *(*arr).buf };
+    let a = unsafe { &mut *arr };
     with_arena(|arena| {
         let n = bytes.len();
         let base = arena.alloc_region(n + 1);
@@ -2202,12 +2404,8 @@ pub extern "C" fn cune_str_lines(s: *const c_char) -> *mut CuneArr {
             *base.add(n) = 0;
         }
         let end = unsafe { base.add(n) };
-        let ptr_sz = std::mem::size_of::<usize>();
-        let mut cap = est;
-        if buf.data.capacity() < cap * ptr_sz {
-            buf.data.reserve(cap * ptr_sz);
-        }
-        let mut out_ptr = buf.data.as_mut_ptr() as *mut usize;
+        let mut cap = a.cap;
+        let mut out_ptr = a.data as *mut usize;
         let mut p = base;
         let mut count = 0usize;
         while p < end {
@@ -2218,11 +2416,10 @@ pub extern "C" fn cune_str_lines(s: *const c_char) -> *mut CuneArr {
             }
             unsafe { *line_end = 0 };
             if count == cap {
-                unsafe { buf.data.set_len(count * ptr_sz) };
-                let grow = cap;
-                buf.data.reserve(grow * ptr_sz);
-                cap += grow;
-                out_ptr = buf.data.as_mut_ptr() as *mut usize;
+                a.len = count;
+                unsafe { a.set_cap_elems(cap.saturating_mul(2).max(8)) };
+                cap = a.cap;
+                out_ptr = a.data as *mut usize;
             }
             unsafe { *out_ptr.add(count) = p as usize };
             count += 1;
@@ -2234,10 +2431,8 @@ pub extern "C" fn cune_str_lines(s: *const c_char) -> *mut CuneArr {
                 break;
             }
         }
-        unsafe { buf.data.set_len(count * ptr_sz) };
-        buf.len = count;
+        a.len = count;
     });
-    buf.refresh_raw();
     arr
 }
 
@@ -2260,14 +2455,12 @@ pub extern "C" fn cune_str_lines_inplace(s: *const c_char) -> *mut CuneArr {
     let bytes = unsafe { CStr::from_ptr(s).to_bytes() };
     let n = bytes.len();
     let ptr_sz = std::mem::size_of::<*const c_char>();
-    let mut cap = (n / 48).clamp(8, 262_144);
-    let arr = cune_arr_new_cap(ptr_sz, cap);
-    let buf = unsafe { &mut *(*arr).buf };
+    let init_cap = (n / 48).clamp(8, 262_144);
+    let arr = cune_arr_new_cap(ptr_sz, init_cap);
+    let a = unsafe { &mut *arr };
     unsafe {
-        if buf.data.capacity() < cap * ptr_sz {
-            buf.data.reserve(cap * ptr_sz);
-        }
-        let mut out = buf.data.as_mut_ptr() as *mut usize;
+        let mut cap = a.cap;
+        let mut out = a.data as *mut usize;
         let base = s as *mut u8;
         let end = base.add(n);
         let mut p = base;
@@ -2281,11 +2474,10 @@ pub extern "C" fn cune_str_lines_inplace(s: *const c_char) -> *mut CuneArr {
             }
             *line_end = 0;
             if count == cap {
-                buf.data.set_len(count * ptr_sz);
-                let grow = cap;
-                buf.data.reserve(grow * ptr_sz);
-                cap += grow;
-                out = buf.data.as_mut_ptr() as *mut usize;
+                a.len = count;
+                a.set_cap_elems(cap.saturating_mul(2).max(8));
+                cap = a.cap;
+                out = a.data as *mut usize;
             }
             *out.add(count) = p as usize;
             count += 1;
@@ -2297,10 +2489,8 @@ pub extern "C" fn cune_str_lines_inplace(s: *const c_char) -> *mut CuneArr {
                 break;
             }
         }
-        buf.data.set_len(count * std::mem::size_of::<*const c_char>());
-        buf.len = count;
+        a.len = count;
     }
-    buf.refresh_raw();
     arr
 }
 
@@ -2355,14 +2545,13 @@ pub extern "C" fn cune_str_lines_next(cur_io: *mut *mut u8, end: *mut u8) -> *co
 }
 
 #[inline]
-unsafe fn split_single_byte_into_buf(base: *mut u8, len: usize, sep_b: u8, buf: &mut ArrBuf) {
-    let ptr_sz = std::mem::size_of::<*const c_char>();
+unsafe fn split_single_byte_into_buf(base: *mut u8, len: usize, sep_b: u8, arr: &mut CuneArr) {
     let end = unsafe { base.add(len) };
     let mut p = base;
     let mut spill: Vec<usize> = Vec::new();
     let mut count = 0usize;
-    let cap = buf.data.capacity() / ptr_sz;
-    let out = buf.data.as_mut_ptr() as *mut usize;
+    let cap = arr.cap;
+    let out = arr.data as *mut usize;
     if len <= 65536 {
         let mut cur = base;
         unsafe {
@@ -2453,20 +2642,16 @@ unsafe fn split_single_byte_into_buf(base: *mut u8, len: usize, sep_b: u8, buf: 
             p = unsafe { q.add(1) };
         }
     }
-    if spill.is_empty() {
-        unsafe { buf.data.set_len(count * ptr_sz) };
-    } else {
+    if !spill.is_empty() {
         let inline_cnt = count - spill.len();
+        arr.len = inline_cnt;
         unsafe {
-            buf.data.set_len(inline_cnt * ptr_sz);
-            buf.data.reserve(spill.len() * ptr_sz);
-            let dst = buf.data.as_mut_ptr().add(inline_cnt * ptr_sz) as *mut usize;
+            arr.set_cap_elems(count);
+            let dst = (arr.data as *mut usize).add(inline_cnt);
             ptr::copy_nonoverlapping(spill.as_ptr(), dst, spill.len());
-            buf.data.set_len(count * ptr_sz);
         }
     }
-    buf.len = count;
-    buf.refresh_raw();
+    arr.len = count;
 }
 
 #[unsafe(no_mangle)]
@@ -2484,11 +2669,14 @@ pub extern "C" fn cune_str_split(s: *const c_char, sep: *const c_char) -> *mut C
         8
     };
     let arr = cune_arr_new_cap(ptr_sz, init_cap);
-    let buf = unsafe { &mut *(*arr).buf };
+    let a = unsafe { &mut *arr };
     if sep_bytes.is_empty() {
         let p = with_arena(|arena| arena.alloc_bytes_no_nul(s_bytes)) as usize;
-        buf.data.extend_from_slice(&p.to_ne_bytes());
-        buf.len = 1;
+        unsafe {
+            a.grow_for(1);
+            *(a.data as *mut usize) = p;
+        }
+        a.len = 1;
     } else if sep_bytes.len() == 1 {
         let sep_b = sep_bytes[0];
         with_arena(|arena| {
@@ -2499,7 +2687,7 @@ pub extern "C" fn cune_str_split(s: *const c_char, sep: *const c_char) -> *mut C
                     ptr::copy_nonoverlapping(s_bytes.as_ptr(), base, len);
                 }
                 *base.add(len) = 0;
-                split_single_byte_into_buf(base, len, sep_b, buf);
+                split_single_byte_into_buf(base, len, sep_b, a);
             }
         });
     } else {
@@ -2509,13 +2697,15 @@ pub extern "C" fn cune_str_split(s: *const c_char, sep: *const c_char) -> *mut C
             let mut count = 0usize;
             for part in rs.split(rsep) {
                 let p = arena.alloc_bytes_no_nul(part.as_bytes()) as usize;
-                buf.data.extend_from_slice(&p.to_ne_bytes());
+                unsafe {
+                    a.grow_for(1);
+                    *(a.data as *mut usize).add(count) = p;
+                }
                 count += 1;
+                a.len = count;
             }
-            buf.len = count;
         });
     }
-    buf.refresh_raw();
     arr
 }
 
@@ -2659,7 +2849,7 @@ pub extern "C" fn cune_parse_float_raw(s: *const c_char, ok: *mut bool) -> f64 {
     }
 }
 
-// ── 8-byte object header + per-task slab + RC/icnt incremental sweep ───────
+// ── 8 B / 16 B object headers + per-task slab + RC/icnt incremental sweep ──
 
 const FLAG_MARKED: u32 = 0x8000_0000;
 const FLAG_FREED: u32 = 0x4000_0000;
@@ -2667,7 +2857,9 @@ const FLAG_SHARED: u32 = 0x2000_0000;
 /// Object type can never participate in a reference cycle; it is freed eagerly by RC
 /// and skipped by the cycle collector (no heap slot bookkeeping).
 const FLAG_NO_GC: u32 = 0x1000_0000;
+const FLAGS_TYPE_MASK: u32 = FLAG_FREED | FLAG_SHARED | FLAG_NO_GC;
 const ICNT_MASK: u32 = 0x0FFF_FFFF;
+const TID_MASK: u32 = 0x0FFF_FFFF;
 
 type VisitFn = extern "C" fn(*mut CuneObjHeader, extern "C" fn(*mut CuneObjHeader, *mut c_void), *mut c_void);
 type DropFn = extern "C" fn(*mut CuneObjHeader);
@@ -2685,46 +2877,89 @@ pub struct CuneTypeDesc {
 unsafe impl Sync for CuneTypeDesc {}
 
 #[repr(C)]
-pub struct CuneObjHeader {
-    pub rc: u32,
-    pub icnt_flags: u32,
-    pub slot: u64,
-    pub desc: *const CuneTypeDesc,
+pub struct CuneNoGcHeader {
+    pub rc: u32,        // @0 (AtomicU32 when FLAG_SHARED)
+    pub flags_tid: u32, // @4 (bits 31..28: MARKED/FREED/SHARED/NO_GC; bits 27..0: type_id)
 }
 
-const MAX_TYPES: usize = 1024;
+#[repr(C)]
+pub struct CuneObjHeader {
+    pub rc: u32,         // @0
+    pub icnt_flags: u32, // @4 (bits 31..28: flags; bits 27..0: icnt)
+    pub slot: u32,       // @8 (index in Heap.slots)
+    pub type_id: u32,    // @12 (index in TYPE_REGISTRY)
+}
+
+const _: () = assert!(std::mem::size_of::<CuneNoGcHeader>() == 8);
+const _: () = assert!(std::mem::size_of::<CuneObjHeader>() == 16);
+
+const MAX_TYPES: usize = 65536;
 static TYPE_REGISTRY: [AtomicUsize; MAX_TYPES] = {
     const ZERO: AtomicUsize = AtomicUsize::new(0);
     [ZERO; MAX_TYPES]
 };
-static TYPE_LOCK: Mutex<()> = Mutex::new(());
-static TYPE_COUNT: AtomicU32 = AtomicU32::new(0);
+static TYPE_LOCK: Mutex<Option<FastUsizeMap<u32>>> = Mutex::new(None);
+/// Slot 0 is reserved for null/missing descriptors.
+static TYPE_COUNT: AtomicU32 = AtomicU32::new(1);
 
+const TYPE_CACHE_SLOTS: usize = 64;
+thread_local! {
+    static TYPE_ID_CACHE: [std::cell::Cell<(usize, u32)>; TYPE_CACHE_SLOTS] =
+        const { [const { std::cell::Cell::new((0, 0)) }; TYPE_CACHE_SLOTS] };
+}
+
+#[inline(always)]
+fn desc_from_tid(tid: u32) -> *const CuneTypeDesc {
+    let idx = tid as usize;
+    if idx == 0 || idx >= MAX_TYPES {
+        return ptr::null();
+    }
+    TYPE_REGISTRY[idx].load(Ordering::Acquire) as *const CuneTypeDesc
+}
+
+#[inline]
 fn register_type(desc: *const CuneTypeDesc) -> u32 {
-    // Lock-free fast path: types are registered once and never removed.
-    let count = TYPE_COUNT.load(Ordering::Acquire) as usize;
-    for i in 0..count.min(MAX_TYPES) {
-        if TYPE_REGISTRY[i].load(Ordering::Relaxed) == desc as usize {
-            return i as u32;
+    if desc.is_null() {
+        return 0;
+    }
+    let key = desc as usize;
+    let cache_idx = (key >> 5) & (TYPE_CACHE_SLOTS - 1);
+    if let Ok(Some(tid)) = TYPE_ID_CACHE.try_with(|tbl| {
+        let entry = tbl[cache_idx].get();
+        if entry.0 == key { Some(entry.1) } else { None }
+    }) {
+        return tid;
+    }
+    register_type_slow(desc, cache_idx)
+}
+
+#[cold]
+fn register_type_slow(desc: *const CuneTypeDesc, cache_idx: usize) -> u32 {
+    let key = desc as usize;
+    let tid = {
+        let mut guard = TYPE_LOCK.lock().unwrap();
+        let map = guard.get_or_insert_with(FastUsizeMap::default);
+        if let Some(&existing) = map.get(&key) {
+            existing
+        } else {
+            let slot = TYPE_COUNT.load(Ordering::Relaxed);
+            if (slot as usize) >= MAX_TYPES {
+                cune_panic(c"type registry overflow (exceeded MAX_TYPES)".as_ptr());
+            }
+            TYPE_REGISTRY[slot as usize].store(key, Ordering::Release);
+            TYPE_COUNT.store(slot + 1, Ordering::Release);
+            map.insert(key, slot);
+            slot
         }
-    }
-    let _guard = TYPE_LOCK.lock().unwrap();
-    let count = TYPE_COUNT.load(Ordering::Acquire) as usize;
-    for i in 0..count.min(MAX_TYPES) {
-        if TYPE_REGISTRY[i].load(Ordering::Relaxed) == desc as usize {
-            return i as u32;
-        }
-    }
-    let slot = TYPE_COUNT.fetch_add(1, Ordering::AcqRel);
-    if (slot as usize) >= MAX_TYPES {
-        cune_panic(c"type registry overflow (exceeded MAX_TYPES)".as_ptr());
-    }
-    TYPE_REGISTRY[slot as usize].store(desc as usize, Ordering::Release);
-    slot
+    };
+    let _ = TYPE_ID_CACHE.try_with(|tbl| {
+        tbl[cache_idx].set((key, tid));
+    });
+    tid
 }
 
 const SLAB_PAGE_SIZE: usize = 65536;
-const SLAB_CLASSES: usize = 16;
+const SLAB_CLASSES: usize = 32;
 
 #[repr(align(16))]
 struct SlabAlloc {
@@ -2753,8 +2988,8 @@ impl SlabAlloc {
 
     #[inline(always)]
     fn bucket(size: usize) -> Option<usize> {
-        let aligned = (size.max(1) + 15) & !15;
-        let b = (aligned / 16) - 1;
+        let aligned = (size.max(8) + 7) & !7;
+        let b = (aligned / 8) - 1;
         if b < SLAB_CLASSES { Some(b) } else { None }
     }
 
@@ -2762,7 +2997,7 @@ impl SlabAlloc {
     fn alloc(&mut self, size: usize) -> *mut u8 {
         let p = self.alloc_unzeroed(size);
         if !p.is_null() {
-            let aligned = (size.max(1) + 15) & !15;
+            let aligned = (size.max(8) + 7) & !7;
             unsafe { ptr::write_bytes(p, 0, aligned) };
         }
         p
@@ -2771,11 +3006,11 @@ impl SlabAlloc {
     /// Allocate without clearing; the caller must initialize every field.
     #[inline(always)]
     fn alloc_unzeroed(&mut self, size: usize) -> *mut u8 {
-        let aligned = (size.max(1) + 15) & !15;
+        let aligned = (size.max(8) + 7) & !7;
         if let Some(b) = Self::bucket(aligned) {
             let p = unsafe { *self.freelists.get_unchecked(b) };
             if !p.is_null() {
-                unsafe { *self.freelists.get_unchecked_mut(b) = *(p.add(8) as *mut *mut u8) };
+                unsafe { *self.freelists.get_unchecked_mut(b) = *(p as *mut *mut u8) };
                 return p;
             }
             if self.used + aligned > SLAB_PAGE_SIZE {
@@ -2800,11 +3035,11 @@ impl SlabAlloc {
         if ptr.is_null() {
             return;
         }
-        let aligned = (size.max(1) + 15) & !15;
+        let aligned = (size.max(8) + 7) & !7;
         if let Some(b) = Self::bucket(aligned) {
             unsafe {
                 let fl = self.freelists.get_unchecked_mut(b);
-                *(ptr.add(8) as *mut *mut u8) = *fl;
+                *(ptr as *mut *mut u8) = *fl;
                 *fl = ptr;
             }
         } else {
@@ -2915,7 +3150,7 @@ impl Heap {
     fn desc_of(&self, obj: *mut CuneObjHeader) -> Option<*const CuneTypeDesc> {
         let idx = unsafe { (*obj).slot as usize };
         if idx < self.slots.len() && self.slots[idx] == obj {
-            Some(unsafe { (*obj).desc })
+            Some(desc_from_tid(unsafe { (*obj).type_id }))
         } else {
             None
         }
@@ -2924,8 +3159,11 @@ impl Heap {
     #[inline]
     fn insert_slot(&mut self, obj: *mut CuneObjHeader) {
         let idx = self.slots.len();
+        if idx > u32::MAX as usize {
+            cune_panic(c"heap slot index overflow".as_ptr());
+        }
         self.slots.push(obj);
-        unsafe { (*obj).slot = idx as u64 };
+        unsafe { (*obj).slot = idx as u32 };
         self.live_count += 1;
     }
 
@@ -2940,7 +3178,7 @@ impl Heap {
         self.slots.swap_remove(idx);
         if idx != last_idx {
             let moved = self.slots[idx];
-            unsafe { (*moved).slot = idx as u64 };
+            unsafe { (*moved).slot = idx as u32 };
         }
         self.live_count = self.live_count.saturating_sub(1);
         true
@@ -3004,10 +3242,11 @@ pub extern "C" fn cune_alloc_obj_nogc_unzeroed(
     size: usize,
     desc: *const CuneTypeDesc,
 ) -> *mut c_void {
+    let tid = register_type(desc);
     let raw = if SINGLE_THREADED.load(Ordering::Relaxed) && !HEAP_SWEEPING.load(Ordering::Relaxed) {
         unsafe {
             let heap = single_heap_mut();
-            let p = heap.slab.alloc_unzeroed(size.max(8)) as *mut CuneObjHeader;
+            let p = heap.slab.alloc_unzeroed(size.max(8)) as *mut CuneNoGcHeader;
             heap.live_nogc += 1;
             p
         }
@@ -3017,23 +3256,27 @@ pub extern "C" fn cune_alloc_obj_nogc_unzeroed(
             if heap.phase != SweepPhase::Idle {
                 heap_step_inner(&mut heap, 256);
             }
-            let p = heap.slab.alloc_unzeroed(size.max(8)) as *mut CuneObjHeader;
+            let p = heap.slab.alloc_unzeroed(size.max(8)) as *mut CuneNoGcHeader;
             heap.live_nogc += 1;
             p
         })
     };
     unsafe {
         (*raw).rc = 1;
-        (*raw).icnt_flags = FLAG_NO_GC;
-        (*raw).slot = 0;
-        (*raw).desc = desc;
+        (*raw).flags_tid = FLAG_NO_GC | (tid & TID_MASK);
     }
     raw.cast()
 }
 
 #[inline]
 fn icnt(h: *const CuneObjHeader) -> u32 {
-    unsafe { (*h).icnt_flags & ICNT_MASK }
+    unsafe {
+        if ((*h).icnt_flags & (FLAG_NO_GC | FLAG_SHARED)) != 0 {
+            0
+        } else {
+            (*h).icnt_flags & ICNT_MASK
+        }
+    }
 }
 
 #[inline]
@@ -3113,37 +3356,33 @@ pub extern "C" fn cune_alloc_obj(size: usize, desc: *const CuneTypeDesc) -> *mut
     };
     if is_send {
         let tid = register_type(desc);
-        let aligned = (size.max(8) + 15) & !15;
+        let aligned = (size.max(8) + 7) & !7;
         // The custom shared slab reuses addresses under a Rust Mutex, whose
         // futex synchronization is invisible to TSan when the runtime is not
         // built with -Zsanitizer=thread. Under TSan, use the system allocator
         // so TSan's malloc/free interceptors model address reuse.
         if tsan_hooks().0.is_some() {
             let layout = std::alloc::Layout::from_size_align(aligned, 16).unwrap();
-            let raw = unsafe { std::alloc::alloc_zeroed(layout) } as *mut CuneObjHeader;
+            let raw = unsafe { std::alloc::alloc_zeroed(layout) } as *mut CuneNoGcHeader;
             if raw.is_null() {
                 std::alloc::handle_alloc_error(layout);
             }
             unsafe {
                 (*raw).rc = 1;
-                (*raw).icnt_flags = FLAG_SHARED | (tid & ICNT_MASK);
-                (*raw).slot = 0;
-                (*raw).desc = desc;
+                (*raw).flags_tid = FLAG_SHARED | (tid & TID_MASK);
             }
             return raw.cast();
         }
         let raw = {
             let mut g = SHARED_SLAB.lock().unwrap();
             let slab = g.get_or_insert_with(SlabAlloc::new);
-            slab.alloc_unzeroed(size.max(8)) as *mut CuneObjHeader
+            slab.alloc_unzeroed(size.max(8)) as *mut CuneNoGcHeader
         };
         tsan_acquire(raw.cast());
         unsafe {
             ptr::write_bytes(raw as *mut u8, 0, aligned);
             (*raw).rc = 1;
-            (*raw).icnt_flags = FLAG_SHARED | (tid & ICNT_MASK);
-            (*raw).slot = 0;
-            (*raw).desc = desc;
+            (*raw).flags_tid = FLAG_SHARED | (tid & TID_MASK);
         }
         return raw.cast();
     }
@@ -3153,43 +3392,47 @@ pub extern "C" fn cune_alloc_obj(size: usize, desc: *const CuneTypeDesc) -> *mut
         } else {
             unsafe { (*desc).needs_gc }
         };
+        let tid = register_type(desc);
         let alloc_in = |heap: &mut Heap| {
             if needs_gc {
                 if heap.phase != SweepPhase::Idle {
                     heap_step_inner(heap, 256);
-                } else if heap.allocs_since_sweep >= heap.live_count / 2 + 16384 {
+                } else if heap.allocs_since_sweep >= heap.live_count / 2 + 1536 {
                     heap_start_sweep_inner(heap);
                     heap_step_inner(heap, 256);
                 }
             } else if heap.phase != SweepPhase::Idle {
                 heap_step_inner(heap, 256);
             }
-            let raw = heap.slab.alloc(size.max(8)) as *mut CuneObjHeader;
-            unsafe {
-                (*raw).rc = 1;
-                (*raw).desc = desc;
-                if needs_gc {
+            let raw_ptr = if needs_gc {
+                let raw = heap.slab.alloc(size.max(std::mem::size_of::<CuneObjHeader>())) as *mut CuneObjHeader;
+                unsafe {
+                    (*raw).rc = 1;
                     (*raw).icnt_flags = if heap.phase != SweepPhase::Idle {
                         FLAG_MARKED
                     } else {
                         0
                     };
-                } else {
-                    (*raw).icnt_flags = FLAG_NO_GC;
+                    (*raw).type_id = tid;
                 }
-            }
-            if needs_gc {
                 heap.insert_slot(raw);
                 heap.allocs_since_sweep += 1;
+                raw.cast::<c_void>()
             } else {
+                let raw = heap.slab.alloc(size.max(std::mem::size_of::<CuneNoGcHeader>())) as *mut CuneNoGcHeader;
+                unsafe {
+                    (*raw).rc = 1;
+                    (*raw).flags_tid = FLAG_NO_GC | (tid & TID_MASK);
+                }
                 heap.live_nogc += 1;
-            }
+                raw.cast::<c_void>()
+            };
             let pending = if heap.pending_drops.is_empty() {
                 Vec::new()
             } else {
                 std::mem::take(&mut heap.pending_drops)
             };
-            (raw, pending)
+            (raw_ptr, pending)
         };
         let (raw, pending) = if SINGLE_THREADED.load(Ordering::Relaxed)
             && !HEAP_SWEEPING.load(Ordering::Relaxed)
@@ -3201,25 +3444,23 @@ pub extern "C" fn cune_alloc_obj(size: usize, desc: *const CuneTypeDesc) -> *mut
         if !pending.is_empty() {
             run_pending_drops_batch(pending);
         }
-        raw.cast()
+        raw
 }
 
 fn shared_free(h: *mut CuneObjHeader) {
-    let tid = unsafe { (*h).icnt_flags & ICNT_MASK } as usize;
-    let mut size = std::mem::size_of::<CuneObjHeader>();
-    if tid < MAX_TYPES {
-        let desc = TYPE_REGISTRY[tid].load(Ordering::Acquire) as *const CuneTypeDesc;
-        if !desc.is_null() {
-            unsafe {
-                size = (*desc).obj_size;
-                if let Some(drop_fn) = (*desc).drop {
-                    drop_fn(h);
-                }
+    let tid = unsafe { (*(h as *const CuneNoGcHeader)).flags_tid & TID_MASK };
+    let mut size = std::mem::size_of::<CuneNoGcHeader>();
+    let desc = desc_from_tid(tid);
+    if !desc.is_null() {
+        unsafe {
+            size = (*desc).obj_size;
+            if let Some(drop_fn) = (*desc).drop {
+                drop_fn(h);
             }
         }
     }
     if tsan_hooks().0.is_some() {
-        let aligned = (size.max(8) + 15) & !15;
+        let aligned = (size.max(8) + 7) & !7;
         let layout = std::alloc::Layout::from_size_align(aligned, 16).unwrap();
         unsafe { std::alloc::dealloc(h.cast(), layout) };
         return;
@@ -3238,7 +3479,7 @@ pub extern "C" fn cune_retain(ptr: *mut c_void) {
     let h = ptr as *mut CuneObjHeader;
     unsafe {
         let flags = (*h).icnt_flags;
-        if flags == FLAG_NO_GC {
+        if (flags & FLAGS_TYPE_MASK) == FLAG_NO_GC {
             (*h).rc += 1;
             return;
         }
@@ -3274,7 +3515,7 @@ pub extern "C" fn cune_link_field(slot_addr: *mut c_void, new_val: *mut c_void) 
     }
     if !nv.is_null() {
         unsafe {
-            if (*nv).icnt_flags == FLAG_NO_GC {
+            if ((*nv).icnt_flags & FLAGS_TYPE_MASK) == FLAG_NO_GC {
                 (*nv).rc += 1;
             } else if ((*nv).icnt_flags & FLAG_SHARED) != 0 {
                 let rc = &(*nv).rc as *const u32 as *const AtomicU32;
@@ -3307,29 +3548,34 @@ unsafe fn release_header(ptr: *mut c_void, dec_icnt: bool) {
     let h = ptr as *mut CuneObjHeader;
     unsafe {
         let flags = (*h).icnt_flags;
-        if flags == FLAG_NO_GC {
-            let rc = (*h).rc;
+        if (flags & FLAGS_TYPE_MASK) == FLAG_NO_GC {
+            let ng = ptr as *mut CuneNoGcHeader;
+            let rc = (*ng).rc;
             if rc > 1 {
-                (*h).rc = rc - 1;
+                (*ng).rc = rc - 1;
                 return;
             }
-            (*h).rc = 0;
-            (*h).icnt_flags = FLAG_NO_GC | FLAG_FREED;
-            let desc = (*h).desc;
+            (*ng).rc = 0;
+            (*ng).flags_tid = flags | FLAG_FREED;
+            let desc = desc_from_tid(flags & TID_MASK);
             if !desc.is_null() {
                 if let Some(drop_fn) = (*desc).drop {
                     drop_fn(h);
                 }
             }
-            let sz = if desc.is_null() { 8 } else { (*desc).obj_size };
+            let sz = if desc.is_null() {
+                std::mem::size_of::<CuneNoGcHeader>()
+            } else {
+                (*desc).obj_size
+            };
             if SINGLE_THREADED.load(Ordering::Relaxed) && !HEAP_SWEEPING.load(Ordering::Relaxed) {
                 let heap = single_heap_mut();
-                heap.slab.free(h.cast(), sz);
+                heap.slab.free(ng.cast(), sz);
                 heap.live_nogc = heap.live_nogc.saturating_sub(1);
             } else {
                 with_heap_cell(|cell| {
                     let mut heap = cell.borrow_mut();
-                    heap.slab.free(h.cast(), sz);
+                    heap.slab.free(ng.cast(), sz);
                     heap.live_nogc = heap.live_nogc.saturating_sub(1);
                 });
             }
@@ -3364,7 +3610,7 @@ unsafe fn release_header(ptr: *mut c_void, dec_icnt: bool) {
         }
         if (*h).rc == 0 && icnt(h) == 0 {
             if ((*h).icnt_flags & FLAG_NO_GC) != 0 {
-                let desc = (*h).desc;
+                let desc = desc_from_tid((*h).icnt_flags & TID_MASK);
                 if !desc.is_null() {
                     if let Some(drop_fn) = (*desc).drop {
                         drop_fn(h);
@@ -3373,10 +3619,26 @@ unsafe fn release_header(ptr: *mut c_void, dec_icnt: bool) {
                 (*h).icnt_flags |= FLAG_FREED;
                 with_heap_cell(|cell| {
                     let mut heap = cell.borrow_mut();
-                    let sz = if desc.is_null() { 8 } else { (*desc).obj_size };
+                    let sz = if desc.is_null() {
+                        std::mem::size_of::<CuneNoGcHeader>()
+                    } else {
+                        (*desc).obj_size
+                    };
                     heap.slab.free(h.cast(), sz);
                     heap.live_nogc = heap.live_nogc.saturating_sub(1);
                 });
+                return;
+            }
+            if SINGLE_THREADED.load(Ordering::Relaxed) && !HEAP_SWEEPING.load(Ordering::Relaxed) {
+                let desc = desc_from_tid((*h).type_id);
+                if !desc.is_null() {
+                    if let Some(drop_fn) = (*desc).drop {
+                        drop_fn(h);
+                    }
+                }
+                (*h).icnt_flags |= FLAG_FREED;
+                let heap = single_heap_mut();
+                free_heap_slot(heap, h, desc);
                 return;
             }
             let (needs_drop, desc) = with_heap_cell(|cell| {
@@ -3384,7 +3646,7 @@ unsafe fn release_header(ptr: *mut c_void, dec_icnt: bool) {
                 if heap.phase != SweepPhase::Idle {
                     return (false, ptr::null());
                 }
-                let desc = (*h).desc;
+                let desc = desc_from_tid((*h).type_id);
                 let has_drop = !desc.is_null() && (*desc).drop.is_some();
                 if has_drop {
                     (true, desc)
@@ -3426,20 +3688,17 @@ fn heap_start_sweep_inner(heap: &mut Heap) {
     }
     heap.phase = SweepPhase::Mark;
     HEAP_SWEEPING.store(true, Ordering::Relaxed);
+    CUNE_GC_FAST_OK.store(0, Ordering::Relaxed);
     heap.sweep_cursor = 0;
     heap.mark_stack.clear();
     for &obj in &heap.slots {
         unsafe { (*obj).icnt_flags &= !FLAG_MARKED };
     }
-    let roots: Vec<*mut CuneObjHeader> = heap
-        .slots
-        .iter()
-        .filter_map(|&obj| unsafe {
-            if (*obj).rc > icnt(obj) { Some(obj) } else { None }
-        })
-        .collect();
-    for r in roots {
-        mark_push(heap, r);
+    for i in 0..heap.slots.len() {
+        let obj = heap.slots[i];
+        if unsafe { (*obj).rc > icnt(obj) } {
+            mark_push(heap, obj);
+        }
     }
     // Any object-holding collection with handles outside heap fields (local vars,
     // iteration snapshots, etc.) is a root whose elements must stay live.
@@ -3448,11 +3707,12 @@ fn heap_start_sweep_inner(heap: &mut Heap) {
     for (&key, cref) in &heap.obj_cols {
         match cref {
             ObjColRef::Arr(addr) => unsafe {
-                let buf = &*(*addr as *const ArrBuf);
-                if buf.is_obj && buf.rc > buf.heap_owners {
-                    for i in 0..buf.len {
-                        let off = i * buf.elem_size;
-                        let p = read_obj_ptr(std::slice::from_raw_parts(buf.raw_data.add(off), buf.elem_size));
+                let arr = &*(*addr as *const CuneArr);
+                if arr.is_obj() && arr.rc > arr.heap_owners {
+                    let es = arr.elem_size();
+                    for i in 0..arr.len {
+                        let off = i * es;
+                        let p = read_obj_ptr(std::slice::from_raw_parts(arr.data.add(off), es));
                         if !p.is_null() {
                             col_roots.push(p);
                         }
@@ -3514,6 +3774,25 @@ fn heap_start_sweep_inner(heap: &mut Heap) {
     }
 }
 
+extern "C" fn visit_mark_cb(child: *mut CuneObjHeader, ctx: *mut c_void) {
+    if child.is_null() {
+        return;
+    }
+    unsafe {
+        if ((*child).icnt_flags & (FLAG_SHARED | FLAG_NO_GC)) != 0 {
+            return;
+        }
+        if ((*child).icnt_flags & FLAG_FREED) != 0 {
+            (*child).icnt_flags &= !FLAG_FREED;
+        } else if ((*child).icnt_flags & FLAG_MARKED) != 0 {
+            return;
+        }
+        (*child).icnt_flags |= FLAG_MARKED;
+        let stack = &mut *(ctx as *mut Vec<*mut CuneObjHeader>);
+        stack.push(child);
+    }
+}
+
 fn heap_step_inner(heap: &mut Heap, budget: usize) -> bool {
     if heap.phase == SweepPhase::Idle {
         return true;
@@ -3528,16 +3807,8 @@ fn heap_step_inner(heap: &mut Heap, budget: usize) -> bool {
         if let Some(desc) = heap.desc_of(h) {
             if !desc.is_null() {
                 if let Some(visit) = unsafe { (*desc).visit } {
-                    // Release borrow around callback by collecting via local stack pointer:
-                    let mut tmp = Vec::<*mut CuneObjHeader>::new();
-                    extern "C" fn collect_cb(child: *mut CuneObjHeader, ctx: *mut c_void) {
-                        let v = unsafe { &mut *(ctx as *mut Vec<*mut CuneObjHeader>) };
-                        v.push(child);
-                    }
-                    visit(h, collect_cb, (&mut tmp as *mut Vec<*mut CuneObjHeader>).cast());
-                    for child in tmp {
-                        mark_push(heap, child);
-                    }
+                    let stack_ptr: *mut c_void = (&mut heap.mark_stack as *mut Vec<*mut CuneObjHeader>).cast();
+                    visit(h, visit_mark_cb, stack_ptr);
                 }
             }
         }
@@ -3552,44 +3823,39 @@ fn heap_step_inner(heap: &mut Heap, budget: usize) -> bool {
             if let Some(rdesc) = heap.desc_of(rh) {
                 if !rdesc.is_null() {
                     if let Some(visit) = unsafe { (*rdesc).visit } {
-                        let mut tmp = Vec::<*mut CuneObjHeader>::new();
-                        extern "C" fn collect_cb(child: *mut CuneObjHeader, ctx: *mut c_void) {
-                            let v = unsafe { &mut *(ctx as *mut Vec<*mut CuneObjHeader>) };
-                            v.push(child);
-                        }
-                        visit(rh, collect_cb, (&mut tmp as *mut Vec<*mut CuneObjHeader>).cast());
-                        for child in tmp {
-                            mark_push(heap, child);
-                        }
+                        let stack_ptr: *mut c_void = (&mut heap.mark_stack as *mut Vec<*mut CuneObjHeader>).cast();
+                        visit(rh, visit_mark_cb, stack_ptr);
                     }
                 }
             }
             work += 1;
         }
         if heap.sweep_cursor >= heap.slots.len() {
-            let mut keep = Vec::with_capacity(heap.slots.len());
-            let old = std::mem::take(&mut heap.slots);
-            for obj in old {
+            let mut w = 0usize;
+            for i in 0..heap.slots.len() {
+                let obj = heap.slots[i];
                 unsafe {
                     if ((*obj).icnt_flags & FLAG_FREED) != 0 {
                         // Unreachable objects must run their generated drop hook while their
                         // memory is still valid: this releases owned collection buffers and
                         // decrements icnt/rc of still-live children. The actual drop runs
                         // outside the Heap borrow (see `run_pending_drops`).
-                        heap.pending_drops.push((obj, (*obj).desc));
+                        heap.pending_drops.push((obj, desc_from_tid((*obj).type_id)));
                     } else {
                         (*obj).icnt_flags &= !FLAG_MARKED;
-                        keep.push(obj);
+                        (*obj).slot = w as u32;
+                        heap.slots[w] = obj;
+                        w += 1;
                     }
                 }
             }
-            heap.slots = keep;
-            for (i, &obj) in heap.slots.iter().enumerate() {
-                unsafe { (*obj).slot = i as u64 };
-            }
+            heap.slots.truncate(w);
             heap.sweep_cursor = 0;
             heap.phase = SweepPhase::Idle;
-        HEAP_SWEEPING.store(false, Ordering::Relaxed);
+            HEAP_SWEEPING.store(false, Ordering::Relaxed);
+            if SINGLE_THREADED.load(Ordering::Relaxed) {
+                CUNE_GC_FAST_OK.store(1, Ordering::Relaxed);
+            }
             heap.allocs_since_sweep = 0;
             return true;
         }
@@ -3611,9 +3877,13 @@ fn free_heap_slot(heap: &mut Heap, h: *mut CuneObjHeader, fallback_desc: *const 
         let d = if !fallback_desc.is_null() {
             fallback_desc
         } else {
-            unsafe { (*h).desc }
+            desc_from_tid(unsafe { (*h).type_id })
         };
-        let sz = if d.is_null() { 8 } else { unsafe { (*d).obj_size } };
+        let sz = if d.is_null() {
+            std::mem::size_of::<CuneObjHeader>()
+        } else {
+            unsafe { (*d).obj_size }
+        };
         heap.slab.free(h.cast(), sz);
     }
 }
@@ -3629,7 +3899,10 @@ fn run_pending_drops_batch(mut batch: Vec<(*mut CuneObjHeader, *const CuneTypeDe
                 break;
             }
         }
-        for (obj, desc) in batch.drain(..) {
+        // Run all drop hooks while every object in `batch` still holds intact
+        // header/FLAG_FREED state (avoids freelist writes clobbering `slot`),
+        // then return all slabs under a single Heap borrow.
+        for &(obj, desc) in &batch {
             if !desc.is_null() {
                 unsafe {
                     if let Some(drop_fn) = (*desc).drop {
@@ -3637,13 +3910,20 @@ fn run_pending_drops_batch(mut batch: Vec<(*mut CuneObjHeader, *const CuneTypeDe
                     }
                 }
             }
-            with_heap_cell(|cell| {
-                let mut heap = cell.borrow_mut();
-                let sz = if desc.is_null() { 8 } else { unsafe { (*desc).obj_size } };
-                heap.slab.free(obj.cast(), sz);
-                heap.live_count = heap.live_count.saturating_sub(1);
-            });
         }
+        with_heap_cell(|cell| {
+            let mut heap = cell.borrow_mut();
+            let n = batch.len();
+            for (obj, desc) in batch.drain(..) {
+                let sz = if desc.is_null() {
+                    std::mem::size_of::<CuneObjHeader>()
+                } else {
+                    unsafe { (*desc).obj_size }
+                };
+                heap.slab.free(obj.cast(), sz);
+            }
+            heap.live_count = heap.live_count.saturating_sub(n);
+        });
     }
 }
 
@@ -3675,15 +3955,19 @@ pub extern "C" fn cune_heap_shutdown() {
         let (mut head, _) = SMALL_ARR.with(|c| c.replace((0, 0)));
         while head != 0 {
             unsafe {
-                let arr = Box::from_raw(head as *mut CuneArr);
-                let next = if arr.buf.is_null() { 0 } else { (*arr.buf).raw_data as usize };
-                if !arr.buf.is_null() {
-                    drop(Box::from_raw(arr.buf));
-                }
+                let mut arr = Box::from_raw(head as *mut CuneArr);
+                let next = if !arr.data.is_null() && arr.cap > 0 {
+                    *(arr.data as *const usize)
+                } else {
+                    0
+                };
+                arr.dealloc_data();
+                drop(arr);
                 head = next;
             }
         }
     }
+    CUNE_GC_FAST_OK.store(0, Ordering::Relaxed);
     let remaining = with_heap_cell(|cell| {
         let mut heap = cell.borrow_mut();
         heap.phase = SweepPhase::Reclaim;
@@ -3707,7 +3991,7 @@ pub extern "C" fn cune_heap_shutdown() {
     for obj in remaining {
         if !obj.is_null() {
             unsafe {
-                let desc = (*obj).desc;
+                let desc = desc_from_tid((*obj).type_id);
                 if !desc.is_null() {
                     if let Some(drop_fn) = (*desc).drop {
                         drop_fn(obj);
@@ -3752,42 +4036,107 @@ pub extern "C" fn cune_heap_shutdown() {
 
 // ── Reference arrays (no CoW) ──────────────────────────────────────────────
 
-#[repr(C)]
-struct ArrBuf {
-    raw_data: *mut u8,
-    len: usize,
-    iter_count: u32,
-    rc: u32,
-    heap_owners: u32,
-    elem_size: usize,
-    raw_cap: usize,
-    is_obj: bool,
-    is_arr: bool,
-    data: Vec<u8>,
-}
-
-impl ArrBuf {
-    #[inline]
-    fn refresh_raw(&mut self) {
-        self.raw_data = self.data.as_mut_ptr();
-        self.raw_cap = if self.elem_size == 0 { 0 } else { self.data.capacity() / self.elem_size };
-    }
-
-    #[inline]
-    fn sync_data_len(&mut self) {
-        let need = self.len * self.elem_size;
-        if self.data.len() != need {
-            unsafe { self.data.set_len(need) };
-        }
-    }
-}
+const ARR_FLAG_OBJ: u32 = 1 << 31;
+const ARR_FLAG_ARR: u32 = 1 << 30;
+const ARR_ELEM_MASK: u32 = (1 << 30) - 1;
+const ARR_DATA_ALIGN: usize = 8;
 
 #[repr(C)]
 pub struct CuneArr {
-    buf: *mut ArrBuf,
-    elem_size: usize,
-    is_obj: bool,
-    is_arr: bool,
+    pub data: *mut u8,     // @0  (8 B)
+    pub len: usize,        // @8  (8 B)
+    pub cap: usize,        // @16 (8 B) — element capacity
+    pub rc: u32,           // @24 (4 B)
+    pub iter_count: u32,   // @28 (4 B)
+    pub heap_owners: u32,  // @32 (4 B)
+    pub flags_elem: u32,   // @36 (4 B) — bit31: is_obj, bit30: is_arr, bits 29..0: elem_size
+}
+
+const _: () = assert!(std::mem::size_of::<CuneArr>() == 40);
+
+#[inline]
+unsafe fn arr_alloc_bytes(bytes: usize) -> *mut u8 {
+    if bytes == 0 {
+        return ptr::null_mut();
+    }
+    let layout = std::alloc::Layout::from_size_align(bytes, ARR_DATA_ALIGN)
+        .expect("array capacity overflow");
+    let p = unsafe { std::alloc::alloc(layout) };
+    if p.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    p
+}
+
+#[inline]
+unsafe fn arr_dealloc_raw(data: *mut u8, cap: usize, elem_size: usize) {
+    let old_bytes = cap.saturating_mul(elem_size);
+    if old_bytes > 0 && !data.is_null() {
+        let layout = unsafe { std::alloc::Layout::from_size_align_unchecked(old_bytes, ARR_DATA_ALIGN) };
+        unsafe { std::alloc::dealloc(data, layout) };
+    }
+}
+
+impl CuneArr {
+    #[inline]
+    fn elem_size(&self) -> usize {
+        (self.flags_elem & ARR_ELEM_MASK) as usize
+    }
+
+    #[inline]
+    fn is_obj(&self) -> bool {
+        (self.flags_elem & ARR_FLAG_OBJ) != 0
+    }
+
+    #[inline]
+    fn is_arr(&self) -> bool {
+        (self.flags_elem & ARR_FLAG_ARR) != 0
+    }
+
+    #[inline]
+    unsafe fn dealloc_data(&mut self) {
+        unsafe { arr_dealloc_raw(self.data, self.cap, self.elem_size()) };
+        self.data = ptr::null_mut();
+        self.cap = 0;
+    }
+
+    #[inline]
+    unsafe fn set_cap_elems(&mut self, new_cap: usize) {
+        let es = self.elem_size();
+        if es == 0 || new_cap <= self.cap {
+            return;
+        }
+        let new_bytes = new_cap.checked_mul(es).expect("array capacity overflow");
+        let new_layout = std::alloc::Layout::from_size_align(new_bytes, ARR_DATA_ALIGN)
+            .expect("array capacity overflow");
+        let old_bytes = self.cap * es;
+        let p = if old_bytes == 0 || self.data.is_null() {
+            unsafe { std::alloc::alloc(new_layout) }
+        } else {
+            let old_layout = unsafe { std::alloc::Layout::from_size_align_unchecked(old_bytes, ARR_DATA_ALIGN) };
+            unsafe { std::alloc::realloc(self.data, old_layout, new_bytes) }
+        };
+        if p.is_null() {
+            std::alloc::handle_alloc_error(new_layout);
+        }
+        self.data = p;
+        self.cap = new_cap;
+    }
+
+    #[inline]
+    unsafe fn grow_for(&mut self, add_elems: usize) {
+        let es = self.elem_size();
+        if es == 0 {
+            return;
+        }
+        let need = self.len.checked_add(add_elems).expect("array capacity overflow");
+        if need <= self.cap {
+            return;
+        }
+        let min_elems = (64usize / es).max(1);
+        let target = self.cap.saturating_mul(2).max(need).max(min_elems);
+        unsafe { self.set_cap_elems(target) };
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -3801,94 +4150,78 @@ thread_local! {
 
 #[inline]
 pub(crate) fn cune_arr_new_cap(elem_size: usize, cap: usize) -> *mut CuneArr {
+    debug_assert!(elem_size <= ARR_ELEM_MASK as usize);
     if elem_size == 8 && cap <= 128 {
         let (head, head_count) = SMALL_ARR.with(|c| c.get());
         if head != 0 {
             let a = head as *mut CuneArr;
             unsafe {
-                let buf = &mut *(*a).buf;
-                let next = buf.raw_data as usize;
+                let arr = &mut *a;
+                let next = if !arr.data.is_null() && arr.cap > 0 {
+                    *(arr.data as *const usize)
+                } else {
+                    0
+                };
                 SMALL_ARR.with(|c| c.set((next, head_count.saturating_sub(1))));
-                buf.data.clear();
-                if buf.data.capacity() < cap * 8 {
-                    buf.data.reserve(cap * 8);
+                arr.len = 0;
+                arr.iter_count = 0;
+                arr.rc = 1;
+                arr.heap_owners = 0;
+                arr.flags_elem = 8;
+                if arr.cap < cap {
+                    arr.set_cap_elems(cap);
                 }
-                buf.refresh_raw();
-                buf.len = 0;
-                buf.iter_count = 0;
-                buf.rc = 1;
-                buf.heap_owners = 0;
-                buf.elem_size = 8;
-                buf.is_obj = false;
-                buf.is_arr = false;
-                (*a).elem_size = 8;
-                (*a).is_obj = false;
-                (*a).is_arr = false;
             }
             return a;
         }
     }
-    let mut data = if cap > 0 { Vec::with_capacity(elem_size * cap) } else { Vec::new() };
-    let raw_data = data.as_mut_ptr();
-    let buf = Box::into_raw(Box::new(ArrBuf {
-        raw_data,
-        len: 0,
-        iter_count: 0,
-        rc: 1,
-        heap_owners: 0,
-        elem_size,
-        raw_cap: if elem_size == 0 { 0 } else { data.capacity() / elem_size },
-        is_obj: false,
-        is_arr: false,
+    let bytes = cap.checked_mul(elem_size).expect("array capacity overflow");
+    let data = unsafe { arr_alloc_bytes(bytes) };
+    let actual_cap = if bytes == 0 { 0 } else { cap };
+    Box::into_raw(Box::new(CuneArr {
         data,
-    }));
-    Box::into_raw(Box::new(CuneArr { buf, elem_size, is_obj: false, is_arr: false }))
+        len: 0,
+        cap: actual_cap,
+        rc: 1,
+        iter_count: 0,
+        heap_owners: 0,
+        flags_elem: (elem_size as u32) & ARR_ELEM_MASK,
+    }))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cune_arr_new_arr() -> *mut CuneArr {
     let elem_size = std::mem::size_of::<*mut CuneArr>();
-    let mut data = Vec::new();
-    let raw_data = data.as_mut_ptr();
-    let buf = Box::into_raw(Box::new(ArrBuf {
-        raw_data,
+    Box::into_raw(Box::new(CuneArr {
+        data: ptr::null_mut(),
         len: 0,
-        iter_count: 0,
+        cap: 0,
         rc: 1,
+        iter_count: 0,
         heap_owners: 0,
-        elem_size,
-        raw_cap: data.capacity() / elem_size,
-        is_obj: false,
-        is_arr: true,
-        data,
-    }));
-    Box::into_raw(Box::new(CuneArr { buf, elem_size, is_obj: false, is_arr: true }))
+        flags_elem: ARR_FLAG_ARR | (elem_size as u32),
+    }))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cune_arr_new_obj() -> *mut CuneArr {
     let elem_size = std::mem::size_of::<*mut c_void>();
-    let mut data = Vec::new();
-    let raw_data = data.as_mut_ptr();
-    let buf = Box::into_raw(Box::new(ArrBuf {
-        raw_data,
+    let a = Box::into_raw(Box::new(CuneArr {
+        data: ptr::null_mut(),
         len: 0,
-        iter_count: 0,
+        cap: 0,
         rc: 1,
+        iter_count: 0,
         heap_owners: 0,
-        elem_size,
-        raw_cap: data.capacity() / elem_size,
-        is_obj: true,
-        is_arr: false,
-        data,
+        flags_elem: ARR_FLAG_OBJ | (elem_size as u32),
     }));
-    let key = buf as usize;
+    let key = a as usize;
     let _ = try_with_heap_cell(|cell| {
         if let Ok(mut heap) = cell.try_borrow_mut() {
             heap.obj_cols.insert(key, ObjColRef::Arr(key));
         }
     });
-    Box::into_raw(Box::new(CuneArr { buf, elem_size, is_obj: true, is_arr: false }))
+    a
 }
 
 #[unsafe(no_mangle)]
@@ -3897,10 +4230,7 @@ pub extern "C" fn cune_arr_heap_attach(a: *mut CuneArr) {
         return;
     }
     unsafe {
-        if !(*a).buf.is_null() {
-            let buf = &mut *(*a).buf;
-            buf.heap_owners = buf.heap_owners.saturating_add(1);
-        }
+        (*a).heap_owners = (*a).heap_owners.saturating_add(1);
     }
 }
 
@@ -3910,10 +4240,7 @@ pub extern "C" fn cune_arr_heap_detach(a: *mut CuneArr) {
         return;
     }
     unsafe {
-        if !(*a).buf.is_null() {
-            let buf = &mut *(*a).buf;
-            buf.heap_owners = buf.heap_owners.saturating_sub(1);
-        }
+        (*a).heap_owners = (*a).heap_owners.saturating_sub(1);
     }
 }
 
@@ -3923,17 +4250,9 @@ pub extern "C" fn cune_arr_clone(a: *mut CuneArr) -> *mut CuneArr {
         return ptr::null_mut();
     }
     unsafe {
-        let r = &*a;
-        if !r.buf.is_null() {
-            (*r.buf).rc += 1;
-        }
-        Box::into_raw(Box::new(CuneArr {
-            buf: r.buf,
-            elem_size: r.elem_size,
-            is_obj: r.is_obj,
-            is_arr: r.is_arr,
-        }))
+        (*a).rc += 1;
     }
+    a
 }
 
 #[unsafe(no_mangle)]
@@ -3942,71 +4261,70 @@ pub extern "C" fn cune_arr_free(a: *mut CuneArr) {
         return;
     }
     unsafe {
-        if !(*a).buf.is_null() {
-            let bp = (*a).buf;
-            if (*bp).rc == 1 && !(*bp).is_obj && !(*bp).is_arr && (*bp).elem_size == 8 {
-                let cap = (*bp).data.capacity();
-                if cap > 0 && cap <= 1024 {
-                    let pushed = SMALL_ARR.with(|c| {
-                        let (head, cnt) = c.get();
-                        if cnt < 16 {
-                            (*bp).data.clear();
-                            (*bp).len = 0;
-                            (*bp).iter_count = 0;
-                            (*bp).raw_data = head as *mut u8;
-                            (*bp).raw_cap = 0;
-                            c.set((a as usize, cnt + 1));
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    if pushed {
-                        return;
+        if (*a).rc == 1 && !(*a).is_obj() && !(*a).is_arr() && (*a).elem_size() == 8 {
+            let cap = (*a).cap;
+            if cap > 0 && cap <= 128 && !(*a).data.is_null() {
+                let pushed = SMALL_ARR.with(|c| {
+                    let (head, cnt) = c.get();
+                    if cnt < 16 {
+                        *((*a).data as *mut usize) = head;
+                        (*a).len = 0;
+                        (*a).iter_count = 0;
+                        c.set((a as usize, cnt + 1));
+                        true
+                    } else {
+                        false
                     }
+                });
+                if pushed {
+                    return;
                 }
             }
         }
-        let arr = Box::from_raw(a);
-        if !arr.buf.is_null() {
-            (*arr.buf).rc -= 1;
-            if (*arr.buf).rc == 0 {
-                if (*arr.buf).is_obj || (*arr.buf).is_arr {
-                    let key = arr.buf as usize;
-                    let _ = try_with_heap_cell(|cell| {
-                        if let Ok(mut heap) = cell.try_borrow_mut() {
-                            heap.obj_cols.remove(&key);
-                        }
-                    });
+        (*a).rc -= 1;
+        if (*a).rc == 0 {
+            let is_obj = (*a).is_obj();
+            let is_arr = (*a).is_arr();
+            let len = (*a).len;
+            let es = (*a).elem_size();
+            let data = (*a).data;
+            let cap = (*a).cap;
+            if is_obj || is_arr {
+                let key = a as usize;
+                let _ = try_with_heap_cell(|cell| {
+                    if let Ok(mut heap) = cell.try_borrow_mut() {
+                        heap.obj_cols.remove(&key);
+                    }
+                });
+            }
+            if is_obj {
+                for i in 0..len {
+                    let off = i * es;
+                    let mut p: *mut c_void = ptr::null_mut();
+                    ptr::copy_nonoverlapping(
+                        data.add(off),
+                        (&mut p as *mut *mut c_void).cast(),
+                        es,
+                    );
+                    // Array elements are graph edges: decrement icnt as well as
+                    // the owned reference so class cycles through arrays are
+                    // collectible.
+                    release_header(p, true);
                 }
-                let buf = Box::from_raw(arr.buf);
-                if buf.is_obj {
-                    for i in 0..buf.len {
-                        let off = i * buf.elem_size;
-                        let mut p: *mut c_void = ptr::null_mut();
-                        ptr::copy_nonoverlapping(
-                            buf.raw_data.add(off),
-                            (&mut p as *mut *mut c_void).cast(),
-                            buf.elem_size,
-                        );
-                        // Array elements are graph edges: decrement icnt as well as
-                        // the owned reference so class cycles through arrays are
-                        // collectible.
-                        release_header(p, true);
-                    }
-                } else if buf.is_arr {
-                    for i in 0..buf.len {
-                        let off = i * buf.elem_size;
-                        let mut p: *mut CuneArr = ptr::null_mut();
-                        ptr::copy_nonoverlapping(
-                            buf.raw_data.add(off),
-                            (&mut p as *mut *mut CuneArr).cast(),
-                            buf.elem_size,
-                        );
-                        cune_arr_free(p);
-                    }
+            } else if is_arr {
+                for i in 0..len {
+                    let off = i * es;
+                    let mut p: *mut CuneArr = ptr::null_mut();
+                    ptr::copy_nonoverlapping(
+                        data.add(off),
+                        (&mut p as *mut *mut CuneArr).cast(),
+                        es,
+                    );
+                    cune_arr_free(p);
                 }
             }
+            arr_dealloc_raw(data, cap, es);
+            drop(Box::from_raw(a));
         }
     }
 }
@@ -4016,9 +4334,7 @@ pub extern "C" fn cune_arr_rc(a: *mut CuneArr) -> u32 {
     if a.is_null() {
         return 0;
     }
-    unsafe {
-        if (*a).buf.is_null() { 0 } else { (*(*a).buf).rc }
-    }
+    unsafe { (*a).rc }
 }
 
 #[unsafe(no_mangle)]
@@ -4027,17 +4343,17 @@ pub extern "C" fn cune_arr_sort_pairs_int(keys: *mut CuneArr, vals: *mut CuneArr
         return;
     }
     unsafe {
-        let kb = &*(*keys).buf;
-        let vb = &*(*vals).buf;
+        let kb = &*keys;
+        let vb = &*vals;
         let n = kb.len;
-        if kb.elem_size != 8 || vb.elem_size != 8 || vb.len != n {
+        if kb.elem_size() != 8 || vb.elem_size() != 8 || vb.len != n {
             cune_panic(c"sortPairs expects two [int] arrays of equal length".as_ptr());
         }
         if n <= 1 {
             return;
         }
-        let kp = kb.raw_data as *mut i64;
-        let vp = vb.raw_data as *mut i64;
+        let kp = kb.data as *mut i64;
+        let vp = vb.data as *mut i64;
         let mut pairs: Vec<(u64, u64)> = Vec::with_capacity(n);
         for i in 0..n {
             pairs.push((*kp.add(i) as u64, *vp.add(i) as u64));
@@ -4056,12 +4372,10 @@ pub extern "C" fn cune_arr_reserve(a: *mut CuneArr, n: i64) {
         return;
     }
     unsafe {
-        let buf = &mut *(*a).buf;
-        let need = (n as usize).saturating_mul(buf.elem_size);
-        if buf.data.capacity() < need {
-            buf.sync_data_len();
-            buf.data.reserve_exact(need - buf.data.len());
-            buf.refresh_raw();
+        let arr = &mut *a;
+        let need = n as usize;
+        if arr.cap < need {
+            arr.set_cap_elems(need);
         }
     }
 }
@@ -4072,20 +4386,20 @@ pub extern "C" fn cune_arr_append_u64(a: *mut CuneArr, v: i64) {
         return;
     }
     unsafe {
-        let buf = &mut *(*a).buf;
-        if buf.elem_size != 8 {
+        let arr = &mut *a;
+        if arr.elem_size() != 8 {
             cune_panic(c"appendU64 expects an [int] array".as_ptr());
         }
-        if buf.iter_count > 0 {
+        if arr.iter_count > 0 {
             cune_panic(c"cannot mutate collection while iterating".as_ptr());
         }
-        if buf.len + 8 <= buf.raw_cap {
-            let dst = buf.raw_data as *mut i64;
+        if arr.len + 8 <= arr.cap {
+            let dst = arr.data as *mut i64;
             let u = v as u64;
             for k in 0..8 {
-                *dst.add(buf.len + k) = ((u >> (k * 8)) & 0xFF) as i64;
+                *dst.add(arr.len + k) = ((u >> (k * 8)) & 0xFF) as i64;
             }
-            buf.len += 8;
+            arr.len += 8;
             return;
         }
         let u = v as u64;
@@ -4101,12 +4415,12 @@ pub extern "C" fn cune_arr_u64_at(a: *mut CuneArr, idx: i64) -> i64 {
         return 0;
     }
     unsafe {
-        let buf = &*(*a).buf;
+        let arr = &*a;
         let off = idx as usize;
-        if buf.elem_size != 8 || idx < 0 || off + 8 > buf.len {
+        if arr.elem_size() != 8 || idx < 0 || off + 8 > arr.len {
             cune_panic(c"array index out of bounds".as_ptr());
         }
-        let d = buf.data.as_ptr() as *const i64;
+        let d = arr.data as *const i64;
         let mut v: u64 = 0;
         for k in 0..8 {
             v |= ((*d.add(off + k) as u64) & 0xFF) << (k * 8);
@@ -4120,7 +4434,7 @@ pub extern "C" fn cune_arr_len(a: *mut CuneArr) -> i64 {
     if a.is_null() {
         return 0;
     }
-    unsafe { if (*a).buf.is_null() { 0 } else { (*(*a).buf).len as i64 } }
+    unsafe { (*a).len as i64 }
 }
 
 #[unsafe(no_mangle)]
@@ -4128,7 +4442,7 @@ pub extern "C" fn cune_arr_data(a: *mut CuneArr) -> *mut u8 {
     if a.is_null() {
         return ptr::null_mut();
     }
-    unsafe { if (*a).buf.is_null() { ptr::null_mut() } else { (*(*a).buf).raw_data } }
+    unsafe { (*a).data }
 }
 
 #[unsafe(no_mangle)]
@@ -4147,10 +4461,7 @@ pub extern "C" fn cune_arr_iter_enter(a: *mut CuneArr) {
         return;
     }
     unsafe {
-        if !(*a).buf.is_null() {
-            let buf = &mut *(*a).buf;
-            buf.iter_count = buf.iter_count.saturating_add(1);
-        }
+        (*a).iter_count = (*a).iter_count.saturating_add(1);
     }
 }
 
@@ -4160,27 +4471,8 @@ pub extern "C" fn cune_arr_iter_exit(a: *mut CuneArr) {
         return;
     }
     unsafe {
-        if !(*a).buf.is_null() {
-            let buf = &mut *(*a).buf;
-            buf.iter_count = buf.iter_count.saturating_sub(1);
-        }
+        (*a).iter_count = (*a).iter_count.saturating_sub(1);
     }
-}
-
-#[inline]
-fn grow_arr_buf(buf: &mut ArrBuf, add_bytes: usize) {
-    let len = buf.data.len();
-    let cap = buf.data.capacity();
-    if cap - len >= add_bytes {
-        return;
-    }
-    let need = len + add_bytes;
-    let target = if cap >= 4096 {
-        (cap + cap / 2).max(need)
-    } else {
-        (cap * 2).max(need).max(64)
-    };
-    buf.data.reserve_exact(target - len);
 }
 
 #[unsafe(no_mangle)]
@@ -4190,19 +4482,18 @@ pub extern "C" fn cune_arr_push_raw(a: *mut CuneArr, elem: *const u8) {
     }
     unsafe {
         let arr = &mut *a;
-        let buf = &mut *arr.buf;
-        if buf.iter_count > 0 {
+        if arr.iter_count > 0 {
             cune_panic(c"cannot mutate collection while iterating".as_ptr());
         }
-        buf.sync_data_len();
-        grow_arr_buf(buf, buf.elem_size);
-        let slice = std::slice::from_raw_parts(elem, buf.elem_size);
-        buf.data.extend_from_slice(slice);
-        buf.len += 1;
-        buf.refresh_raw();
-        if buf.is_obj {
+        let es = arr.elem_size();
+        arr.grow_for(1);
+        if es > 0 {
+            ptr::copy_nonoverlapping(elem, arr.data.add(arr.len * es), es);
+        }
+        arr.len += 1;
+        if arr.is_obj() {
             let mut p: *mut CuneObjHeader = ptr::null_mut();
-            ptr::copy_nonoverlapping(elem, (&mut p as *mut *mut CuneObjHeader).cast(), buf.elem_size);
+            ptr::copy_nonoverlapping(elem, (&mut p as *mut *mut CuneObjHeader).cast(), es);
             if !p.is_null() && ((*p).icnt_flags & FLAG_SHARED) == 0 {
                 icnt_inc(p);
                 gc_write_barrier(p);
@@ -4217,20 +4508,18 @@ pub extern "C" fn cune_arr_push_i64(a: *mut CuneArr, val: i64) {
         return;
     }
     unsafe {
-        let buf = &mut *(*a).buf;
-        if buf.len < buf.raw_cap && buf.iter_count == 0 {
-            *(buf.raw_data as *mut i64).add(buf.len) = val;
-            buf.len += 1;
+        let arr = &mut *a;
+        if arr.len < arr.cap && arr.iter_count == 0 {
+            *(arr.data as *mut i64).add(arr.len) = val;
+            arr.len += 1;
             return;
         }
-        if buf.iter_count > 0 {
+        if arr.iter_count > 0 {
             cune_panic(c"cannot mutate collection while iterating".as_ptr());
         }
-        buf.sync_data_len();
-        grow_arr_buf(buf, 8);
-        buf.data.extend_from_slice(&val.to_ne_bytes());
-        buf.len += 1;
-        buf.refresh_raw();
+        arr.grow_for(1);
+        *(arr.data as *mut i64).add(arr.len) = val;
+        arr.len += 1;
     }
 }
 
@@ -4240,11 +4529,11 @@ pub extern "C" fn cune_arr_push_ptr(a: *mut CuneArr, val: usize) {
         return;
     }
     unsafe {
-        let buf = &mut *(*a).buf;
-        if buf.len < buf.raw_cap && buf.iter_count == 0 {
-            *(buf.raw_data as *mut usize).add(buf.len) = val;
-            buf.len += 1;
-            if buf.is_obj {
+        let arr = &mut *a;
+        if arr.len < arr.cap && arr.iter_count == 0 {
+            *(arr.data as *mut usize).add(arr.len) = val;
+            arr.len += 1;
+            if arr.is_obj() {
                 let p = val as *mut CuneObjHeader;
                 if !p.is_null() && ((*p).icnt_flags & FLAG_SHARED) == 0 {
                     icnt_inc(p);
@@ -4253,15 +4542,13 @@ pub extern "C" fn cune_arr_push_ptr(a: *mut CuneArr, val: usize) {
             }
             return;
         }
-        if buf.iter_count > 0 {
+        if arr.iter_count > 0 {
             cune_panic(c"cannot mutate collection while iterating".as_ptr());
         }
-        buf.sync_data_len();
-        grow_arr_buf(buf, std::mem::size_of::<usize>());
-        buf.data.extend_from_slice(&val.to_ne_bytes());
-        buf.len += 1;
-        buf.refresh_raw();
-        if buf.is_obj {
+        arr.grow_for(1);
+        *(arr.data as *mut usize).add(arr.len) = val;
+        arr.len += 1;
+        if arr.is_obj() {
             let p = val as *mut CuneObjHeader;
             if !p.is_null() && ((*p).icnt_flags & FLAG_SHARED) == 0 {
                 icnt_inc(p);
@@ -4277,20 +4564,18 @@ pub extern "C" fn cune_arr_push_f64(a: *mut CuneArr, val: f64) {
         return;
     }
     unsafe {
-        let buf = &mut *(*a).buf;
-        if buf.len < buf.raw_cap && buf.iter_count == 0 {
-            *(buf.raw_data as *mut f64).add(buf.len) = val;
-            buf.len += 1;
+        let arr = &mut *a;
+        if arr.len < arr.cap && arr.iter_count == 0 {
+            *(arr.data as *mut f64).add(arr.len) = val;
+            arr.len += 1;
             return;
         }
-        if buf.iter_count > 0 {
+        if arr.iter_count > 0 {
             cune_panic(c"cannot mutate collection while iterating".as_ptr());
         }
-        buf.sync_data_len();
-        grow_arr_buf(buf, 8);
-        buf.data.extend_from_slice(&val.to_ne_bytes());
-        buf.len += 1;
-        buf.refresh_raw();
+        arr.grow_for(1);
+        *(arr.data as *mut f64).add(arr.len) = val;
+        arr.len += 1;
     }
 }
 
@@ -4300,20 +4585,18 @@ pub extern "C" fn cune_arr_push_bool(a: *mut CuneArr, val: bool) {
         return;
     }
     unsafe {
-        let buf = &mut *(*a).buf;
-        if buf.len < buf.raw_cap && buf.iter_count == 0 {
-            *buf.raw_data.add(buf.len) = val as u8;
-            buf.len += 1;
+        let arr = &mut *a;
+        if arr.len < arr.cap && arr.iter_count == 0 {
+            *arr.data.add(arr.len) = val as u8;
+            arr.len += 1;
             return;
         }
-        if buf.iter_count > 0 {
+        if arr.iter_count > 0 {
             cune_panic(c"cannot mutate collection while iterating".as_ptr());
         }
-        buf.sync_data_len();
-        grow_arr_buf(buf, 1);
-        buf.data.push(val as u8);
-        buf.len += 1;
-        buf.refresh_raw();
+        arr.grow_for(1);
+        *arr.data.add(arr.len) = val as u8;
+        arr.len += 1;
     }
 }
 
@@ -4322,19 +4605,23 @@ pub extern "C" fn cune_arr_set_raw(a: *mut CuneArr, idx: i64, elem: *const u8) {
     let i = cune_arr_check_index(a, idx);
     unsafe {
         let arr = &mut *a;
-        let buf = &mut *arr.buf;
-        if buf.iter_count > 0 {
+        if arr.iter_count > 0 {
             cune_panic(c"cannot mutate collection while iterating".as_ptr());
         }
-        let off = i * buf.elem_size;
+        let es = arr.elem_size();
+        let is_obj = arr.is_obj();
+        let is_arr = arr.is_arr();
+        let off = i * es;
         let mut old: *mut CuneObjHeader = ptr::null_mut();
-        if buf.is_obj || buf.is_arr {
-            ptr::copy_nonoverlapping(buf.raw_data.add(off), (&mut old as *mut *mut CuneObjHeader).cast(), buf.elem_size);
+        if is_obj || is_arr {
+            ptr::copy_nonoverlapping(arr.data.add(off), (&mut old as *mut *mut CuneObjHeader).cast(), es);
         }
-        ptr::copy_nonoverlapping(elem, buf.raw_data.add(off), buf.elem_size);
-        if buf.is_obj {
+        if es > 0 {
+            ptr::copy_nonoverlapping(elem, arr.data.add(off), es);
+        }
+        if is_obj {
             let mut newp: *mut CuneObjHeader = ptr::null_mut();
-            ptr::copy_nonoverlapping(elem, (&mut newp as *mut *mut CuneObjHeader).cast(), buf.elem_size);
+            ptr::copy_nonoverlapping(elem, (&mut newp as *mut *mut CuneObjHeader).cast(), es);
             if old == newp {
                 release_header(newp.cast(), false);
             } else {
@@ -4346,9 +4633,9 @@ pub extern "C" fn cune_arr_set_raw(a: *mut CuneArr, idx: i64, elem: *const u8) {
                     gc_write_barrier(newp);
                 }
             }
-        } else if buf.is_arr {
+        } else if is_arr {
             let mut newp: *mut CuneObjHeader = ptr::null_mut();
-            ptr::copy_nonoverlapping(elem, (&mut newp as *mut *mut CuneObjHeader).cast(), buf.elem_size);
+            ptr::copy_nonoverlapping(elem, (&mut newp as *mut *mut CuneObjHeader).cast(), es);
             if old != newp && !old.is_null() {
                 cune_arr_free(old.cast());
             }
@@ -4363,14 +4650,14 @@ pub extern "C" fn cune_arr_visit(a: *mut CuneArr, cb: extern "C" fn(*mut CuneObj
     }
     unsafe {
         let arr = &*a;
-        if !arr.is_obj || arr.buf.is_null() {
+        if !arr.is_obj() {
             return;
         }
-        let buf = &*arr.buf;
-        for i in 0..buf.len {
-            let off = i * buf.elem_size;
+        let es = arr.elem_size();
+        for i in 0..arr.len {
+            let off = i * es;
             let mut p: *mut CuneObjHeader = ptr::null_mut();
-            ptr::copy_nonoverlapping(buf.raw_data.add(off), (&mut p as *mut *mut CuneObjHeader).cast(), buf.elem_size);
+            ptr::copy_nonoverlapping(arr.data.add(off), (&mut p as *mut *mut CuneObjHeader).cast(), es);
             if !p.is_null() {
                 cb(p, ctx);
             }
@@ -4384,27 +4671,23 @@ pub extern "C" fn cune_arr_swap(a: *mut CuneArr, i: i64, j: i64) {
         cune_panic(c"array index out of bounds".as_ptr());
     }
     unsafe {
-        let buf_ptr = (*a).buf;
-        if buf_ptr.is_null() {
-            cune_panic(c"array index out of bounds".as_ptr());
-        }
-        let buf = &mut *buf_ptr;
-        let n = buf.len as i64;
+        let arr = &mut *a;
+        let n = arr.len as i64;
         let ii = if i < 0 { n + i } else { i };
         let jj = if j < 0 { n + j } else { j };
         if ii < 0 || ii >= n || jj < 0 || jj >= n {
             cune_panic(c"array index out of bounds".as_ptr());
         }
-        if buf.iter_count > 0 {
+        if arr.iter_count > 0 {
             cune_panic(c"cannot mutate collection while iterating".as_ptr());
         }
         if ii == jj {
             return;
         }
-        let es = buf.elem_size;
+        let es = arr.elem_size();
         let a_off = (ii as usize) * es;
         let b_off = (jj as usize) * es;
-        let ptr_base = buf.raw_data;
+        let ptr_base = arr.data;
         if es == 8 {
             let pa = ptr_base.add(a_off) as *mut u64;
             let pb = ptr_base.add(b_off) as *mut u64;
@@ -4442,13 +4725,13 @@ pub extern "C" fn cune_arr_join_str(a: *mut CuneArr, sep: *const c_char) -> *con
     }
     let sep_bytes = if sep.is_null() { b"" } else { unsafe { CStr::from_ptr(sep).to_bytes() } };
     unsafe {
-        let buf = &*(*a).buf;
+        let arr = &*a;
         let es = std::mem::size_of::<*const c_char>();
-        let elem_sz = buf.elem_size;
-        let n = buf.len;
+        let elem_sz = arr.elem_size();
+        let n = arr.len;
         let mut total = 0usize;
         if elem_sz == es {
-            let ptrs = buf.raw_data as *const *const c_char;
+            let ptrs = arr.data as *const *const c_char;
             for i in 0..n {
                 let p = *ptrs.add(i);
                 if !p.is_null() {
@@ -4459,7 +4742,7 @@ pub extern "C" fn cune_arr_join_str(a: *mut CuneArr, sep: *const c_char) -> *con
             for i in 0..n {
                 let mut p: *const c_char = ptr::null();
                 ptr::copy_nonoverlapping(
-                    buf.raw_data.add(i * elem_sz),
+                    arr.data.add(i * elem_sz),
                     (&mut p as *mut *const c_char).cast(),
                     es.min(elem_sz),
                 );
@@ -4471,75 +4754,86 @@ pub extern "C" fn cune_arr_join_str(a: *mut CuneArr, sep: *const c_char) -> *con
         if n > 1 {
             total += (n - 1) * sep_bytes.len();
         }
-        let dst = with_arena(|arena| arena.alloc_region(total + 1));
-        let mut off = 0usize;
-        if elem_sz == es {
-            let ptrs = buf.raw_data as *const *const c_char;
-            for i in 0..n {
-                if i > 0 && !sep_bytes.is_empty() {
-                    ptr::copy_nonoverlapping(sep_bytes.as_ptr(), dst.add(off), sep_bytes.len());
-                    off += sep_bytes.len();
+        let dst = with_str_arena(|st, arena| {
+            let dst = arena.alloc_region(total + 1);
+            let mut off = 0usize;
+            if elem_sz == es {
+                let ptrs = arr.data as *const *const c_char;
+                for i in 0..n {
+                    if i > 0 && !sep_bytes.is_empty() {
+                        ptr::copy_nonoverlapping(sep_bytes.as_ptr(), dst.add(off), sep_bytes.len());
+                        off += sep_bytes.len();
+                    }
+                    let p = *ptrs.add(i);
+                    if !p.is_null() {
+                        let blen = cstr_len_fast(p);
+                        if blen > 0 {
+                            ptr::copy_nonoverlapping(p as *const u8, dst.add(off), blen);
+                            off += blen;
+                        }
+                    }
                 }
-                let p = *ptrs.add(i);
-                if !p.is_null() {
-                    let blen = cstr_len_fast(p);
-                    if blen > 0 {
-                        ptr::copy_nonoverlapping(p as *const u8, dst.add(off), blen);
-                        off += blen;
+            } else {
+                for i in 0..n {
+                    if i > 0 && !sep_bytes.is_empty() {
+                        ptr::copy_nonoverlapping(sep_bytes.as_ptr(), dst.add(off), sep_bytes.len());
+                        off += sep_bytes.len();
+                    }
+                    let mut p: *const c_char = ptr::null();
+                    ptr::copy_nonoverlapping(
+                        arr.data.add(i * elem_sz),
+                        (&mut p as *mut *const c_char).cast(),
+                        es.min(elem_sz),
+                    );
+                    if !p.is_null() {
+                        let blen = cstr_len_fast(p);
+                        if blen > 0 {
+                            ptr::copy_nonoverlapping(p as *const u8, dst.add(off), blen);
+                            off += blen;
+                        }
                     }
                 }
             }
-        } else {
-            for i in 0..n {
-                if i > 0 && !sep_bytes.is_empty() {
-                    ptr::copy_nonoverlapping(sep_bytes.as_ptr(), dst.add(off), sep_bytes.len());
-                    off += sep_bytes.len();
-                }
-                let mut p: *const c_char = ptr::null();
-                ptr::copy_nonoverlapping(
-                    buf.raw_data.add(i * elem_sz),
-                    (&mut p as *mut *const c_char).cast(),
-                    es.min(elem_sz),
-                );
-                if !p.is_null() {
-                    let blen = cstr_len_fast(p);
-                    if blen > 0 {
-                        ptr::copy_nonoverlapping(p as *const u8, dst.add(off), blen);
-                        off += blen;
-                    }
-                }
-            }
-        }
-        *dst.add(total) = 0;
+            *dst.add(total) = 0;
+            let ascii = std::slice::from_raw_parts(dst, total).is_ascii();
+            st.cache_set_arena(dst as usize, total, ascii);
+            dst
+        });
         dst as *const c_char
     }
 }
 
 fn arena_join_owned(items: &[String], sep: &[u8]) -> *const c_char {
     let mut total = 0usize;
+    let mut ascii = true;
     for it in items {
         total += it.len();
+        ascii &= it.is_ascii();
     }
     if items.len() > 1 {
         total += (items.len() - 1) * sep.len();
+        ascii &= sep.is_ascii();
     }
-    let dst = with_arena(|arena| arena.alloc_region(total + 1));
-    unsafe {
-        let mut off = 0usize;
-        for (i, it) in items.iter().enumerate() {
-            if i > 0 && !sep.is_empty() {
-                ptr::copy_nonoverlapping(sep.as_ptr(), dst.add(off), sep.len());
-                off += sep.len();
+    with_str_arena(|st, arena| {
+        let dst = arena.alloc_region(total + 1);
+        unsafe {
+            let mut off = 0usize;
+            for (i, it) in items.iter().enumerate() {
+                if i > 0 && !sep.is_empty() {
+                    ptr::copy_nonoverlapping(sep.as_ptr(), dst.add(off), sep.len());
+                    off += sep.len();
+                }
+                let b = it.as_bytes();
+                if !b.is_empty() {
+                    ptr::copy_nonoverlapping(b.as_ptr(), dst.add(off), b.len());
+                    off += b.len();
+                }
             }
-            let b = it.as_bytes();
-            if !b.is_empty() {
-                ptr::copy_nonoverlapping(b.as_ptr(), dst.add(off), b.len());
-                off += b.len();
-            }
+            *dst.add(total) = 0;
+            st.cache_set_arena(dst as usize, total, ascii);
+            dst as *const c_char
         }
-        *dst.add(total) = 0;
-        dst as *const c_char
-    }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -4549,13 +4843,13 @@ pub extern "C" fn cune_arr_join_int(a: *mut CuneArr, sep: *const c_char) -> *con
     }
     let sep_bytes = if sep.is_null() { b"" } else { unsafe { CStr::from_ptr(sep).to_bytes() } };
     unsafe {
-        let buf = &*(*a).buf;
-        if buf.elem_size != 8 {
+        let arr = &*a;
+        if arr.elem_size() != 8 {
             cune_panic(c"join(int) expects an [int] array".as_ptr());
         }
-        let ptrs = buf.raw_data as *const i64;
-        let mut parts = Vec::with_capacity(buf.len);
-        for i in 0..buf.len {
+        let ptrs = arr.data as *const i64;
+        let mut parts = Vec::with_capacity(arr.len);
+        for i in 0..arr.len {
             parts.push((*ptrs.add(i)).to_string());
         }
         arena_join_owned(&parts, sep_bytes)
@@ -4569,13 +4863,13 @@ pub extern "C" fn cune_arr_join_float(a: *mut CuneArr, sep: *const c_char) -> *c
     }
     let sep_bytes = if sep.is_null() { b"" } else { unsafe { CStr::from_ptr(sep).to_bytes() } };
     unsafe {
-        let buf = &*(*a).buf;
-        if buf.elem_size != 8 {
+        let arr = &*a;
+        if arr.elem_size() != 8 {
             cune_panic(c"join(float) expects a [float] array".as_ptr());
         }
-        let ptrs = buf.raw_data as *const f64;
-        let mut parts = Vec::with_capacity(buf.len);
-        for i in 0..buf.len {
+        let ptrs = arr.data as *const f64;
+        let mut parts = Vec::with_capacity(arr.len);
+        for i in 0..arr.len {
             parts.push(format!("{}", *ptrs.add(i)));
         }
         arena_join_owned(&parts, sep_bytes)
@@ -4589,13 +4883,13 @@ pub extern "C" fn cune_arr_join_bool(a: *mut CuneArr, sep: *const c_char) -> *co
     }
     let sep_bytes = if sep.is_null() { b"" } else { unsafe { CStr::from_ptr(sep).to_bytes() } };
     unsafe {
-        let buf = &*(*a).buf;
-        if buf.elem_size != 1 {
+        let arr = &*a;
+        if arr.elem_size() != 1 {
             cune_panic(c"join(bool) expects a [bool] array".as_ptr());
         }
-        let ptrs = buf.raw_data as *const u8;
-        let mut parts = Vec::with_capacity(buf.len);
-        for i in 0..buf.len {
+        let ptrs = arr.data as *const u8;
+        let mut parts = Vec::with_capacity(arr.len);
+        for i in 0..arr.len {
             parts.push(if *ptrs.add(i) != 0 { "true".to_string() } else { "false".to_string() });
         }
         arena_join_owned(&parts, sep_bytes)
@@ -4608,15 +4902,15 @@ pub extern "C" fn cune_arr_sort_int(a: *mut CuneArr) {
         return;
     }
     unsafe {
-        let buf = &mut *(*a).buf;
-        if buf.iter_count > 0 {
+        let arr = &mut *a;
+        if arr.iter_count > 0 {
             cune_panic(c"cannot mutate collection while iterating".as_ptr());
         }
         let es = std::mem::size_of::<i64>();
-        if buf.elem_size != es || buf.len <= 1 {
+        if arr.elem_size() != es || arr.len <= 1 {
             return;
         }
-        let slice = std::slice::from_raw_parts_mut(buf.raw_data as *mut i64, buf.len);
+        let slice = std::slice::from_raw_parts_mut(arr.data as *mut i64, arr.len);
         slice.sort_unstable();
     }
 }
@@ -4627,15 +4921,15 @@ pub extern "C" fn cune_arr_sort_float(a: *mut CuneArr) {
         return;
     }
     unsafe {
-        let buf = &mut *(*a).buf;
-        if buf.iter_count > 0 {
+        let arr = &mut *a;
+        if arr.iter_count > 0 {
             cune_panic(c"cannot mutate collection while iterating".as_ptr());
         }
         let es = std::mem::size_of::<f64>();
-        if buf.elem_size != es || buf.len <= 1 {
+        if arr.elem_size() != es || arr.len <= 1 {
             return;
         }
-        let slice = std::slice::from_raw_parts_mut(buf.raw_data as *mut f64, buf.len);
+        let slice = std::slice::from_raw_parts_mut(arr.data as *mut f64, arr.len);
         // Fast IEEE compare for normal values; fall back to `total_cmp` only for NaN.
         slice.sort_unstable_by(|x, y| match x.partial_cmp(y) {
             Some(o) => o,
@@ -4650,15 +4944,15 @@ pub extern "C" fn cune_arr_sort_str(a: *mut CuneArr) {
         return;
     }
     unsafe {
-        let buf = &mut *(*a).buf;
-        if buf.iter_count > 0 {
+        let arr = &mut *a;
+        if arr.iter_count > 0 {
             cune_panic(c"cannot mutate collection while iterating".as_ptr());
         }
         let es = std::mem::size_of::<*const c_char>();
-        if buf.elem_size != es || buf.len <= 1 {
+        if arr.elem_size() != es || arr.len <= 1 {
             return;
         }
-        let slice = std::slice::from_raw_parts_mut(buf.raw_data as *mut *const c_char, buf.len);
+        let slice = std::slice::from_raw_parts_mut(arr.data as *mut *const c_char, arr.len);
         slice.sort_unstable_by(|&x, &y| cstr_to_str(x).cmp(cstr_to_str(y)));
     }
 }
@@ -4673,15 +4967,15 @@ pub extern "C" fn cune_arr_sort_cmp_i64(
         return;
     }
     unsafe {
-        let buf = &mut *(*a).buf;
-        if buf.iter_count > 0 {
+        let arr = &mut *a;
+        if arr.iter_count > 0 {
             cune_panic(c"cannot mutate collection while iterating".as_ptr());
         }
         let es = std::mem::size_of::<i64>();
-        if buf.elem_size != es || buf.len <= 1 {
+        if arr.elem_size() != es || arr.len <= 1 {
             return;
         }
-        let slice = std::slice::from_raw_parts_mut(buf.raw_data as *mut i64, buf.len);
+        let slice = std::slice::from_raw_parts_mut(arr.data as *mut i64, arr.len);
         slice.sort_unstable_by(|&x, &y| tramp(cv, x, y).cmp(&0));
     }
 }
@@ -4706,27 +5000,29 @@ pub extern "C" fn cune_arr_clear(a: *mut CuneArr) {
         return;
     }
     let (to_release, is_arr): (Vec<*mut c_void>, bool) = unsafe {
-        let buf = &mut *(*a).buf;
-        if buf.iter_count > 0 {
+        let arr = &mut *a;
+        if arr.iter_count > 0 {
             cune_panic(c"cannot mutate collection while iterating".as_ptr());
         }
+        let is_obj = arr.is_obj();
+        let is_arr = arr.is_arr();
+        let es = arr.elem_size();
         let mut rel = Vec::new();
-        if buf.is_obj || buf.is_arr {
-            rel.reserve(buf.len);
-            for i in 0..buf.len {
-                let off = i * buf.elem_size;
+        if is_obj || is_arr {
+            rel.reserve(arr.len);
+            for i in 0..arr.len {
+                let off = i * es;
                 let mut p: *mut c_void = ptr::null_mut();
                 ptr::copy_nonoverlapping(
-                    buf.raw_data.add(off),
+                    arr.data.add(off),
                     (&mut p as *mut *mut c_void).cast(),
-                    buf.elem_size,
+                    es,
                 );
                 rel.push(p);
             }
         }
-        buf.data.clear();
-        buf.len = 0;
-        (rel, buf.is_arr)
+        arr.len = 0;
+        (rel, is_arr)
     };
     if is_arr {
         for p in to_release {
@@ -4745,24 +5041,28 @@ pub extern "C" fn cune_arr_pop_raw(a: *mut CuneArr, out: *mut u8) -> bool {
         return false;
     }
     unsafe {
-        let buf = &mut *(*a).buf;
-        if buf.iter_count > 0 {
+        let arr = &mut *a;
+        if arr.iter_count > 0 {
             cune_panic(c"cannot mutate collection while iterating".as_ptr());
         }
-        if buf.len == 0 {
+        if arr.len == 0 {
             return false;
         }
-        buf.len -= 1;
-        let off = buf.len * buf.elem_size;
-        if !out.is_null() {
-            ptr::copy_nonoverlapping(buf.raw_data.add(off), out, buf.elem_size);
+        let es = arr.elem_size();
+        let is_obj = arr.is_obj();
+        let is_arr = arr.is_arr();
+        arr.len -= 1;
+        let off = arr.len * es;
+        let elem_ptr = arr.data.add(off);
+        if !out.is_null() && es > 0 {
+            ptr::copy_nonoverlapping(elem_ptr, out, es);
         }
-        if buf.is_obj {
+        if is_obj {
             let mut p: *mut CuneObjHeader = ptr::null_mut();
             ptr::copy_nonoverlapping(
-                buf.raw_data.add(off),
+                elem_ptr,
                 (&mut p as *mut *mut CuneObjHeader).cast(),
-                buf.elem_size,
+                es,
             );
             if out.is_null() {
                 release_header(p.cast(), true);
@@ -4770,16 +5070,15 @@ pub extern "C" fn cune_arr_pop_raw(a: *mut CuneArr, out: *mut u8) -> bool {
                 icnt_dec(p);
                 gc_write_barrier(p);
             }
-        } else if buf.is_arr && out.is_null() {
+        } else if is_arr && out.is_null() {
             let mut p: *mut CuneArr = ptr::null_mut();
             ptr::copy_nonoverlapping(
-                buf.raw_data.add(off),
+                elem_ptr,
                 (&mut p as *mut *mut CuneArr).cast(),
-                buf.elem_size,
+                es,
             );
             cune_arr_free(p);
         }
-        buf.data.set_len(off);
     }
     true
 }
@@ -4790,13 +5089,13 @@ pub extern "C" fn cune_arr_reverse(a: *mut CuneArr) {
         return;
     }
     unsafe {
-        let buf = &mut *(*a).buf;
-        if buf.iter_count > 0 {
+        let arr = &mut *a;
+        if arr.iter_count > 0 {
             cune_panic(c"cannot mutate collection while iterating".as_ptr());
         }
-        let n = buf.len;
-        let es = buf.elem_size;
-        let ptr_base = buf.raw_data;
+        let n = arr.len;
+        let es = arr.elem_size();
+        let ptr_base = arr.data;
         for i in 0..n / 2 {
             let a_off = i * es;
             let b_off = (n - 1 - i) * es;
@@ -4825,12 +5124,12 @@ pub extern "C" fn cune_arr_index_of_bytes(a: *mut CuneArr, needle: *const u8, ok
         return -1;
     }
     unsafe {
-        let buf = &*(*a).buf;
-        let es = buf.elem_size;
+        let arr = &*a;
+        let es = arr.elem_size();
         let nslice = std::slice::from_raw_parts(needle, es);
-        for i in 0..buf.len {
+        for i in 0..arr.len {
             let off = i * es;
-            if std::slice::from_raw_parts(buf.raw_data.add(off), es) == nslice {
+            if std::slice::from_raw_parts(arr.data.add(off), es) == nslice {
                 if !ok.is_null() {
                     *ok = true;
                 }
@@ -4854,11 +5153,12 @@ pub extern "C" fn cune_arr_index_of_float(a: *mut CuneArr, needle: f64, ok: *mut
     }
     let nb = canon_f64_bits(needle);
     unsafe {
-        let buf = &*(*a).buf;
+        let arr = &*a;
         let es = std::mem::size_of::<f64>();
-        for i in 0..buf.len {
+        let elem_sz = arr.elem_size();
+        for i in 0..arr.len {
             let mut v = 0f64;
-            ptr::copy_nonoverlapping(buf.raw_data.add(i * buf.elem_size), (&mut v as *mut f64).cast(), es.min(buf.elem_size));
+            ptr::copy_nonoverlapping(arr.data.add(i * elem_sz), (&mut v as *mut f64).cast(), es.min(elem_sz));
             if canon_f64_bits(v) == nb {
                 if !ok.is_null() {
                     *ok = true;
@@ -4890,15 +5190,16 @@ pub extern "C" fn cune_arr_index_of_str(a: *mut CuneArr, needle: *const c_char, 
     }
     let ns = unsafe { cstr_to_str(needle) };
     unsafe {
-        let buf = &*(*a).buf;
+        let arr = &*a;
         let es = std::mem::size_of::<*const c_char>();
-        for i in 0..buf.len {
-            let off = i * buf.elem_size;
+        let elem_sz = arr.elem_size();
+        for i in 0..arr.len {
+            let off = i * elem_sz;
             let mut p: *const c_char = ptr::null();
             ptr::copy_nonoverlapping(
-                buf.raw_data.add(off),
+                arr.data.add(off),
                 (&mut p as *mut *const c_char).cast(),
-                es.min(buf.elem_size),
+                es.min(elem_sz),
             );
             if cstr_to_str(p) == ns {
                 if !ok.is_null() {
@@ -4942,9 +5243,12 @@ pub extern "C" fn cune_arr_get_raw(a: *mut CuneArr, idx: i64, out: *mut u8) -> b
         return false;
     }
     unsafe {
-        let buf = &*(*a).buf;
-        let off = (idx as usize) * buf.elem_size;
-        ptr::copy_nonoverlapping(buf.raw_data.add(off), out, buf.elem_size);
+        let arr = &*a;
+        let es = arr.elem_size();
+        if es > 0 {
+            let off = (idx as usize) * es;
+            ptr::copy_nonoverlapping(arr.data.add(off), out, es);
+        }
     }
     true
 }
@@ -4967,9 +5271,7 @@ pub extern "C" fn cune_arr_slice(a: *mut CuneArr, mut start: i64, mut end: i64) 
     if end > n {
         end = n;
     }
-    let elem_size = unsafe { (*a).elem_size };
-    let is_obj = unsafe { (*a).is_obj };
-    let is_arr = unsafe { (*a).is_arr };
+    let (elem_size, is_obj, is_arr) = unsafe { ((*a).elem_size(), (*a).is_obj(), (*a).is_arr()) };
     if start >= end {
         return if is_obj {
             cune_arr_new_obj()
@@ -4981,11 +5283,13 @@ pub extern "C" fn cune_arr_slice(a: *mut CuneArr, mut start: i64, mut end: i64) 
     }
     let count = (end - start) as usize;
     let s_off = (start as usize) * elem_size;
-    let e_off = (end as usize) * elem_size;
-    let mut data = unsafe {
-        let buf = &mut *(*a).buf;
-        buf.sync_data_len();
-        buf.data[s_off..e_off].to_vec()
+    let nbytes = count.checked_mul(elem_size).expect("array capacity overflow");
+    let data = unsafe {
+        let p = arr_alloc_bytes(nbytes);
+        if nbytes > 0 {
+            ptr::copy_nonoverlapping((*a).data.add(s_off), p, nbytes);
+        }
+        p
     };
     if is_obj {
         for i in 0..count {
@@ -4993,7 +5297,7 @@ pub extern "C" fn cune_arr_slice(a: *mut CuneArr, mut start: i64, mut end: i64) 
             let mut p: *mut c_void = ptr::null_mut();
             unsafe {
                 ptr::copy_nonoverlapping(
-                    data.as_ptr().add(off),
+                    data.add(off),
                     (&mut p as *mut *mut c_void).cast(),
                     elem_size,
                 );
@@ -5011,7 +5315,7 @@ pub extern "C" fn cune_arr_slice(a: *mut CuneArr, mut start: i64, mut end: i64) 
             let mut p: *mut CuneArr = ptr::null_mut();
             unsafe {
                 ptr::copy_nonoverlapping(
-                    data.as_ptr().add(off),
+                    data.add(off),
                     (&mut p as *mut *mut CuneArr).cast(),
                     elem_size,
                 );
@@ -5020,35 +5324,33 @@ pub extern "C" fn cune_arr_slice(a: *mut CuneArr, mut start: i64, mut end: i64) 
             unsafe {
                 ptr::copy_nonoverlapping(
                     (&cloned as *const *mut CuneArr).cast(),
-                    data.as_mut_ptr().add(off),
+                    data.add(off),
                     elem_size,
                 );
             }
         }
     }
-    let mut data = data;
-    let raw_data = data.as_mut_ptr();
-    let buf = Box::into_raw(Box::new(ArrBuf {
-        raw_data,
-        len: count,
-        iter_count: 0,
-        rc: 1,
-        heap_owners: 0,
-        elem_size,
-        raw_cap: data.capacity() / elem_size,
-        is_obj,
-        is_arr,
+    let flags_elem = (if is_obj { ARR_FLAG_OBJ } else { 0 })
+        | (if is_arr { ARR_FLAG_ARR } else { 0 })
+        | ((elem_size as u32) & ARR_ELEM_MASK);
+    let out = Box::into_raw(Box::new(CuneArr {
         data,
+        len: count,
+        cap: if nbytes == 0 { 0 } else { count },
+        rc: 1,
+        iter_count: 0,
+        heap_owners: 0,
+        flags_elem,
     }));
     if is_obj {
-        let key = buf as usize;
+        let key = out as usize;
         let _ = try_with_heap_cell(|cell| {
             if let Ok(mut heap) = cell.try_borrow_mut() {
                 heap.obj_cols.insert(key, ObjColRef::Arr(key));
             }
         });
     }
-    Box::into_raw(Box::new(CuneArr { buf, elem_size, is_obj, is_arr }))
+    out
 }
 
 // ── Reference HashMaps (`Map<str, V>` & `Map<int, V>`, no CoW) ─────────────
@@ -5153,7 +5455,7 @@ unsafe fn write_inline_val(out: *mut u8, v: &[u8; 8], val_size: usize) {
     if val_size == 8 {
         unsafe { (out as *mut u64).write_unaligned(u64::from_ne_bytes(*v)) };
     } else {
-        unsafe { ptr::copy_nonoverlapping(v.as_ptr(), out, val_size) };
+        unsafe { ptr::copy_nonoverlapping(v.as_ptr(), out, val_size.min(8)) };
     }
 }
 
@@ -5281,7 +5583,7 @@ fn map_values_arr<K>(inner: &Rc<RefCell<MapInner<K>>>, val_size: usize) -> *mut 
     } else {
         let arr = cune_arr_new(val_size);
         for bytes in st.items.values() {
-            if bytes.len() == val_size {
+            if val_size <= bytes.len() {
                 cune_arr_push_raw(arr, bytes.as_ptr());
             }
         }
@@ -5723,7 +6025,7 @@ pub extern "C" fn cune_str_split_scratch_new(s: *const c_char, sep: *const c_cha
         8
     };
     let arr = cune_arr_new_cap(ptr_sz, init_cap);
-    let buf = unsafe { &mut *(*arr).buf };
+    let a = unsafe { &mut *arr };
     SCRATCH_BUF.with(|cell| {
         let mut scratch = cell.borrow_mut();
         let len = s_bytes.len();
@@ -5738,8 +6040,8 @@ pub extern "C" fn cune_str_split_scratch_new(s: *const c_char, sep: *const c_cha
             }
             *base.add(len) = 0;
             scratch.set_len(len + 1);
-            buf.data.clear();
-            split_single_byte_into_buf(base, len, sep_b, buf);
+            a.len = 0;
+            split_single_byte_into_buf(base, len, sep_b, a);
         }
     });
     arr
@@ -5943,7 +6245,7 @@ impl I64Map {
         let cap = self.ctrl.len();
         if cap == 0 {
             self.rehash(16);
-        } else if (self.len + 1) * 2 > cap {
+        } else if self.len + 1 > cap - (cap >> 2) {
             self.rehash(cap * 2);
         } else if self.tombstones > 0 && self.len + self.tombstones >= cap - (cap >> 3) {
             self.rehash(cap);
@@ -6096,7 +6398,7 @@ fn imap_values_arr(inner: &Rc<RefCell<IMapInner>>, val_size: usize) -> *mut Cune
     } else {
         let arr = cune_arr_new(val_size);
         for bytes in st.items.values() {
-            if bytes.len() == val_size {
+            if val_size <= bytes.len() {
                 cune_arr_push_raw(arr, bytes.as_ptr());
             }
         }
@@ -6394,7 +6696,7 @@ struct SetInner<T> {
 }
 
 pub struct CuneSet {
-    inner: Rc<RefCell<SetInner<String>>>,
+    inner: Rc<RefCell<SetInner<SsoKey>>>,
 }
 
 #[unsafe(no_mangle)]
@@ -6454,7 +6756,10 @@ pub extern "C" fn cune_set_add(s: *mut CuneSet, val: *const c_char) {
         if inner.iter_count > 0 {
             cune_panic(c"cannot mutate collection while iterating".as_ptr());
         }
-        inner.items.insert(cstr_to_str(val).to_string());
+        let k = cstr_to_str(val);
+        if !inner.items.contains(k) {
+            inner.items.insert(SsoKey::from_str(k));
+        }
     }
 }
 
@@ -6492,7 +6797,7 @@ pub extern "C" fn cune_set_clear(s: *mut CuneSet) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cune_set_union(a: *mut CuneSet, b: *mut CuneSet) -> *mut CuneSet {
-    let items: HashSet<String, FastBuildHasher> = unsafe {
+    let items: HashSet<SsoKey, FastBuildHasher> = unsafe {
         (*a).inner.borrow().items.union(&(*b).inner.borrow().items).cloned().collect()
     };
     Box::into_raw(Box::new(CuneSet { inner: Rc::new(RefCell::new(SetInner { items, iter_count: 0 })) }))
@@ -6500,7 +6805,7 @@ pub extern "C" fn cune_set_union(a: *mut CuneSet, b: *mut CuneSet) -> *mut CuneS
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cune_set_intersect(a: *mut CuneSet, b: *mut CuneSet) -> *mut CuneSet {
-    let items: HashSet<String, FastBuildHasher> = unsafe {
+    let items: HashSet<SsoKey, FastBuildHasher> = unsafe {
         (*a).inner.borrow().items.intersection(&(*b).inner.borrow().items).cloned().collect()
     };
     Box::into_raw(Box::new(CuneSet { inner: Rc::new(RefCell::new(SetInner { items, iter_count: 0 })) }))
@@ -6508,7 +6813,7 @@ pub extern "C" fn cune_set_intersect(a: *mut CuneSet, b: *mut CuneSet) -> *mut C
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cune_set_diff(a: *mut CuneSet, b: *mut CuneSet) -> *mut CuneSet {
-    let items: HashSet<String, FastBuildHasher> = unsafe {
+    let items: HashSet<SsoKey, FastBuildHasher> = unsafe {
         (*a).inner.borrow().items.difference(&(*b).inner.borrow().items).cloned().collect()
     };
     Box::into_raw(Box::new(CuneSet { inner: Rc::new(RefCell::new(SetInner { items, iter_count: 0 })) }))
@@ -6519,7 +6824,7 @@ pub extern "C" fn cune_set_values(s: *mut CuneSet) -> *mut CuneArr {
     let arr = cune_arr_new(std::mem::size_of::<*const c_char>());
     unsafe {
         for v in (*s).inner.borrow().items.iter() {
-            let p = track_string(v.clone());
+            let p = track_cstr_bytes(v.as_str().as_bytes());
             cune_arr_push_raw(arr, (&p as *const *const c_char).cast());
         }
     }
@@ -7402,15 +7707,13 @@ pub extern "C" fn cune_fs_read_bytes_raw(
             unsafe { *ok = true };
             let arr = cune_arr_new_cap(8, bytes.len());
             unsafe {
-                let buf = &mut *(*arr).buf;
-                if bytes.len() > 0 {
-                    let ptr = buf.data.as_mut_ptr() as *mut i64;
+                let a = &mut *arr;
+                if !bytes.is_empty() {
+                    let ptr = a.data as *mut i64;
                     for (i, b) in bytes.iter().enumerate() {
                         *ptr.add(i) = *b as i64;
                     }
-                    buf.data.set_len(bytes.len() * 8);
-                    buf.len = bytes.len();
-                    buf.refresh_raw();
+                    a.len = bytes.len();
                 }
             }
             arr
@@ -7596,21 +7899,135 @@ pub extern "C" fn cune_fs_write(path: *const c_char, content: *const c_char) -> 
 
 // ── Thread-safe Channels & OS tasks (pure Rust Mutex + Condvar) ────────────
 
-struct ChanState {
-    /// Small scalar elements (<= 8 bytes) stored inline, avoiding one heap allocation per send.
+const CHAN_SLOT_MASK: u32 = 3;
+const CHAN_SLOT_EMPTY: u32 = 0;
+const CHAN_SLOT_WRITING: u32 = 1;
+const CHAN_SLOT_FULL: u32 = 2;
+const CHAN_SLOT_READING: u32 = 3;
+const CHAN_SLOW_NONEMPTY: u32 = 4;
+const CHAN_CLOSED: u32 = 8;
+const CHAN_SLOW_ONLY: u32 = 16;
+const CHAN_WAITER_ONE: u32 = 32;
+const CHAN_FAST_SEND_BLOCK_MASK: u32 =
+    CHAN_SLOT_MASK | CHAN_SLOW_NONEMPTY | CHAN_CLOSED | CHAN_SLOW_ONLY;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[inline]
+fn futex_wait_private(atom: &AtomicU32, expected: u32) {
+    unsafe extern "C" {
+        fn syscall(num: isize, ...) -> isize;
+        fn __errno_location() -> *mut i32;
+    }
+    const SYS_FUTEX: isize = 202;
+    const FUTEX_WAIT_PRIVATE: i32 = 128;
+    const EINTR: i32 = 4;
+    loop {
+        let rc = unsafe {
+            syscall(
+                SYS_FUTEX,
+                atom as *const AtomicU32,
+                FUTEX_WAIT_PRIVATE,
+                expected,
+                ptr::null::<c_void>(),
+                ptr::null::<u32>(),
+                0i32,
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+        if unsafe { *__errno_location() } == EINTR {
+            continue;
+        }
+        return;
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[inline]
+fn futex_wake_private(atom: &AtomicU32, count: i32) {
+    unsafe extern "C" {
+        fn syscall(num: isize, ...) -> isize;
+    }
+    const SYS_FUTEX: isize = 202;
+    const FUTEX_WAKE_PRIVATE: i32 = 129;
+    unsafe {
+        syscall(
+            SYS_FUTEX,
+            atom as *const AtomicU32,
+            FUTEX_WAKE_PRIVATE,
+            count,
+            ptr::null::<c_void>(),
+            ptr::null::<u32>(),
+            0i32,
+        );
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[inline]
+fn futex_wait_private(_atom: &AtomicU32, _expected: u32) {
+    thread::yield_now();
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[inline]
+fn futex_wake_private(_atom: &AtomicU32, _count: i32) {}
+
+struct ChanSlow {
+    /// Small scalar elements (<= 8 bytes) when spilling past the inline baton slot or in SLOW_ONLY mode.
     inline: VecDeque<u64>,
     queue: VecDeque<Vec<u8>>,
     closed: bool,
-    elem_size: usize,
-    is_obj: bool,
-    /// 0 = unbounded; otherwise a bounded queue with this capacity.
+    /// 0 = unbounded; otherwise a bounded queue with this capacity (implies `CHAN_SLOW_ONLY`).
     cap: usize,
+    /// Updated and checked only while holding `mu` so skips of `notify_*` never miss a sleeping waiter.
+    recv_waiters: usize,
+    send_waiters: usize,
 }
 
+/// Lock-free single-word Linux futex baton channel (`cap == 0`, `elem_size <= 8`, non-str),
+/// spilling bursty depth (`len > 1`), bounded (`cap > 0`), wide (`elem_size > 8`), and string
+/// channels into `mu` + `Condvar`.
+#[repr(C, align(64))]
 struct ChanInner {
-    mu: Mutex<ChanState>,
+    state: AtomicU32,
+    slot: std::cell::UnsafeCell<u64>,
+    mu: Mutex<ChanSlow>,
     not_empty: Condvar,
     not_full: Condvar,
+    elem_size: usize,
+    is_obj: bool,
+}
+
+unsafe impl Send for ChanInner {}
+unsafe impl Sync for ChanInner {}
+
+impl Drop for ChanInner {
+    fn drop(&mut self) {
+        if self.is_obj {
+            let s = *self.state.get_mut();
+            if (s & CHAN_SLOT_MASK) == CHAN_SLOT_FULL {
+                let raw = *self.slot.get_mut();
+                cune_release(raw as *mut c_void);
+            }
+            let st = self.mu.get_mut().unwrap_or_else(|e| e.into_inner());
+            while let Some(raw) = st.inline.pop_front() {
+                cune_release(raw as *mut c_void);
+            }
+            while let Some(v) = st.queue.pop_front() {
+                let mut raw: *mut c_void = ptr::null_mut();
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        v.as_ptr(),
+                        (&mut raw as *mut *mut c_void).cast(),
+                        std::mem::size_of::<*mut c_void>(),
+                    );
+                }
+                cune_release(raw);
+            }
+        }
+    }
 }
 
 pub struct CuneChan {
@@ -7618,19 +8035,134 @@ pub struct CuneChan {
 }
 
 #[inline]
+fn chan_sync_token(inner: &ChanInner) -> *const c_void {
+    (inner as *const ChanInner) as *const c_void
+}
+
+/// Distinct TSan token modeling happens-before of the uninstrumented Rust `Mutex<ChanSlow>`.
+#[inline]
+fn chan_mu_token(inner: &ChanInner) -> *const c_void {
+    ((inner as *const ChanInner) as usize).wrapping_add(1) as *const c_void
+}
+
+#[inline]
+fn lock_chan_mu(inner: &ChanInner) -> std::sync::MutexGuard<'_, ChanSlow> {
+    let g = inner.mu.lock().unwrap();
+    if tsan_hooks().0.is_some() {
+        tsan_acquire(chan_mu_token(inner));
+    }
+    g
+}
+
+#[inline]
+fn unlock_chan_mu(inner: &ChanInner, g: std::sync::MutexGuard<'_, ChanSlow>) {
+    if tsan_hooks().1.is_some() {
+        tsan_release(chan_mu_token(inner));
+    }
+    drop(g);
+}
+
+#[inline]
+fn wait_not_empty<'a>(
+    inner: &'a ChanInner,
+    st: std::sync::MutexGuard<'a, ChanSlow>,
+) -> std::sync::MutexGuard<'a, ChanSlow> {
+    if tsan_hooks().1.is_some() {
+        tsan_release(chan_mu_token(inner));
+    }
+    let st = inner.not_empty.wait(st).unwrap();
+    if tsan_hooks().0.is_some() {
+        tsan_acquire(chan_mu_token(inner));
+    }
+    st
+}
+
+#[inline]
+fn wait_not_full<'a>(
+    inner: &'a ChanInner,
+    st: std::sync::MutexGuard<'a, ChanSlow>,
+) -> std::sync::MutexGuard<'a, ChanSlow> {
+    if tsan_hooks().1.is_some() {
+        tsan_release(chan_mu_token(inner));
+    }
+    let st = inner.not_full.wait(st).unwrap();
+    if tsan_hooks().0.is_some() {
+        tsan_acquire(chan_mu_token(inner));
+    }
+    st
+}
+
+#[inline]
+fn chan_len(st: &ChanSlow) -> usize {
+    st.inline.len() + st.queue.len()
+}
+
+/// Permanently transitions a channel to `CHAN_SLOW_ONLY` (caller must hold `mu`).
+/// Moves any in-flight `slot` value to the front of `st.inline` to preserve strict FIFO.
+/// Returns `true` if the caller should call `futex_wake_private(&inner.state, i32::MAX)` after unlocking.
+fn transition_to_slow_only(inner: &ChanInner, st: &mut ChanSlow) -> bool {
+    let cur = inner.state.load(Ordering::Acquire);
+    if (cur & CHAN_SLOW_ONLY) != 0 {
+        return false;
+    }
+    let prev = inner.state.fetch_or(CHAN_SLOW_ONLY, Ordering::AcqRel);
+    if (prev & CHAN_SLOW_ONLY) != 0 {
+        return false;
+    }
+    // No new fast-path sender can now win EMPTY -> WRITING. Drain any in-flight slot.
+    let mut s = prev | CHAN_SLOW_ONLY;
+    loop {
+        match s & CHAN_SLOT_MASK {
+            CHAN_SLOT_EMPTY => break,
+            CHAN_SLOT_WRITING | CHAN_SLOT_READING => {
+                core::hint::spin_loop();
+                s = inner.state.load(Ordering::Acquire);
+            }
+            CHAN_SLOT_FULL => {
+                match inner.state.compare_exchange_weak(
+                    s,
+                    s | CHAN_SLOT_READING,
+                    Ordering::Acquire,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        let raw = unsafe { *inner.slot.get() };
+                        st.inline.push_front(raw);
+                        inner.state.fetch_and(!CHAN_SLOT_MASK, Ordering::Release);
+                        break;
+                    }
+                    Err(next) => s = next,
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    inner.state.load(Ordering::Acquire) >= CHAN_WAITER_ONE
+}
+
+#[inline]
 fn chan_new_impl(elem_size: usize, is_obj: bool, cap: usize) -> *mut CuneChan {
+    let init_state = if cap > 0 || elem_size > 8 {
+        CHAN_SLOW_ONLY
+    } else {
+        0
+    };
     Box::into_raw(Box::new(CuneChan {
         inner: Arc::new(ChanInner {
-            mu: Mutex::new(ChanState {
+            state: AtomicU32::new(init_state),
+            slot: std::cell::UnsafeCell::new(0),
+            mu: Mutex::new(ChanSlow {
                 inline: VecDeque::new(),
                 queue: VecDeque::new(),
                 closed: false,
-                elem_size,
-                is_obj,
                 cap,
+                recv_waiters: 0,
+                send_waiters: 0,
             }),
             not_empty: Condvar::new(),
             not_full: Condvar::new(),
+            elem_size,
+            is_obj,
         }),
     }))
 }
@@ -7651,10 +8183,21 @@ pub extern "C" fn cune_chan_set_capacity(c: *mut CuneChan, cap: i64) {
         return;
     }
     let inner = unsafe { &(*c).inner };
-    let mut st = inner.mu.lock().unwrap();
+    let mut st = lock_chan_mu(inner);
     st.cap = if cap > 0 { cap as usize } else { 0 };
-    drop(st);
-    inner.not_full.notify_all();
+    let wake_futex = if st.cap > 0 {
+        transition_to_slow_only(inner, &mut st)
+    } else {
+        false
+    };
+    let wake_send = st.send_waiters > 0;
+    unlock_chan_mu(inner, st);
+    if wake_futex {
+        futex_wake_private(&inner.state, i32::MAX);
+    }
+    if wake_send {
+        inner.not_full.notify_all();
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -7673,12 +8216,201 @@ pub extern "C" fn cune_chan_sync_token(c: *const CuneChan) -> *const c_void {
     if c.is_null() {
         return ptr::null();
     }
-    Arc::as_ptr(unsafe { &(*c).inner }) as *const c_void
+    chan_sync_token(unsafe { &(*c).inner })
 }
 
 #[inline]
-fn chan_len(st: &ChanState) -> usize {
-    st.inline.len() + st.queue.len()
+fn chan_send_u64(inner: &ChanInner, val: u64) {
+    let mut s = inner.state.load(Ordering::Relaxed);
+    loop {
+        if (s & CHAN_FAST_SEND_BLOCK_MASK) != 0 {
+            break;
+        }
+        match inner.state.compare_exchange_weak(
+            s,
+            s | CHAN_SLOT_WRITING,
+            Ordering::Acquire,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => {
+                unsafe { *inner.slot.get() = val };
+                if tsan_hooks().1.is_some() {
+                    tsan_release(chan_sync_token(inner));
+                }
+                // WRITING (1) -> FULL (2), preserving any concurrent WAITER_ONE/CLOSED bits.
+                let prev = inner.state.fetch_add(1, Ordering::Release);
+                if prev >= CHAN_WAITER_ONE {
+                    futex_wake_private(&inner.state, 1);
+                }
+                return;
+            }
+            Err(cur) => s = cur,
+        }
+    }
+    chan_send_u64_slow(inner, val);
+}
+
+fn chan_send_u64_slow(inner: &ChanInner, val: u64) {
+    let mut st = lock_chan_mu(inner);
+    while st.cap > 0 && chan_len(&st) >= st.cap && !st.closed {
+        st.send_waiters += 1;
+        st = wait_not_full(inner, st);
+        st.send_waiters -= 1;
+    }
+    if st.closed {
+        let is_obj = inner.is_obj;
+        unlock_chan_mu(inner, st);
+        if is_obj {
+            cune_release(val as *mut c_void);
+        }
+        return;
+    }
+    st.inline.push_back(val);
+    if tsan_hooks().1.is_some() {
+        tsan_release(chan_sync_token(inner));
+    }
+    let cur = inner.state.load(Ordering::Relaxed);
+    let wake_futex = if (cur & CHAN_SLOW_ONLY) == 0 {
+        let prev = inner.state.fetch_or(CHAN_SLOW_NONEMPTY, Ordering::Release);
+        (prev & CHAN_SLOW_ONLY) == 0 && prev >= CHAN_WAITER_ONE
+    } else {
+        false
+    };
+    let wake_cv = st.recv_waiters > 0;
+    unlock_chan_mu(inner, st);
+    if wake_futex {
+        futex_wake_private(&inner.state, 1);
+    }
+    if wake_cv {
+        inner.not_empty.notify_one();
+    }
+}
+
+fn chan_recv_u64_slow_only(inner: &ChanInner) -> Option<u64> {
+    let mut st = lock_chan_mu(inner);
+    while chan_len(&st) == 0 && !st.closed {
+        st.recv_waiters += 1;
+        st = wait_not_empty(inner, st);
+        st.recv_waiters -= 1;
+    }
+    let res = st.inline.pop_front();
+    if res.is_some() {
+        if chan_len(&st) == 0 && (inner.state.load(Ordering::Relaxed) & CHAN_SLOW_NONEMPTY) != 0 {
+            inner.state.fetch_and(!CHAN_SLOW_NONEMPTY, Ordering::Release);
+        }
+        let wake_send = st.cap > 0 && st.send_waiters > 0;
+        if tsan_hooks().0.is_some() {
+            tsan_acquire(chan_sync_token(inner));
+        }
+        unlock_chan_mu(inner, st);
+        if wake_send {
+            inner.not_full.notify_one();
+        }
+        res
+    } else {
+        unlock_chan_mu(inner, st);
+        None
+    }
+}
+
+#[inline]
+fn chan_recv_u64(inner: &ChanInner) -> Option<u64> {
+    loop {
+        let s = inner.state.load(Ordering::Acquire);
+        if (s & CHAN_SLOW_ONLY) != 0 {
+            return chan_recv_u64_slow_only(inner);
+        }
+        let slot = s & CHAN_SLOT_MASK;
+        if slot == CHAN_SLOT_FULL {
+            if inner
+                .state
+                .compare_exchange_weak(
+                    s,
+                    s | CHAN_SLOT_READING,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                let val = unsafe { *inner.slot.get() };
+                if tsan_hooks().0.is_some() {
+                    tsan_acquire(chan_sync_token(inner));
+                }
+                inner.state.fetch_and(!CHAN_SLOT_MASK, Ordering::Release);
+                return Some(val);
+            }
+            continue;
+        }
+        if slot == CHAN_SLOT_WRITING || slot == CHAN_SLOT_READING {
+            core::hint::spin_loop();
+            continue;
+        }
+        if (s & CHAN_SLOW_NONEMPTY) != 0 {
+            let mut st = lock_chan_mu(inner);
+            if let Some(val) = st.inline.pop_front() {
+                if chan_len(&st) == 0 {
+                    inner.state.fetch_and(!CHAN_SLOW_NONEMPTY, Ordering::Release);
+                }
+                let wake_send = st.cap > 0 && st.send_waiters > 0;
+                if tsan_hooks().0.is_some() {
+                    tsan_acquire(chan_sync_token(inner));
+                }
+                unlock_chan_mu(inner, st);
+                if wake_send {
+                    inner.not_full.notify_one();
+                }
+                return Some(val);
+            }
+            unlock_chan_mu(inner, st);
+            continue;
+        }
+        if (s & CHAN_CLOSED) != 0 {
+            return None;
+        }
+        let wait_val = s + CHAN_WAITER_ONE;
+        if inner
+            .state
+            .compare_exchange_weak(s, wait_val, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            futex_wait_private(&inner.state, wait_val);
+            inner.state.fetch_sub(CHAN_WAITER_ONE, Ordering::Relaxed);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cune_chan_send_i64(c: *mut CuneChan, val: i64) {
+    if c.is_null() {
+        return;
+    }
+    let inner = unsafe { &(*c).inner };
+    chan_send_u64(inner, val as u64);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cune_chan_recv_i64(c: *mut CuneChan, ok: *mut u8) -> i64 {
+    if c.is_null() {
+        if !ok.is_null() {
+            unsafe { *ok = 0 };
+        }
+        return 0;
+    }
+    let inner = unsafe { &(*c).inner };
+    match chan_recv_u64(inner) {
+        Some(raw) => {
+            if !ok.is_null() {
+                unsafe { *ok = 1 };
+            }
+            raw as i64
+        }
+        None => {
+            if !ok.is_null() {
+                unsafe { *ok = 0 };
+            }
+            0
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -7687,12 +8419,25 @@ pub extern "C" fn cune_chan_send_raw(c: *mut CuneChan, elem: *const u8) {
         return;
     }
     let inner = unsafe { &(*c).inner };
-    let mut st = inner.mu.lock().unwrap();
+    if inner.elem_size <= 8 {
+        let mut raw: u64 = 0;
+        unsafe {
+            ptr::copy_nonoverlapping(elem, (&mut raw as *mut u64).cast::<u8>(), inner.elem_size);
+        }
+        chan_send_u64(inner, raw);
+        return;
+    }
+    let v = unsafe { std::slice::from_raw_parts(elem, inner.elem_size).to_vec() };
+    let mut st = lock_chan_mu(inner);
     while st.cap > 0 && chan_len(&st) >= st.cap && !st.closed {
-        st = inner.not_full.wait(st).unwrap();
+        st.send_waiters += 1;
+        st = wait_not_full(inner, st);
+        st.send_waiters -= 1;
     }
     if st.closed {
-        if st.is_obj {
+        let is_obj = inner.is_obj;
+        unlock_chan_mu(inner, st);
+        if is_obj {
             let mut raw: *mut c_void = ptr::null_mut();
             unsafe {
                 ptr::copy_nonoverlapping(
@@ -7701,23 +8446,19 @@ pub extern "C" fn cune_chan_send_raw(c: *mut CuneChan, elem: *const u8) {
                     std::mem::size_of::<*mut c_void>(),
                 );
             }
-            drop(st);
             cune_release(raw);
         }
         return;
     }
-    if st.elem_size <= 8 {
-        let mut raw: u64 = 0;
-        unsafe {
-            ptr::copy_nonoverlapping(elem, (&mut raw as *mut u64).cast::<u8>(), st.elem_size);
-        }
-        st.inline.push_back(raw);
-    } else {
-        let v = unsafe { std::slice::from_raw_parts(elem, st.elem_size).to_vec() };
-        st.queue.push_back(v);
+    st.queue.push_back(v);
+    if tsan_hooks().1.is_some() {
+        tsan_release(chan_sync_token(inner));
     }
-    drop(st);
-    inner.not_empty.notify_one();
+    let wake = st.recv_waiters > 0;
+    unlock_chan_mu(inner, st);
+    if wake {
+        inner.not_empty.notify_one();
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -7726,27 +8467,34 @@ pub extern "C" fn cune_chan_recv_raw(c: *mut CuneChan, out: *mut u8) -> bool {
         return false;
     }
     let inner = unsafe { &(*c).inner };
-    let mut st = inner.mu.lock().unwrap();
-    while chan_len(&st) == 0 && !st.closed {
-        st = inner.not_empty.wait(st).unwrap();
+    if inner.elem_size <= 8 {
+        if let Some(raw) = chan_recv_u64(inner) {
+            unsafe {
+                ptr::copy_nonoverlapping((&raw as *const u64).cast::<u8>(), out, inner.elem_size);
+            }
+            return true;
+        }
+        return false;
     }
-    if let Some(raw) = st.inline.pop_front() {
-        unsafe { ptr::copy_nonoverlapping((&raw as *const u64).cast::<u8>(), out, st.elem_size) };
-        let cap = st.cap;
-        drop(st);
-        if cap > 0 {
+    let mut st = lock_chan_mu(inner);
+    while chan_len(&st) == 0 && !st.closed {
+        st.recv_waiters += 1;
+        st = wait_not_empty(inner, st);
+        st.recv_waiters -= 1;
+    }
+    if let Some(v) = st.queue.pop_front() {
+        let wake = st.cap > 0 && st.send_waiters > 0;
+        if tsan_hooks().0.is_some() {
+            tsan_acquire(chan_sync_token(inner));
+        }
+        unlock_chan_mu(inner, st);
+        if wake {
             inner.not_full.notify_one();
         }
-        true
-    } else if let Some(v) = st.queue.pop_front() {
-        unsafe { ptr::copy_nonoverlapping(v.as_ptr(), out, st.elem_size) };
-        let cap = st.cap;
-        drop(st);
-        if cap > 0 {
-            inner.not_full.notify_one();
-        }
+        unsafe { ptr::copy_nonoverlapping(v.as_ptr(), out, inner.elem_size) };
         true
     } else {
+        unlock_chan_mu(inner, st);
         false
     }
 }
@@ -7757,17 +8505,33 @@ pub extern "C" fn cune_chan_send_str(c: *mut CuneChan, s: *const c_char) {
         return;
     }
     let inner = unsafe { &(*c).inner };
-    let mut st = inner.mu.lock().unwrap();
+    let bytes = unsafe { cstr_to_str(s).as_bytes().to_vec() };
+    let mut st = lock_chan_mu(inner);
+    let wake_futex = transition_to_slow_only(inner, &mut st);
     while st.cap > 0 && chan_len(&st) >= st.cap && !st.closed {
-        st = inner.not_full.wait(st).unwrap();
+        st.send_waiters += 1;
+        st = wait_not_full(inner, st);
+        st.send_waiters -= 1;
     }
     if st.closed {
+        unlock_chan_mu(inner, st);
+        if wake_futex {
+            futex_wake_private(&inner.state, i32::MAX);
+        }
         return;
     }
-    let bytes = unsafe { cstr_to_str(s).as_bytes().to_vec() };
     st.queue.push_back(bytes);
-    drop(st);
-    inner.not_empty.notify_one();
+    if tsan_hooks().1.is_some() {
+        tsan_release(chan_sync_token(inner));
+    }
+    let wake = st.recv_waiters > 0;
+    unlock_chan_mu(inner, st);
+    if wake_futex {
+        futex_wake_private(&inner.state, i32::MAX);
+    }
+    if wake {
+        inner.not_empty.notify_one();
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -7776,20 +8540,33 @@ pub extern "C" fn cune_chan_recv_str(c: *mut CuneChan, out: *mut *const c_char) 
         return false;
     }
     let inner = unsafe { &(*c).inner };
-    let mut st = inner.mu.lock().unwrap();
+    let mut st = lock_chan_mu(inner);
+    let wake_futex = transition_to_slow_only(inner, &mut st);
+    if wake_futex {
+        futex_wake_private(&inner.state, i32::MAX);
+    }
     while chan_len(&st) == 0 && !st.closed {
-        st = inner.not_empty.wait(st).unwrap();
+        st.recv_waiters += 1;
+        st = wait_not_empty(inner, st);
+        st.recv_waiters -= 1;
     }
     if let Some(bytes) = st.queue.pop_front() {
-        let cap = st.cap;
-        drop(st);
-        if cap > 0 {
+        if chan_len(&st) == 0 && (inner.state.load(Ordering::Relaxed) & CHAN_SLOW_NONEMPTY) != 0 {
+            inner.state.fetch_and(!CHAN_SLOW_NONEMPTY, Ordering::Release);
+        }
+        let wake = st.cap > 0 && st.send_waiters > 0;
+        if tsan_hooks().0.is_some() {
+            tsan_acquire(chan_sync_token(inner));
+        }
+        unlock_chan_mu(inner, st);
+        if wake {
             inner.not_full.notify_one();
         }
         let s = String::from_utf8_lossy(&bytes).into_owned();
         unsafe { *out = track_string(s) };
         true
     } else {
+        unlock_chan_mu(inner, st);
         false
     }
 }
@@ -7800,11 +8577,21 @@ pub extern "C" fn cune_chan_close(c: *mut CuneChan) {
         return;
     }
     let inner = unsafe { &(*c).inner };
-    let mut st = inner.mu.lock().unwrap();
+    let mut st = lock_chan_mu(inner);
     st.closed = true;
-    drop(st);
-    inner.not_empty.notify_all();
-    inner.not_full.notify_all();
+    let prev = inner.state.fetch_or(CHAN_CLOSED, Ordering::AcqRel);
+    let wake_recv = st.recv_waiters > 0;
+    let wake_send = st.send_waiters > 0;
+    unlock_chan_mu(inner, st);
+    if (prev & CHAN_SLOW_ONLY) == 0 && prev >= CHAN_WAITER_ONE {
+        futex_wake_private(&inner.state, i32::MAX);
+    }
+    if wake_recv {
+        inner.not_empty.notify_all();
+    }
+    if wake_send {
+        inner.not_full.notify_all();
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -7812,30 +8599,47 @@ pub extern "C" fn cune_chan_release(c: *mut CuneChan) {
     if c.is_null() {
         return;
     }
-    let ch = unsafe { Box::from_raw(c) };
-    if let Ok(inner) = Arc::try_unwrap(ch.inner) {
-        let mut st = inner.mu.into_inner().unwrap();
-        if st.is_obj {
-            while let Some(raw) = st.inline.pop_front() {
-                cune_release(raw as *mut c_void);
-            }
-            while let Some(v) = st.queue.pop_front() {
-                let mut raw: *mut c_void = ptr::null_mut();
-                unsafe {
-                    ptr::copy_nonoverlapping(
-                        v.as_ptr(),
-                        (&mut raw as *mut *mut c_void).cast(),
-                        std::mem::size_of::<*mut c_void>(),
-                    );
-                }
-                cune_release(raw);
-            }
-        }
+    drop(unsafe { Box::from_raw(c) });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cune_alloc_env(size: usize) -> *mut u8 {
+    if size == 0 {
+        return ptr::null_mut();
     }
+    let layout = std::alloc::Layout::from_size_align(size, 16)
+        .unwrap_or_else(|_| panic!("cune_alloc_env: invalid layout size={size}"));
+    let p = unsafe { std::alloc::alloc(layout) };
+    if p.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    p
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cune_free_env(ptr: *mut u8, size: usize) {
+    if ptr.is_null() || size == 0 {
+        return;
+    }
+    let layout = std::alloc::Layout::from_size_align(size, 16)
+        .unwrap_or_else(|_| panic!("cune_free_env: invalid layout size={size}"));
+    unsafe { std::alloc::dealloc(ptr, layout) };
 }
 
 pub struct CuneTask {
     handle: Option<JoinHandle<()>>,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cune_spawn(tramp: extern "C" fn(*mut u8), env: *mut u8) -> *mut CuneTask {
+    SINGLE_THREADED.store(false, Ordering::Release);
+    CUNE_GC_FAST_OK.store(0, Ordering::Release);
+    let env_addr = env as usize;
+    let handle = thread::spawn(move || {
+        tramp(env_addr as *mut u8);
+        cune_heap_shutdown();
+    });
+    Box::into_raw(Box::new(CuneTask { handle: Some(handle) }))
 }
 
 #[unsafe(no_mangle)]
@@ -7898,31 +8702,30 @@ pub extern "C" fn cune_arr_par_map_raw(
     cv: *mut c_void,
     tramp: extern "C" fn(*mut c_void, *const u8, *mut u8),
 ) -> *mut CuneArr {
-    let out_arr = cune_arr_new(out_elem_size);
     if a.is_null() {
-        return out_arr;
+        return cune_arr_new(out_elem_size);
     }
     let (len, in_elem_size, in_data) = unsafe {
-        let buf = &*(*a).buf;
-        (buf.len, buf.elem_size, std::slice::from_raw_parts(buf.raw_data, buf.len * buf.elem_size).to_vec())
+        let arr = &*a;
+        let es = arr.elem_size();
+        (arr.len, es, std::slice::from_raw_parts(arr.data, arr.len * es).to_vec())
     };
     if len == 0 {
-        return out_arr;
+        return cune_arr_new(out_elem_size);
     }
+    let out_arr = cune_arr_new_cap(out_elem_size, len);
     let workers = par_workers(len);
-    let mut out_data = Vec::with_capacity(len * out_elem_size);
     if len < 2 || workers <= 1 {
-        let mut out_buf = vec![0u8; len * out_elem_size];
+        let out_ptr = unsafe { (*out_arr).data };
         for i in 0..len {
             unsafe {
                 tramp(
                     cv,
                     in_data.as_ptr().add(i * in_elem_size),
-                    out_buf.as_mut_ptr().add(i * out_elem_size),
+                    out_ptr.add(i * out_elem_size),
                 );
             }
         }
-        out_data = out_buf;
     } else {
         let shared_in = Arc::new(in_data);
         let cv_addr = cv as usize;
@@ -7935,7 +8738,7 @@ pub extern "C" fn cune_arr_par_map_raw(
             }
             let end = (start + chunk_len).min(len);
             let data = Arc::clone(&shared_in);
-            handles.push(thread::spawn(move || {
+            handles.push((start, thread::spawn(move || {
                 let mut local = vec![0u8; (end - start) * out_elem_size];
                 for j in 0..(end - start) {
                     let i = start + j;
@@ -7949,18 +8752,20 @@ pub extern "C" fn cune_arr_par_map_raw(
                 }
                 cune_heap_shutdown();
                 local
-            }));
+            })));
         }
-        for h in handles {
+        let out_ptr = unsafe { (*out_arr).data };
+        for (start, h) in handles {
             let part = h.join().expect("parMap worker panicked");
-            out_data.extend_from_slice(&part);
+            if !part.is_empty() {
+                unsafe {
+                    ptr::copy_nonoverlapping(part.as_ptr(), out_ptr.add(start * out_elem_size), part.len());
+                }
+            }
         }
     }
     unsafe {
-        let buf = &mut *(*out_arr).buf;
-        buf.data = out_data;
-        buf.len = len;
-        buf.refresh_raw();
+        (*out_arr).len = len;
     }
     out_arr
 }
@@ -7976,8 +8781,9 @@ pub extern "C" fn cune_arr_par_map_str_out(
         return out_arr;
     }
     let (len, in_elem_size, in_data) = unsafe {
-        let buf = &*(*a).buf;
-        (buf.len, buf.elem_size, std::slice::from_raw_parts(buf.raw_data, buf.len * buf.elem_size).to_vec())
+        let arr = &*a;
+        let es = arr.elem_size();
+        (arr.len, es, std::slice::from_raw_parts(arr.data, arr.len * es).to_vec())
     };
     if len == 0 {
         return out_arr;
@@ -8444,13 +9250,14 @@ pub extern "C" fn cune_io_read_all_bytes_raw(
         Ok(_) => {
             let arr = cune_arr_new_cap(8, bytes.len());
             unsafe {
-                let buf = &mut *(*arr).buf;
-                let dst = buf.raw_data as *mut i64;
-                for (i, b) in bytes.iter().enumerate() {
-                    *dst.add(i) = *b as i64;
+                let a = &mut *arr;
+                if !bytes.is_empty() {
+                    let dst = a.data as *mut i64;
+                    for (i, b) in bytes.iter().enumerate() {
+                        *dst.add(i) = *b as i64;
+                    }
+                    a.len = bytes.len();
                 }
-                buf.len = bytes.len();
-                buf.sync_data_len();
                 *ok = true;
             }
             arr
@@ -8478,13 +9285,13 @@ pub extern "C" fn cune_io_write_bytes(a: *mut CuneArr) {
         return;
     }
     unsafe {
-        let buf = &*(*a).buf;
-        if buf.elem_size != 8 {
+        let arr = &*a;
+        if arr.elem_size() != 8 {
             cune_panic(c"io.writeBytes expects a [int] array".as_ptr());
         }
-        let ptrs = buf.raw_data as *const i64;
-        let mut bytes = Vec::with_capacity(buf.len);
-        for i in 0..buf.len {
+        let ptrs = arr.data as *const i64;
+        let mut bytes = Vec::with_capacity(arr.len);
+        for i in 0..arr.len {
             bytes.push((*ptrs.add(i) & 0xFF) as u8);
         }
         let mut out = std::io::stdout();
@@ -8578,10 +9385,10 @@ fn read_str_arr(a: *mut CuneArr) -> Vec<String> {
     }
     let mut out = Vec::new();
     unsafe {
-        let buf = &*(*a).buf;
-        out.reserve(buf.len);
-        let base = buf.raw_data as *const *const c_char;
-        for i in 0..buf.len {
+        let arr = &*a;
+        out.reserve(arr.len);
+        let base = arr.data as *const *const c_char;
+        for i in 0..arr.len {
             let p = *base.add(i);
             out.push(cstr_to_str(p).to_string());
         }
@@ -9156,28 +9963,26 @@ pub extern "C" fn cune_ffi_write_f64_buf(addr: i64, arr: *mut CuneArr) {
         return;
     }
     unsafe {
-        let buf = &*(*arr).buf;
-        let bytes = buf.len * std::mem::size_of::<f64>();
+        let a = &*arr;
+        let bytes = a.len * std::mem::size_of::<f64>();
         if bytes > 0 {
-            ptr::copy_nonoverlapping(buf.raw_data, addr as usize as *mut u8, bytes);
+            ptr::copy_nonoverlapping(a.data, addr as usize as *mut u8, bytes);
         }
     }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cune_ffi_read_f64_buf(addr: i64, count: i64) -> *mut CuneArr {
-    let out = cune_arr_new(std::mem::size_of::<f64>());
     if addr == 0 || count <= 0 {
-        return out;
+        return cune_arr_new(std::mem::size_of::<f64>());
     }
     let n = count as usize;
+    let out = cune_arr_new_cap(std::mem::size_of::<f64>(), n);
     let bytes = n * std::mem::size_of::<f64>();
     unsafe {
-        let buf = &mut *(*out).buf;
-        buf.data.resize(bytes, 0);
-        buf.refresh_raw();
-        ptr::copy_nonoverlapping(addr as usize as *const u8, buf.raw_data, bytes);
-        buf.len = n;
+        let a = &mut *out;
+        ptr::copy_nonoverlapping(addr as usize as *const u8, a.data, bytes);
+        a.len = n;
     }
     out
 }
@@ -9188,10 +9993,10 @@ pub extern "C" fn cune_ffi_write_u32_buf(addr: i64, arr: *mut CuneArr) {
         return;
     }
     unsafe {
-        let buf = &*(*arr).buf;
+        let a = &*arr;
         let dst = addr as usize as *mut u32;
-        let src = buf.raw_data as *const i64;
-        for i in 0..buf.len {
+        let src = a.data as *const i64;
+        for i in 0..a.len {
             *dst.add(i) = *src.add(i) as u32;
         }
     }

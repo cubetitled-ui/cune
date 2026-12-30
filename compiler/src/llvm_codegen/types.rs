@@ -32,6 +32,7 @@ impl LlvmCodegen {
                         return LTy::Res(Box::new(LTy::Str));
                     }
                     ("fs", "readBytes") | ("io", "readBytes") => return LTy::Res(Box::new(LTy::Array(Box::new(LTy::Int)))),
+                    ("Bytes", "new") | ("Bytes", "withCap") => return LTy::Bytes,
                     ("fs", "write") | ("fs", "writeText") | ("fs", "append") | ("fs", "appendText") | ("fs", "writeBytes") | ("fs", "writeInts") | ("fs", "remove") | ("fs", "removeAll")
                     | ("fs", "mkdir") | ("fs", "copy") | ("fs", "rename") | ("sys", "chdir")
                     | ("fs", "forEachLine") => {
@@ -114,11 +115,22 @@ impl LlvmCodegen {
                     "len" | "count" | "byteAt" | "byteLen" | "u64At" => LTy::Int,
                     "byteSlice" => LTy::Str,
                     "bytes" => LTy::Array(Box::new(LTy::Int)),
+                    "toBytes" => LTy::Bytes,
                     "find" | "findFrom" => LTy::Opt(Box::new(LTy::Int)),
                     "trim" | "strip" | "upper" | "lower" | "replace" | "repeat" | "reverse"
                     | "slice" | "padLeft" | "padRight" => LTy::Str,
                     "split" | "chars" | "lines" => LTy::Array(Box::new(LTy::Str)),
                     _ => LTy::Bool,
+                };
+            }
+            if ot == LTy::Bytes {
+                return match field.as_str() {
+                    "len" => LTy::Int,
+                    "isEmpty" => LTy::Bool,
+                    "pop" => LTy::Opt(Box::new(LTy::Int)),
+                    "slice" => LTy::Bytes,
+                    "toStr" => LTy::Res(Box::new(LTy::Str)),
+                    _ => LTy::Void,
                 };
             }
             if let LTy::Array(inner) = ot {
@@ -248,6 +260,7 @@ impl LlvmCodegen {
             }
             Expr::Index { object, .. } => match self.infer_lty(object) {
                 LTy::Array(inner) => *inner,
+                LTy::Bytes => LTy::Int,
                 LTy::Map(_, val) => *val,
                 LTy::Str => LTy::Str,
                 _ => LTy::Int,

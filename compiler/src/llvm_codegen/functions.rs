@@ -174,7 +174,7 @@ impl LlvmCodegen {
             f.params
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| !p.is_var)
+                .filter(|(_, p)| !p.is_var && !Self::stmts_mutate_arr_len_or_reassign(&f.body, &p.name))
                 .map(|(idx, p)| (p.name.clone(), idx))
                 .collect()
         } else {
@@ -185,7 +185,6 @@ impl LlvmCodegen {
         self.loop_stack.clear();
         self.grow_str_vars = Self::compute_grow_str_vars(&f.body);
         self.consume_lines_calls = Self::collect_consume_lines_calls(&f.body);
-        self.scratch_split_calls = Self::collect_scratch_split_calls(&f.body);
         self.push_env(); // scope 0: self + params
 
         let fn_name = match owner {
@@ -243,6 +242,8 @@ impl LlvmCodegen {
             self.fn_defers.push((fp, Expr::Int(0, crate::lexer::Span { line: 0, col: 0 })));
         }
 
+        // Run after params/self are bound so `infer_lty` sees their types.
+        self.scratch_split_calls = self.collect_scratch_split_calls(&f.body);
         // Scope 1: function-local variables.
         self.push_env();
         self.emit_stmts(&f.body);
@@ -363,7 +364,7 @@ impl LlvmCodegen {
                 let _ = writeln!(self.body, "  {ov} = load {}, ptr {}", slot.ty.ir_ty(), slot.ptr);
                 self.emit_opt_release_val(&ov, &slot.ty);
             }
-            LTy::Array(_) => {
+            LTy::Array(_) | LTy::Bytes => {
                 let v = self.reg();
                 let _ = writeln!(self.body, "  {v} = load ptr, ptr {}", slot.ptr);
                 let _ = writeln!(self.body, "  call void @cune_arr_free(ptr {v})");
@@ -559,7 +560,7 @@ impl LlvmCodegen {
                 self.emit_opt_retain_val(val, ty);
                 val.to_string()
             }
-            LTy::Array(_) => {
+            LTy::Array(_) | LTy::Bytes => {
                 let r = self.reg();
                 let _ = writeln!(self.body, "  {r} = call ptr @cune_arr_clone(ptr {val})");
                 r
@@ -595,7 +596,7 @@ impl LlvmCodegen {
                 let _ = writeln!(self.body, "  call void @cune_release(ptr {p})");
             }
             LTy::Opt(_) => self.emit_opt_release_val(val, ty),
-            LTy::Array(_) => {
+            LTy::Array(_) | LTy::Bytes => {
                 let _ = writeln!(self.body, "  call void @cune_arr_free(ptr {val})");
             }
             LTy::Set(e) => {
@@ -613,13 +614,13 @@ impl LlvmCodegen {
     }
 
     pub(super) fn emit_ref_field_assign(&mut self, fp: &str, fty: &LTy, value: &Expr, op: &AssignOp) -> bool {
-        if !matches!(fty, LTy::Array(_) | LTy::Set(_) | LTy::Map(_, _)) {
+        if !matches!(fty, LTy::Array(_) | LTy::Bytes | LTy::Set(_) | LTy::Map(_, _)) {
             return false;
         }
         let mut rhs = self.emit_expr(value, Some(fty));
         if matches!(value, Expr::Ident(_, _) | Expr::Field { .. } | Expr::Index { .. }) {
             let cf = match fty {
-                LTy::Array(_) => "cune_arr_clone".to_string(),
+                LTy::Array(_) | LTy::Bytes => "cune_arr_clone".to_string(),
                 LTy::Set(e) => format!("{}_clone", Self::set_kind(e.as_ref()).0),
                 LTy::Map(k, _) => if **k == LTy::Int { "cune_imap_clone" } else { "cune_map_clone" }.to_string(),
                 _ => unreachable!(),
@@ -637,7 +638,7 @@ impl LlvmCodegen {
         };
         let old = self.reg();
         let ff = match fty {
-            LTy::Array(_) => "cune_arr_free".to_string(),
+            LTy::Array(_) | LTy::Bytes => "cune_arr_free".to_string(),
             LTy::Set(e) => format!("{}_free", Self::set_kind(e.as_ref()).0),
             LTy::Map(k, _) => if **k == LTy::Int { "cune_imap_free" } else { "cune_map_free" }.to_string(),
             _ => unreachable!(),

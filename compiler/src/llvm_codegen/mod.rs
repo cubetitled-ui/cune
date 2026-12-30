@@ -31,6 +31,7 @@ enum LTy {
     Class(String),
     Trait(String),
     Array(Box<LTy>),
+    Bytes,
     Set(Box<LTy>),
     Map(Box<LTy>, Box<LTy>),
     Chan(Box<LTy>),
@@ -89,6 +90,7 @@ impl LTy {
                 "float" => LTy::Float,
                 "bool" => LTy::Bool,
                 "str" => LTy::Str,
+                "Bytes" => LTy::Bytes,
                 "Path" => LTy::Path,
                 "File" => LTy::File,
                 "Error" => LTy::Error,
@@ -120,6 +122,7 @@ impl LTy {
             | LTy::File
             | LTy::Class(_)
             | LTy::Array(_)
+            | LTy::Bytes
             | LTy::Set(_)
             | LTy::Map(_, _)
             | LTy::Chan(_)
@@ -179,7 +182,6 @@ struct LocalSlot {
 #[derive(Clone)]
 pub(super) struct HoistedFieldArrView {
     arr_ptr: String,
-    buf: String,
     data: String,
     len: String,
     iter: String,
@@ -213,7 +215,7 @@ pub struct LlvmCodegen {
     active_iter_guards: Vec<(String, &'static str, &'static str, String)>,
     in_bounds_vars: HashMap<String, HashSet<String>>,
     in_bounds_offset_vars: HashMap<String, HashSet<String>>,
-    in_bounds_pos_offset: HashMap<String, HashSet<String>>,
+    in_bounds_pos_offset: HashMap<String, HashMap<String, i64>>,
     in_bounds_affine: HashSet<(String /* arr */, String /* idx */, String /* base */)>,
     in_bounds_affine_exprs: Vec<(String /* arr */, String /* idx */, Expr /* base */)>,
     in_bounds_sub_vars: HashSet<(String /* arr */, String /* idx */, String /* off_var */)>,
@@ -228,12 +230,15 @@ pub struct LlvmCodegen {
     /// Hoisted non-negative pure-ASCII byte lengths for immutable `str` variables
     /// (`0` if the string is non-ASCII, so `icmp ult idx, alen` is always false).
     hoisted_ascii_lens: HashMap<String, String>,
+    /// Hoisted byte lengths for immutable `str` variables in loops:
+    /// `name -> (s_ptr_reg, byte_len_reg)`.
+    hoisted_str_byte_lens: HashMap<String, (String, String)>,
     arr_alias_meta: HashMap<String, String>,
     meta_counter: usize,
     meta_defs: String,
     likely_prof_id: Option<usize>,
     unlikely_prof_id: Option<usize>,
-    arr_tbaa_ids: Option<[usize; 8]>,
+    arr_tbaa_ids: Option<[usize; 7]>,
     flat_write_safe: HashMap<String, HashSet<String>>,
     grow_str_vars: HashSet<String>,
     consume_lines_calls: HashSet<usize>,
@@ -271,7 +276,8 @@ pub struct LlvmCodegen {
 const RT_DECLS: &str = r#"target triple = "x86_64-pc-linux-gnu"
 @.cune_empty2 = private unnamed_addr constant [2 x i8] zeroinitializer
 
-%CuneObjHeader = type { i32, i32, i64, ptr }
+%CuneNoGcHeader = type { i32, i32 }
+%CuneObjHeader = type { i32, i32, i32, i32 }
 %CuneClosure = type { %CuneObjHeader, ptr }
 %CuneTypeDesc = type { ptr, ptr, ptr, i1, i1, i64 }
 %CuneTrait = type { ptr, ptr }
@@ -305,7 +311,7 @@ declare ptr @cune_fmt_bool(i1 zeroext)
 declare ptr @cune_fmt_str(ptr)
 declare ptr @cune_fmt_str_debug(ptr)
 declare void @cune_assert(i1 zeroext, ptr)
-declare i64 @cune_str_pool_len()
+declare i64 @cune_str_pool_len() nounwind willreturn
 declare ptr @cune_str_cat(ptr, ptr)
 declare ptr @cune_str_cat_unique(ptr, ptr)
 declare ptr @cune_str_cat_unique_lit_int(ptr, ptr, i64)
@@ -318,9 +324,12 @@ declare i1 @cune_str_char_eq(ptr, i64, ptr, i64) nounwind willreturn
 declare i1 @cune_str_char_eq_lit(ptr, i64, i32) nounwind willreturn
 declare i64 @cune_str_cmp(ptr, ptr) memory(read) nounwind willreturn
 declare i64 @cune_str_len(ptr) nounwind willreturn
-declare i64 @cune_str_byte_len(ptr) nounwind willreturn
+declare i64 @cune_str_byte_len(ptr) memory(read) nounwind willreturn
 declare i64 @cune_str_ascii_len(ptr) nounwind willreturn
 declare ptr @cune_str_trim(ptr)
+declare ptr @cune_str_dup_owned(ptr)
+declare void @cune_str_free_owned(ptr)
+@CUNE_GC_FAST_OK = external global i8
 declare ptr @cune_str_upper(ptr)
 declare ptr @cune_str_lower(ptr)
 declare i1 @cune_str_contains(ptr, ptr) memory(read) nounwind willreturn
@@ -343,6 +352,8 @@ declare ptr @cune_str_pad_right(ptr, i64, ptr)
 declare i64 @cune_str_count(ptr, ptr)
 declare ptr @cune_str_chars(ptr)
 declare ptr @cune_str_bytes(ptr)
+declare noalias nonnull ptr @cune_str_to_bytes(ptr)
+declare ptr @cune_bytes_to_str_raw(ptr, ptr, ptr)
 declare ptr @cune_str_lines(ptr)
 declare ptr @cune_str_lines_inplace(ptr)
 declare i1 @cune_str_lines_inplace_init(ptr, ptr, ptr)
@@ -393,6 +404,7 @@ declare double @llvm.log10.f64(double)
 declare double @llvm.sin.f64(double)
 declare double @llvm.cos.f64(double)
 declare double @llvm.pow.f64(double, double)
+declare i64 @llvm.ctlz.i64(i64, i1 immarg)
 declare void @cune_println_str(ptr)
 declare void @cune_println_int(i64)
 declare void @cune_println_float(double)
@@ -401,12 +413,12 @@ declare i64 @cune_parse_int_raw(ptr, ptr)
 declare double @cune_parse_float_raw(ptr, ptr)
 declare noalias nonnull ptr @cune_alloc_obj(i64, ptr)
 declare noalias nonnull ptr @cune_alloc_obj_nogc_unzeroed(i64, ptr)
-declare void @cune_retain(ptr)
-declare void @cune_release(ptr)
-declare void @cune_unlink_release(ptr)
-declare void @cune_link_field(ptr, ptr)
-declare i64 @cune_str_pool_mark()
-declare void @cune_str_pool_reset(i64)
+declare void @cune_retain(ptr) nounwind willreturn
+declare void @cune_release(ptr) nounwind willreturn
+declare void @cune_unlink_release(ptr) nounwind willreturn
+declare void @cune_link_field(ptr, ptr) nounwind willreturn
+declare i64 @cune_str_pool_mark() nounwind willreturn
+declare void @cune_str_pool_reset(i64) nounwind willreturn
 declare ptr @cune_str_buf_new(i64)
 declare void @cune_str_buf_push_cstr(ptr, ptr)
 declare void @cune_str_buf_push_bytes(ptr, ptr, i64)
@@ -420,15 +432,15 @@ declare void @cune_heap_shutdown()
 declare noalias nonnull ptr @cune_arr_new(i64)
 declare noalias nonnull ptr @cune_arr_new_arr()
 declare noalias nonnull ptr @cune_arr_new_obj()
-declare ptr @cune_arr_clone(ptr)
-declare void @cune_arr_free(ptr)
+declare noalias ptr @cune_arr_clone(ptr) nounwind willreturn
+declare void @cune_arr_free(ptr) nounwind willreturn
 declare void @cune_arr_visit(ptr, ptr, ptr)
 declare i32 @cune_arr_rc(ptr) memory(read) nounwind willreturn
 declare i64 @cune_arr_len(ptr) memory(read) nounwind willreturn
 declare ptr @cune_arr_data(ptr) memory(read) nounwind willreturn
 declare i64 @cune_arr_check_index(ptr, i64) memory(read)
-declare void @cune_arr_iter_enter(ptr)
-declare void @cune_arr_iter_exit(ptr)
+declare void @cune_arr_iter_enter(ptr) nounwind willreturn
+declare void @cune_arr_iter_exit(ptr) nounwind willreturn
 declare void @cune_arr_push_raw(ptr, ptr)
 declare void @cune_arr_push_i64(ptr, i64)
 declare void @cune_arr_push_ptr(ptr, ptr)
@@ -475,7 +487,7 @@ declare void @cune_oset_heap_attach(ptr)
 declare void @cune_oset_heap_detach(ptr)
 declare noalias nonnull ptr @cune_map_new(i64)
 declare noalias nonnull ptr @cune_map_new_obj()
-declare ptr @cune_map_clone(ptr)
+declare noalias ptr @cune_map_clone(ptr) nounwind willreturn
 declare void @cune_map_free(ptr)
 declare void @cune_map_set_raw(ptr, ptr, ptr)
 declare i1 @cune_map_get_raw(ptr, ptr, ptr)
@@ -488,11 +500,11 @@ declare i64 @cune_map_len(ptr) memory(read) nounwind willreturn
 declare ptr @cune_map_keys(ptr)
 declare ptr @cune_map_values(ptr)
 declare void @cune_map_visit(ptr, ptr, ptr)
-declare void @cune_map_iter_enter(ptr)
-declare void @cune_map_iter_exit(ptr)
+declare void @cune_map_iter_enter(ptr) nounwind willreturn
+declare void @cune_map_iter_exit(ptr) nounwind willreturn
 declare noalias nonnull ptr @cune_imap_new(i64)
 declare noalias nonnull ptr @cune_imap_new_obj()
-declare ptr @cune_imap_clone(ptr)
+declare noalias ptr @cune_imap_clone(ptr) nounwind willreturn
 declare void @cune_imap_free(ptr)
 declare void @cune_imap_set_raw(ptr, i64, ptr)
 declare i1 @cune_imap_get_raw(ptr, i64, ptr)
@@ -507,10 +519,10 @@ declare i64 @cune_imap_len(ptr) memory(read) nounwind willreturn
 declare ptr @cune_imap_keys(ptr)
 declare ptr @cune_imap_values(ptr)
 declare void @cune_imap_visit(ptr, ptr, ptr)
-declare void @cune_imap_iter_enter(ptr)
-declare void @cune_imap_iter_exit(ptr)
-declare ptr @cune_set_new()
-declare ptr @cune_set_clone(ptr)
+declare void @cune_imap_iter_enter(ptr) nounwind willreturn
+declare void @cune_imap_iter_exit(ptr) nounwind willreturn
+declare noalias nonnull ptr @cune_set_new() nounwind willreturn
+declare noalias ptr @cune_set_clone(ptr) nounwind willreturn
 declare void @cune_set_free(ptr)
 declare void @cune_set_add(ptr, ptr)
 declare i1 @cune_set_remove(ptr, ptr)
@@ -519,12 +531,12 @@ declare ptr @cune_set_union(ptr, ptr)
 declare ptr @cune_set_intersect(ptr, ptr)
 declare ptr @cune_set_diff(ptr, ptr)
 declare i1 @cune_set_contains(ptr, ptr)
-declare i64 @cune_set_len(ptr)
+declare i64 @cune_set_len(ptr) nounwind willreturn
 declare ptr @cune_set_values(ptr)
-declare void @cune_set_iter_enter(ptr)
-declare void @cune_set_iter_exit(ptr)
-declare ptr @cune_iset_new()
-declare ptr @cune_iset_clone(ptr)
+declare void @cune_set_iter_enter(ptr) nounwind willreturn
+declare void @cune_set_iter_exit(ptr) nounwind willreturn
+declare noalias nonnull ptr @cune_iset_new() nounwind willreturn
+declare noalias ptr @cune_iset_clone(ptr) nounwind willreturn
 declare void @cune_iset_free(ptr)
 declare void @cune_iset_add(ptr, i64)
 declare i1 @cune_iset_remove(ptr, i64)
@@ -533,12 +545,12 @@ declare ptr @cune_iset_union(ptr, ptr)
 declare ptr @cune_iset_intersect(ptr, ptr)
 declare ptr @cune_iset_diff(ptr, ptr)
 declare i1 @cune_iset_contains(ptr, i64)
-declare i64 @cune_iset_len(ptr)
+declare i64 @cune_iset_len(ptr) nounwind willreturn
 declare ptr @cune_iset_values(ptr)
-declare void @cune_iset_iter_enter(ptr)
-declare void @cune_iset_iter_exit(ptr)
-declare ptr @cune_fset_new()
-declare ptr @cune_fset_clone(ptr)
+declare void @cune_iset_iter_enter(ptr) nounwind willreturn
+declare void @cune_iset_iter_exit(ptr) nounwind willreturn
+declare noalias nonnull ptr @cune_fset_new() nounwind willreturn
+declare noalias ptr @cune_fset_clone(ptr) nounwind willreturn
 declare void @cune_fset_free(ptr)
 declare void @cune_fset_add(ptr, double)
 declare i1 @cune_fset_remove(ptr, double)
@@ -547,12 +559,12 @@ declare ptr @cune_fset_union(ptr, ptr)
 declare ptr @cune_fset_intersect(ptr, ptr)
 declare ptr @cune_fset_diff(ptr, ptr)
 declare i1 @cune_fset_contains(ptr, double)
-declare i64 @cune_fset_len(ptr)
+declare i64 @cune_fset_len(ptr) nounwind willreturn
 declare ptr @cune_fset_values(ptr)
-declare void @cune_fset_iter_enter(ptr)
-declare void @cune_fset_iter_exit(ptr)
-declare ptr @cune_oset_new()
-declare ptr @cune_oset_clone(ptr)
+declare void @cune_fset_iter_enter(ptr) nounwind willreturn
+declare void @cune_fset_iter_exit(ptr) nounwind willreturn
+declare noalias nonnull ptr @cune_oset_new() nounwind willreturn
+declare noalias ptr @cune_oset_clone(ptr) nounwind willreturn
 declare void @cune_oset_free(ptr)
 declare void @cune_oset_add(ptr, ptr)
 declare i1 @cune_oset_remove(ptr, ptr)
@@ -562,10 +574,10 @@ declare ptr @cune_oset_intersect(ptr, ptr)
 declare ptr @cune_oset_diff(ptr, ptr)
 declare void @cune_oset_visit(ptr, ptr, ptr)
 declare i1 @cune_oset_contains(ptr, ptr)
-declare i64 @cune_oset_len(ptr)
+declare i64 @cune_oset_len(ptr) nounwind willreturn
 declare ptr @cune_oset_values(ptr)
-declare void @cune_oset_iter_enter(ptr)
-declare void @cune_oset_iter_exit(ptr)
+declare void @cune_oset_iter_enter(ptr) nounwind willreturn
+declare void @cune_oset_iter_exit(ptr) nounwind willreturn
 declare void @cune_sys_init(i32, ptr)
 declare void @cune_set_single_threaded()
 declare ptr @cune_sys_args()
@@ -655,9 +667,11 @@ declare ptr @cune_json_prettify(ptr)
 declare ptr @cune_chan_new(i64)
 declare void @cune_chan_set_capacity(ptr, i64)
 declare ptr @cune_chan_new_obj()
-declare ptr @cune_chan_clone(ptr)
+declare noalias ptr @cune_chan_clone(ptr) nounwind willreturn
 declare void @cune_chan_send_raw(ptr, ptr)
 declare i1 @cune_chan_recv_raw(ptr, ptr)
+declare void @cune_chan_send_i64(ptr, i64)
+declare i64 @cune_chan_recv_i64(ptr, ptr)
 declare void @cune_chan_send_str(ptr, ptr)
 declare i1 @cune_chan_recv_str(ptr, ptr)
 declare void @cune_chan_close(ptr)
@@ -665,7 +679,7 @@ declare void @cune_chan_release(ptr)
 declare ptr @cune_spawn_chan(ptr, ptr)
 declare ptr @cune_spawn_chan2(ptr, ptr, ptr)
 declare void @cune_join(ptr)
-declare ptr @cune_sb_new()
+declare noalias nonnull ptr @cune_sb_new() nounwind willreturn
 declare void @cune_sb_push(ptr, ptr)
 declare void @cune_sb_push_json_str(ptr, ptr)
 declare void @cune_sb_push_csv_field(ptr, ptr)
@@ -729,6 +743,7 @@ impl LlvmCodegen {
             hoisted_ascii_strs: HashMap::new(),
             hoisted_ascii_chars: HashMap::new(),
             hoisted_ascii_lens: HashMap::new(),
+            hoisted_str_byte_lens: HashMap::new(),
             arr_alias_meta: HashMap::new(),
             meta_counter: 0,
             meta_defs: String::new(),
@@ -841,6 +856,10 @@ impl LlvmCodegen {
             let s = &stmts[i];
             if i + 1 < stmts.len() && self.try_emit_fused_map_update(s, &stmts[i + 1]) {
                 i += 2;
+                continue;
+            }
+            if let Some(consumed) = self.try_emit_fused_pipeline_stmts(&stmts[i..]) {
+                i += consumed;
                 continue;
             }
             let can_borrow = match s {
@@ -1012,9 +1031,9 @@ impl LlvmCodegen {
         format!(", !prof !{id}")
     }
 
-    /// Lazily emit TBAA metadata tags separating `CuneArr.buf`, each `ArrBuf` header field,
-    /// and array element storage (`[buf_slot, raw_data, len, iter, rc, cap, elem]`).
-    fn arr_tbaa_ids(&mut self) -> [usize; 8] {
+    /// Lazily emit TBAA metadata tags separating each `CuneArr` header field
+    /// and array element storage (`[raw_data, len, iter, rc, cap, elem, class_field]`).
+    fn arr_tbaa_ids(&mut self) -> [usize; 7] {
         if let Some(ids) = self.arr_tbaa_ids {
             return ids;
         }
@@ -1022,7 +1041,6 @@ impl LlvmCodegen {
         self.meta_counter += 1;
         let _ = writeln!(self.meta_defs, "!{root} = !{{!\"cune_tbaa\"}}");
         let names = [
-            "arr_buf_slot",
             "arr_raw_data",
             "arr_len",
             "arr_iter",
@@ -1031,7 +1049,7 @@ impl LlvmCodegen {
             "arr_elem",
             "class_field",
         ];
-        let mut ids = [0usize; 8];
+        let mut ids = [0usize; 7];
         for (i, nm) in names.iter().enumerate() {
             let ty_id = self.meta_counter;
             let tag_id = self.meta_counter + 1;
@@ -1050,10 +1068,10 @@ impl LlvmCodegen {
     }
 
     /// TBAA tag for primitive class-field loads/stores. Distinct from the
-    /// ArrBuf/array-element tags so LLVM can hoist field array pointers/lengths
+    /// CuneArr/array-element tags so LLVM can hoist field array pointers/lengths
     /// out of loops that write array elements through the same class.
     fn tbaa_class_md(&mut self) -> String {
-        let id = self.arr_tbaa_ids()[7];
+        let id = self.arr_tbaa_ids()[6];
         format!(", !tbaa !{id}")
     }
 
@@ -1426,19 +1444,43 @@ impl LlvmCodegen {
                     if matches!(object.as_ref(), Expr::Ident(n, _) if n == local) {
                         return false;
                     }
-                    if matches!(object.as_ref(), Expr::Ident(n, _) if n == arr)
-                        && matches!(
-                            field.as_str(),
-                            "append" | "pop" | "clear" | "remove" | "insert" | "swap"
-                                | "resize" | "sort" | "reverse" | "extend"
-                        )
-                    {
+                    // Reject mutating methods on ANY variable (could alias `arr`)
+                    // and arbitrary user methods that could mutate via aliases/globals.
+                    if matches!(
+                        field.as_str(),
+                        "append" | "pop" | "clear" | "remove" | "insert" | "push" | "swap"
+                            | "resize" | "sort" | "reverse" | "extend" | "set" | "add"
+                    ) {
+                        return false;
+                    }
+                    if !matches!(
+                        field.as_str(),
+                        "len" | "isEmpty" | "get" | "has" | "contains" | "startsWith"
+                            | "endsWith" | "find" | "findFrom" | "indexOf" | "count"
+                            | "trim" | "trimStart" | "trimEnd" | "strip" | "upper" | "lower"
+                            | "slice" | "byteAt" | "charAt" | "parseInt" | "parseFloat"
+                            | "sqrt" | "sin" | "cos" | "tan" | "abs" | "min" | "max"
+                            | "floor" | "ceil" | "round" | "clamp"
+                    ) {
                         return false;
                     }
                     if !Self::expr_safe_borrow(object, local, arr, ro_self) {
                         return false;
                     }
-                } else if !Self::expr_safe_borrow(callee, local, arr, ro_self) {
+                } else if is_ro_self_call {
+                    // verified by caller's ro_self param check
+                } else if matches!(
+                    callee.as_ref(),
+                    Expr::Ident(fname, _)
+                        if matches!(
+                            fname.as_str(),
+                            "len" | "int" | "float" | "bool" | "str" | "print" | "println"
+                                | "eprint" | "eprintln" | "assert" | "abs" | "min" | "max"
+                                | "parseInt" | "parseFloat"
+                        )
+                ) {
+                    // pure / non-mutating builtin
+                } else {
                     return false;
                 }
                 args.iter().enumerate().all(|(ai, a)| {
@@ -1508,24 +1550,7 @@ impl LlvmCodegen {
                     match target {
                         Expr::Ident(n, _) if n == local || n == arr => return false,
                         Expr::Ident(_, _) => {}
-                        Expr::Index { object, index, .. } => {
-                            if matches!(object.as_ref(), Expr::Ident(n, _) if n == arr || n == local) {
-                                return false;
-                            }
-                            if !Self::expr_safe_borrow(object, local, arr, ro_self)
-                                || !Self::expr_safe_borrow(index, local, arr, ro_self)
-                            {
-                                return false;
-                            }
-                        }
-                        Expr::Field { object, .. } => {
-                            if matches!(object.as_ref(), Expr::Ident(n, _) if n == local || n == arr) {
-                                return false;
-                            }
-                            if !Self::expr_safe_borrow(object, local, arr, ro_self) {
-                                return false;
-                            }
-                        }
+                        Expr::Index { .. } | Expr::Field { .. } => return false,
                         _ => return false,
                     }
                     if !Self::expr_safe_borrow(value, local, arr, ro_self) {
@@ -1686,12 +1711,27 @@ impl LlvmCodegen {
             }
         }
 
-        // Emit class struct types & field indices (24-byte header at index 0).
+        // Emit class struct types & field indices:
+        // 16-byte %CuneObjHeader for GC-tracked classes (needs_gc && !is_send),
+        // 8-byte %CuneNoGcHeader for !needs_gc || is_send classes.
+        let class_list: Vec<ClassDecl> = prog
+            .items
+            .iter()
+            .filter_map(|it| if let Item::Class(c) = it { Some(c.clone()) } else { None })
+            .collect();
+        self.compute_class_needs_gc(&class_list);
         for item in &prog.items {
             if let Item::Class(c) = item {
-                let mut ftypes = vec!["%CuneObjHeader".to_string()];
+                let is_send = self.has_concurrency && self.sendable_classes.contains(&c.name);
+                let needs_gc = self.class_needs_gc.get(&c.name).copied().unwrap_or(true);
+                let (hdr_ty, hdr_size) = if needs_gc && !is_send {
+                    ("%CuneObjHeader", 16usize)
+                } else {
+                    ("%CuneNoGcHeader", 8usize)
+                };
+                let mut ftypes = vec![hdr_ty.to_string()];
                 let mut fmap = HashMap::new();
-                let mut byte_off = 24usize;
+                let mut byte_off = hdr_size;
                 for (i, f) in c.header_fields.iter().chain(c.body_fields.iter()).enumerate() {
                     let ty = self.lty(&f.ty);
                     let falign = match ty {
@@ -1711,12 +1751,6 @@ impl LlvmCodegen {
         }
 
         // Emit class runtime hooks (visit, drop, DESC, debug, ctor).
-        let class_list: Vec<ClassDecl> = prog
-            .items
-            .iter()
-            .filter_map(|it| if let Item::Class(c) = it { Some(c.clone()) } else { None })
-            .collect();
-        self.compute_class_needs_gc(&class_list);
         for c in &class_list {
             self.emit_class_hooks(c);
             self.emit_class_debug(c);
@@ -1849,16 +1883,26 @@ impl LlvmCodegen {
             out.push_str(&format!("i16 {b}"));
         }
         out.push_str("]\n");
-        out.push_str(
-            "\ndefine internal void @cune_retain_fast(ptr %p) alwaysinline {\n\
+        let lp = self.likely_prof_meta();
+        let _ = writeln!(
+            out,
+            "\ndefine internal void @cune_retain_fast(ptr %p) alwaysinline nounwind willreturn {{\n\
 entry:\n\
   %nn = icmp ne ptr %p, null\n\
-  br i1 %nn, label %chk, label %done\n\
+  br i1 %nn, label %chk, label %done{lp}\n\
 chk:\n\
   %fp = getelementptr inbounds i8, ptr %p, i64 4\n\
   %fl = load i32, ptr %fp\n\
-  %ok = icmp eq i32 %fl, 268435456\n\
-  br i1 %ok, label %fast, label %slow\n\
+  %tm = and i32 %fl, 1879048192\n\
+  %ok = icmp eq i32 %tm, 268435456\n\
+  br i1 %ok, label %fast, label %chk_gc{lp}\n\
+chk_gc:\n\
+  %sf = and i32 %fl, 1610612736\n\
+  %not_sf = icmp eq i32 %sf, 0\n\
+  %gok = load i8, ptr @CUNE_GC_FAST_OK\n\
+  %gok1 = icmp ne i8 %gok, 0\n\
+  %gc_ok = and i1 %not_sf, %gok1\n\
+  br i1 %gc_ok, label %fast, label %slow{lp}\n\
 fast:\n\
   %rc = load i32, ptr %p\n\
   %n = add i32 %rc, 1\n\
@@ -1869,20 +1913,28 @@ slow:\n\
   ret void\n\
 done:\n\
   ret void\n\
-}\n\
-define internal void @cune_release_fast(ptr %p) alwaysinline {\n\
+}}\n\
+define internal void @cune_release_fast(ptr %p) alwaysinline nounwind willreturn {{\n\
 entry:\n\
   %nn = icmp ne ptr %p, null\n\
-  br i1 %nn, label %chk, label %done\n\
+  br i1 %nn, label %chk, label %done{lp}\n\
 chk:\n\
   %fp = getelementptr inbounds i8, ptr %p, i64 4\n\
   %fl = load i32, ptr %fp\n\
-  %ok1 = icmp eq i32 %fl, 268435456\n\
-  br i1 %ok1, label %chk_rc, label %slow\n\
+  %tm = and i32 %fl, 1879048192\n\
+  %ok1 = icmp eq i32 %tm, 268435456\n\
+  br i1 %ok1, label %chk_rc, label %chk_gc{lp}\n\
+chk_gc:\n\
+  %sf = and i32 %fl, 1610612736\n\
+  %not_sf = icmp eq i32 %sf, 0\n\
+  %gok = load i8, ptr @CUNE_GC_FAST_OK\n\
+  %gok1 = icmp ne i8 %gok, 0\n\
+  %gc_ok = and i1 %not_sf, %gok1\n\
+  br i1 %gc_ok, label %chk_rc, label %slow{lp}\n\
 chk_rc:\n\
   %rc = load i32, ptr %p\n\
   %gt1 = icmp ugt i32 %rc, 1\n\
-  br i1 %gt1, label %fast, label %slow\n\
+  br i1 %gt1, label %fast, label %slow{lp}\n\
 fast:\n\
   %n = sub i32 %rc, 1\n\
   store i32 %n, ptr %p\n\
@@ -1892,20 +1944,21 @@ slow:\n\
   ret void\n\
 done:\n\
   ret void\n\
-}\n\
-define internal void @cune_unlink_release_fast(ptr %p) alwaysinline {\n\
+}}\n\
+define internal void @cune_unlink_release_fast(ptr %p) alwaysinline nounwind willreturn {{\n\
 entry:\n\
   %nn = icmp ne ptr %p, null\n\
-  br i1 %nn, label %chk, label %done\n\
+  br i1 %nn, label %chk, label %done{lp}\n\
 chk:\n\
   %fp = getelementptr inbounds i8, ptr %p, i64 4\n\
   %fl = load i32, ptr %fp\n\
-  %ok1 = icmp eq i32 %fl, 268435456\n\
-  br i1 %ok1, label %chk_rc, label %slow\n\
+  %tm = and i32 %fl, 1879048192\n\
+  %ok1 = icmp eq i32 %tm, 268435456\n\
+  br i1 %ok1, label %chk_rc, label %slow{lp}\n\
 chk_rc:\n\
   %rc = load i32, ptr %p\n\
   %gt1 = icmp ugt i32 %rc, 1\n\
-  br i1 %gt1, label %fast, label %slow\n\
+  br i1 %gt1, label %fast, label %slow{lp}\n\
 fast:\n\
   %n = sub i32 %rc, 1\n\
   store i32 %n, ptr %p\n\
@@ -1915,7 +1968,7 @@ slow:\n\
   ret void\n\
 done:\n\
   ret void\n\
-}\n",
+}}"
         );
         out.push('\n');
         out.push_str(&self.globals);

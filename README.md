@@ -56,7 +56,7 @@ CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path compiler/Cargo.toml
 CARGO_PROFILE_RELEASE_OPT_LEVEL=1 cargo test --manifest-path cune/Cargo.toml --release -j 1
 ```
 
-Last check (2026-12-29): compiler **1 unit + 162 integration tests passed**; `cune` **9 unit + 9 CLI tests passed**. Detailed benchmark numbers and caveats are in the wiki [Benchmarks](https://github.com/cubetitled-ui/cune/wiki/Benchmarks) page.
+Last check (2026-12-29): compiler **1 unit + 182 integration tests passed** (163 compiler tests + 19 soundness regressions); `cune` **9 unit + 9 CLI tests passed**. Detailed benchmark numbers and caveats are in the wiki [Benchmarks](https://github.com/cubetitled-ui/cune/wiki/Benchmarks) page.
 
 ## Version
 

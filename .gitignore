@@ -35,6 +35,15 @@
 /bench/honest_extra/
 /bench/suite/__pycache__/
 
+# Research lab generated binaries, IR files, logs and Python caches
+/bench/research_lab/build/
+/bench/research_lab/results/
+/bench/research_lab/__pycache__/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
 # Local demo packages and their build output
 /packages/
 

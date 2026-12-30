@@ -8,3 +8,7 @@ license = "MPL-2.0"
 name = "cune_rt"
 crate-type = ["staticlib"]
 path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1

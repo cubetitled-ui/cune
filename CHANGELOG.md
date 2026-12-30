@@ -8,6 +8,16 @@ All notable changes to cune are recorded here. Versions use
 
 ### Added
 
+- Soundness hardening and 19 regression tests in
+  `compiler/tests/soundness_regressions.rs`: string-pool aliasing, loop
+  bounds/overflow, `spawn` type checks, cross-thread string messages,
+  `Map.values` for non-8-byte values, sort comparator mutation and fallible
+  returns.
+- `Channel<int>` codegen now calls `cune_chan_send_i64` /
+  `cune_chan_recv_i64` instead of the generic raw path.
+- Permanent `Bytes` integration test (`e2e_bytes_type_asan`); fallible values
+  in string interpolation now print as `ok: ...` / `error: ...` instead of
+  producing invalid LLVM IR.
 - Local `const` inside functions as an immutable local binding.
 - `print`, `eprint`, `format("%s")` and `str()` for printable `Optional` and
   `Fallible` values (`null`, `ok: <value>`, `error: <message>`).

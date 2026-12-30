@@ -42,6 +42,7 @@ impl LlvmCodegen {
             LTy::Float => TypeExpr::Named("float".into(), vec![]),
             LTy::Bool => TypeExpr::Named("bool".into(), vec![]),
             LTy::Str => TypeExpr::Named("str".into(), vec![]),
+            LTy::Bytes => TypeExpr::Named("Bytes".into(), vec![]),
             LTy::Path => TypeExpr::Named("Path".into(), vec![]),
             LTy::File => TypeExpr::Named("File".into(), vec![]),
             LTy::Error => TypeExpr::Named("Error".into(), vec![]),
@@ -75,7 +76,7 @@ impl LlvmCodegen {
 
     pub(super) fn emit_capture_store(&mut self, out: &mut String, fp: &str, val: &str, ty: &LTy) {
         match ty {
-            LTy::Array(_) => {
+            LTy::Array(_) | LTy::Bytes => {
                 let r = self.reg();
                 let _ = writeln!(out, "  {r} = call ptr @cune_arr_clone(ptr {val})");
                 if let Some(af) = Self::col_heap_attach_fn(ty) {
@@ -177,7 +178,7 @@ impl LlvmCodegen {
                 let _ = writeln!(out, "  {p} = extractvalue %CuneTrait {val}, 0");
                 let _ = writeln!(out, "  call void @cune_unlink_release(ptr {p})");
             }
-            LTy::Array(_) => {
+            LTy::Array(_) | LTy::Bytes => {
                 if let Some(df) = Self::col_heap_detach_fn(ty) {
                     let _ = writeln!(out, "  call void @{df}(ptr {val})");
                 }
@@ -298,9 +299,9 @@ impl LlvmCodegen {
         let result_name = format!("@__closure_{id}");
         let desc_name = format!("@__closure_{id}_DESC");
 
-        // Struct layout: header (24) + fn ptr (8) + captures (8-byte aligned each).
+        // Struct layout: header (16) + fn ptr (8) + captures (8-byte aligned each).
         let mut ftypes = vec!["%CuneObjHeader".to_string(), "ptr".to_string()];
-        let mut byte_off = 32usize;
+        let mut byte_off = 24usize;
         for (_, slot) in &captures {
             let falign = match slot.ty {
                 LTy::Bool => 1,
@@ -614,6 +615,143 @@ impl LlvmCodegen {
             return result_name;
         }
         obj
+    }
+
+    /// Emit a standalone internal function for a zero-capture lambda (no closure
+    /// struct, no `%env` pointer, no heap allocation).
+    pub(super) fn emit_zero_cap_lambda_fn(
+        &mut self,
+        fn_name: &str,
+        linkage_prefix: &str,
+        fn_attrs: &str,
+        params: &[LambdaParam],
+        param_tys: &[LTy],
+        ret_ty: &LTy,
+        ret: Option<&TypeExpr>,
+        ret_fallible: bool,
+        body: &[Stmt],
+        is_expr: bool,
+    ) {
+        let outer_body = std::mem::take(&mut self.body);
+        let saved_env = std::mem::take(&mut self.env);
+        let saved_loops = std::mem::take(&mut self.loop_stack);
+        let saved_guards = std::mem::take(&mut self.active_iter_guards);
+        let saved_lambda_ret = std::mem::take(&mut self.lambda_ret_stack);
+        let saved_ret = self.current_fn_ret.clone();
+        let saved_is_main = self.is_main;
+        let saved_terminated = self.terminated;
+        let saved_extra = std::mem::take(&mut *self.extra_types.borrow_mut());
+        let saved_defers = std::mem::take(&mut self.fn_defers);
+        let saved_defer_total = self.fn_defer_total;
+        let saved_defer_cursor = self.fn_defer_cursor;
+        let saved_scratch_split = self.use_scratch_split;
+        let saved_grow_str = std::mem::take(&mut self.grow_str_vars);
+
+        self.current_fn_ret = if ret_fallible {
+            if let Some(r) = ret {
+                RetType::FallibleValue(r.clone())
+            } else {
+                RetType::FallibleUnit
+            }
+        } else if *ret_ty == LTy::Void {
+            RetType::Unit
+        } else {
+            RetType::Value(Self::lty_to_type_expr(ret_ty))
+        };
+        self.is_main = false;
+        self.terminated = false;
+        self.env.clear();
+        self.loop_stack.clear();
+        self.active_iter_guards.clear();
+        self.lambda_ret_stack.clear();
+
+        let sig_params: Vec<String> = param_tys
+            .iter()
+            .enumerate()
+            .map(|(i, pt)| format!("{} %param_{i}", pt.ir_ty()))
+            .collect();
+        let attrs = if fn_attrs.is_empty() {
+            String::new()
+        } else {
+            format!(" {fn_attrs}")
+        };
+        let _ = writeln!(
+            self.body,
+            "define {linkage_prefix} {} {fn_name}({}){attrs} {{",
+            ret_ty.ir_ty(),
+            sig_params.join(", ")
+        );
+        let _ = writeln!(self.body, "entry:");
+        self.push_env();
+        for (i, (p, pt)) in params.iter().zip(param_tys.iter()).enumerate() {
+            let ap = self.reg();
+            let _ = writeln!(self.body, "  {ap} = alloca {}", pt.ir_ty());
+            let _ = writeln!(self.body, "  store {} %param_{i}, ptr {ap}", pt.ir_ty());
+            self.bind_slot(p.name.clone(), ap, pt.clone());
+        }
+
+        let mut defer_exprs = Vec::new();
+        Self::collect_defers(body, &mut defer_exprs);
+        self.fn_defers.clear();
+        self.fn_defer_total = defer_exprs.len();
+        self.fn_defer_cursor = 0;
+        for _ in &defer_exprs {
+            let fp = self.reg();
+            let _ = writeln!(self.body, "  {fp} = alloca i1");
+            let _ = writeln!(self.body, "  store i1 false, ptr {fp}");
+            self.fn_defers.push((fp, Expr::Int(0, crate::lexer::Span { line: 0, col: 0 })));
+        }
+
+        self.push_env();
+        for (i, s) in body.iter().enumerate() {
+            if self.terminated {
+                break;
+            }
+            if is_expr && i + 1 == body.len() {
+                if let Stmt::Expr(e, _) = s {
+                    if *ret_ty == LTy::Void || *ret_ty == LTy::UnitRes {
+                        self.emit_expr(e, None);
+                    } else {
+                        self.emit_return(Some(e));
+                    }
+                    continue;
+                }
+            }
+            self.emit_stmt(s);
+        }
+        if !self.terminated {
+            self.emit_run_defers();
+            self.emit_all_local_releases();
+            if *ret_ty == LTy::Void {
+                let _ = writeln!(self.body, "  ret void");
+            } else if *ret_ty == LTy::UnitRes {
+                let _ = writeln!(self.body, "  ret %CuneUnitRes {{ i1 true, ptr null }}");
+            } else {
+                let _ = writeln!(self.body, "  ret {} zeroinitializer", ret_ty.ir_ty());
+            }
+        }
+        self.pop_env();
+        self.pop_env();
+        let _ = writeln!(self.body, "}}\n");
+
+        let fn_text = std::mem::take(&mut self.body);
+
+        self.body = outer_body;
+        self.env = saved_env;
+        self.loop_stack = saved_loops;
+        self.active_iter_guards = saved_guards;
+        self.lambda_ret_stack = saved_lambda_ret;
+        self.current_fn_ret = saved_ret;
+        self.is_main = saved_is_main;
+        self.terminated = saved_terminated;
+        *self.extra_types.borrow_mut() = saved_extra;
+        self.fn_defers = saved_defers;
+        self.fn_defer_total = saved_defer_total;
+        self.fn_defer_cursor = saved_defer_cursor;
+        self.use_scratch_split = saved_scratch_split;
+        self.grow_str_vars = saved_grow_str;
+
+        self.defs.push_str(&fn_text);
     }
 
     /// `expr?`: unwrap a fallible/optional value; on failure return early from the
@@ -985,7 +1123,10 @@ impl LlvmCodegen {
         }
 
         let len = self.reg();
+        let data = self.reg();
+        let tb_elem = self.tbaa_arr_md(5);
         let _ = writeln!(self.body, "  {len} = call i64 @cune_arr_len(ptr {guard_arr})");
+        let _ = writeln!(self.body, "  {data} = call ptr @cune_arr_data(ptr {guard_arr})");
         let iptr = self.reg();
         let _ = writeln!(self.body, "  {iptr} = alloca i64");
         let _ = writeln!(self.body, "  store i64 0, ptr {iptr}");
@@ -1002,12 +1143,10 @@ impl LlvmCodegen {
         let _ = writeln!(self.body, "  br i1 {cmp}, label %{bd}, label %{end_l}");
         let _ = writeln!(self.body, "{bd}:");
         self.terminated = false;
-        let data = self.reg();
         let ep = self.reg();
         let ev = self.reg();
-        let _ = writeln!(self.body, "  {data} = call ptr @cune_arr_data(ptr {guard_arr})");
         let _ = writeln!(self.body, "  {ep} = getelementptr inbounds {}, ptr {data}, i64 {cur}", elem_ty.ir_ty());
-        let _ = writeln!(self.body, "  {ev} = load {}, ptr {ep}", elem_ty.ir_ty());
+        let _ = writeln!(self.body, "  {ev} = load {}, ptr {ep}{tb_elem}", elem_ty.ir_ty());
         let old_acc = self.reg();
         let _ = writeln!(self.body, "  {old_acc} = load {}, ptr {acc_p}", acc_ty.ir_ty());
 
@@ -1111,6 +1250,934 @@ impl LlvmCodegen {
         let out = self.reg();
         let _ = writeln!(self.body, "  {out} = load {}, ptr {acc_p}", acc_ty.ir_ty());
         out
+    }
+
+    // ── Pipeline loop fusion (.map / .filter -> .reduce / .count / ...) ────
+
+    fn is_pipe_copy_scalar(ty: &LTy) -> bool {
+        matches!(ty, LTy::Int | LTy::Float | LTy::Bool | LTy::Enum(_))
+    }
+
+    fn pipe_is_pure_math_call(callee: &Expr, has_math_shadow: bool) -> bool {
+        if has_math_shadow {
+            return false;
+        }
+        let Expr::Field { object, field, .. } = callee else {
+            return false;
+        };
+        matches!(object.as_ref(), Expr::Ident(m, _) if m == "math")
+            && matches!(
+                field.as_str(),
+                "abs"
+                    | "min"
+                    | "max"
+                    | "clamp"
+                    | "sqrt"
+                    | "floor"
+                    | "ceil"
+                    | "round"
+                    | "trunc"
+                    | "exp"
+                    | "log"
+                    | "log2"
+                    | "log10"
+                    | "sin"
+                    | "cos"
+                    | "tan"
+                    | "asin"
+                    | "acos"
+                    | "atan"
+                    | "atan2"
+                    | "hypot"
+                    | "pow"
+                    | "sign"
+                    | "deg"
+                    | "rad"
+            )
+    }
+
+    fn pipe_expr_is_pure(
+        e: &Expr,
+        local_lets: &HashSet<String>,
+        allow_div_mod: bool,
+        has_math_shadow: bool,
+    ) -> bool {
+        match e {
+            Expr::Int(..)
+            | Expr::Float(..)
+            | Expr::Bool(..)
+            | Expr::Null(..)
+            | Expr::Str(..)
+            | Expr::Ident(..)
+            | Expr::EnumShorthand(..) => true,
+            Expr::InterpStr(segs, _) => segs.iter().all(|sg| match sg {
+                InterpSegment::Text(_) => true,
+                InterpSegment::Expr { expr, .. } => {
+                    Self::pipe_expr_is_pure(expr, local_lets, allow_div_mod, has_math_shadow)
+                }
+            }),
+            Expr::Unary { expr, .. } => {
+                Self::pipe_expr_is_pure(expr, local_lets, allow_div_mod, has_math_shadow)
+            }
+            Expr::Binary { op, lhs, rhs, .. } => {
+                if !allow_div_mod && matches!(op, BinOp::Div | BinOp::Mod) {
+                    let safe_rhs = match rhs.as_ref() {
+                        Expr::Int(d, _) => *d != 0 && *d != -1,
+                        Expr::Float(f, _) => *f != 0.0,
+                        _ => false,
+                    };
+                    if !safe_rhs {
+                        return false;
+                    }
+                }
+                Self::pipe_expr_is_pure(lhs, local_lets, allow_div_mod, has_math_shadow)
+                    && Self::pipe_expr_is_pure(rhs, local_lets, allow_div_mod, has_math_shadow)
+            }
+            Expr::ChainedCmp { first, ops, .. } => {
+                Self::pipe_expr_is_pure(first, local_lets, allow_div_mod, has_math_shadow)
+                    && ops.iter().all(|(_, x)| {
+                        Self::pipe_expr_is_pure(x, local_lets, allow_div_mod, has_math_shadow)
+                    })
+            }
+            Expr::Field { object, .. } => {
+                Self::pipe_expr_is_pure(object, local_lets, allow_div_mod, has_math_shadow)
+            }
+            Expr::Index { object, index, .. } => {
+                Self::pipe_expr_is_pure(object, local_lets, allow_div_mod, has_math_shadow)
+                    && Self::pipe_expr_is_pure(index, local_lets, allow_div_mod, has_math_shadow)
+            }
+            Expr::Range { start, end, .. } => {
+                Self::pipe_expr_is_pure(start, local_lets, allow_div_mod, has_math_shadow)
+                    && Self::pipe_expr_is_pure(end, local_lets, allow_div_mod, has_math_shadow)
+            }
+            Expr::Call { callee, args, .. } => {
+                Self::pipe_is_pure_math_call(callee, has_math_shadow)
+                    && args.iter().all(|a| {
+                        Self::pipe_expr_is_pure(&a.value, local_lets, allow_div_mod, has_math_shadow)
+                    })
+            }
+            Expr::Switch { scrutinee, arms, .. } => {
+                Self::pipe_expr_is_pure(scrutinee, local_lets, allow_div_mod, has_math_shadow)
+                    && arms.iter().all(|arm| {
+                        Self::pipe_expr_is_pure(&arm.body, local_lets, allow_div_mod, has_math_shadow)
+                    })
+            }
+            Expr::If { cond, then_body, else_body, .. } => {
+                if !Self::pipe_expr_is_pure(cond, local_lets, allow_div_mod, has_math_shadow) {
+                    return false;
+                }
+                let mut t_locals = local_lets.clone();
+                let mut e_locals = local_lets.clone();
+                Self::pipe_stmts_are_pure(then_body, &mut t_locals, allow_div_mod, has_math_shadow)
+                    && Self::pipe_stmts_are_pure(else_body, &mut e_locals, allow_div_mod, has_math_shadow)
+            }
+            // Reject Or/Try/New/Lambda/Array/Set/Map/Slice conservatively.
+            Expr::Or { .. }
+            | Expr::Try { .. }
+            | Expr::New { .. }
+            | Expr::Lambda { .. }
+            | Expr::Array(..)
+            | Expr::Set(..)
+            | Expr::Map(..)
+            | Expr::Slice { .. } => false,
+        }
+    }
+
+    fn pipe_stmts_are_pure(
+        stmts: &[Stmt],
+        local_lets: &mut HashSet<String>,
+        allow_div_mod: bool,
+        has_math_shadow: bool,
+    ) -> bool {
+        for s in stmts {
+            match s {
+                Stmt::Let { name, init, .. } => {
+                    if !Self::pipe_expr_is_pure(init, local_lets, allow_div_mod, has_math_shadow) {
+                        return false;
+                    }
+                    local_lets.insert(name.clone());
+                }
+                Stmt::Assign { target, value, .. } => {
+                    let Expr::Ident(n, _) = target else {
+                        return false;
+                    };
+                    if !local_lets.contains(n)
+                        || !Self::pipe_expr_is_pure(value, local_lets, allow_div_mod, has_math_shadow)
+                    {
+                        return false;
+                    }
+                }
+                Stmt::Expr(e, _) => {
+                    if !Self::pipe_expr_is_pure(e, local_lets, allow_div_mod, has_math_shadow) {
+                        return false;
+                    }
+                }
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    if !Self::pipe_expr_is_pure(cond, local_lets, allow_div_mod, has_math_shadow) {
+                        return false;
+                    }
+                    let mut tl = local_lets.clone();
+                    if !Self::pipe_stmts_are_pure(then_body, &mut tl, allow_div_mod, has_math_shadow) {
+                        return false;
+                    }
+                    if let Some(eb) = else_body {
+                        let mut el = local_lets.clone();
+                        if !Self::pipe_stmts_are_pure(eb, &mut el, allow_div_mod, has_math_shadow) {
+                            return false;
+                        }
+                    }
+                }
+                Stmt::IfLet { name, expr, then_body, else_body, .. } => {
+                    if !Self::pipe_expr_is_pure(expr, local_lets, allow_div_mod, has_math_shadow) {
+                        return false;
+                    }
+                    let mut tl = local_lets.clone();
+                    tl.insert(name.clone());
+                    if !Self::pipe_stmts_are_pure(then_body, &mut tl, allow_div_mod, has_math_shadow) {
+                        return false;
+                    }
+                    if let Some(eb) = else_body {
+                        let mut el = local_lets.clone();
+                        if !Self::pipe_stmts_are_pure(eb, &mut el, allow_div_mod, has_math_shadow) {
+                            return false;
+                        }
+                    }
+                }
+                // Reject Return, Fail, Defer, Arena, Break, Continue, ForWhile, ForIn.
+                Stmt::Return(..)
+                | Stmt::Fail(..)
+                | Stmt::Defer(..)
+                | Stmt::Arena(..)
+                | Stmt::Break(..)
+                | Stmt::Continue(..)
+                | Stmt::ForWhile { .. }
+                | Stmt::ForIn { .. } => return false,
+            }
+        }
+        true
+    }
+
+    fn pipe_lambda_is_pure(
+        lam: &Expr,
+        expected_params: usize,
+        allow_div_mod: bool,
+        has_math_shadow: bool,
+    ) -> bool {
+        let Expr::Lambda { params, ret_fallible, body, is_expr, .. } = lam else {
+            return false;
+        };
+        if *ret_fallible || params.len() != expected_params {
+            return false;
+        }
+        if !*is_expr && expected_params == 1 && !body.is_empty() {
+            // Only non-forEach sinks require `is_expr` (checked by caller).
+        }
+        let mut locals: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
+        let has_math = has_math_shadow || params.iter().any(|p| p.name == "math");
+        Self::pipe_stmts_are_pure(body, &mut locals, allow_div_mod, has_math)
+    }
+
+    /// Peel nested `.map(lambda)` / `.filter(lambda)` stages off `expr`.
+    fn extract_pipe_stages<'a>(mut expr: &'a Expr) -> (&'a Expr, Vec<(bool, &'a Expr)>) {
+        // bool: true = map, false = filter
+        let mut rev = Vec::new();
+        while let Expr::Call { callee, args, .. } = expr {
+            let Expr::Field { object, field, .. } = callee.as_ref() else {
+                break;
+            };
+            if args.len() != 1 || !matches!(args[0].value, Expr::Lambda { .. }) {
+                break;
+            }
+            match field.as_str() {
+                "map" => rev.push((true, &args[0].value)),
+                "filter" => rev.push((false, &args[0].value)),
+                _ => break,
+            }
+            expr = object.as_ref();
+        }
+        rev.reverse();
+        (expr, rev)
+    }
+
+    fn emit_pipe_stage_body(
+        &mut self,
+        params: &[LambdaParam],
+        param_vals: &[(String, LTy)],
+        body: &[Stmt],
+        is_expr: bool,
+        out_ty: Option<&LTy>,
+    ) -> Option<String> {
+        let mut bound_slots = Vec::with_capacity(param_vals.len());
+        self.push_env();
+        let base_extra = self.extra_types.borrow().len();
+        for (p, (val, ty)) in params.iter().zip(param_vals.iter()) {
+            let ap = self.reg();
+            let owned = self.emit_val_own_retain(val, ty);
+            let _ = writeln!(self.body, "  {ap} = alloca {}", ty.ir_ty());
+            let _ = writeln!(self.body, "  store {} {owned}, ptr {ap}", ty.ir_ty());
+            self.bind_slot(p.name.clone(), ap, ty.clone());
+            self.extra_types.borrow_mut().push((p.name.clone(), ty.clone()));
+            bound_slots.push(p.name.clone());
+        }
+        let _ = bound_slots;
+
+        let res = if let Some(rt) = out_ty {
+            if is_expr && body.len() == 1 {
+                if let Stmt::Expr(e, _) = &body[0] {
+                    let actual = self.infer_lty(e);
+                    let raw = if matches!(rt, LTy::Opt(_)) {
+                        self.emit_opt_wrap(e, rt)
+                    } else {
+                        self.emit_expr(e, Some(rt))
+                    };
+                    let mut v = self.coerce_val_to_lty(raw, &actual, rt);
+                    if Self::is_borrowed_class_expr(e) {
+                        v = self.emit_val_own_retain(&v, rt);
+                    }
+                    Some(v)
+                } else {
+                    None
+                }
+            } else {
+                let res_slot = self.reg();
+                let _ = writeln!(self.body, "  {res_slot} = alloca {}", rt.ir_ty());
+                let _ = writeln!(self.body, "  store {} zeroinitializer, ptr {res_slot}", rt.ir_ty());
+                for (i, s) in body.iter().enumerate() {
+                    if self.terminated {
+                        break;
+                    }
+                    if is_expr && i + 1 == body.len() {
+                        if let Stmt::Expr(e, _) = s {
+                            let actual = self.infer_lty(e);
+                            let raw = if matches!(rt, LTy::Opt(_)) {
+                                self.emit_opt_wrap(e, rt)
+                            } else {
+                                self.emit_expr(e, Some(rt))
+                            };
+                            if !self.terminated {
+                                let mut v = self.coerce_val_to_lty(raw, &actual, rt);
+                                if Self::is_borrowed_class_expr(e) {
+                                    v = self.emit_val_own_retain(&v, rt);
+                                }
+                                let _ = writeln!(self.body, "  store {} {v}, ptr {res_slot}", rt.ir_ty());
+                            }
+                            continue;
+                        }
+                    }
+                    self.emit_stmt(s);
+                }
+                let v = self.reg();
+                let _ = writeln!(self.body, "  {v} = load {}, ptr {res_slot}", rt.ir_ty());
+                Some(v)
+            }
+        } else {
+            for s in body {
+                if self.terminated {
+                    break;
+                }
+                self.emit_stmt(s);
+            }
+            None
+        };
+
+        self.emit_top_scope_releases();
+        self.extra_types.borrow_mut().truncate(base_extra);
+        self.pop_env();
+        res
+    }
+
+    fn emit_fused_pipeline(
+        &mut self,
+        root_expr: &Expr,
+        root_elem: &LTy,
+        inter_stages: &[(bool, &Expr)], // (is_map, lam)
+        sink_field: &str,
+        sink_args: &[CallArg],
+    ) -> Option<(String, LTy)> {
+        if !Self::is_pipe_copy_scalar(root_elem) {
+            return None;
+        }
+        let has_math_shadow = self.lookup_slot("math").is_some();
+        let is_short_circuit = matches!(sink_field, "any" | "all" | "find");
+        let allow_div_mod = !is_short_circuit;
+
+        // Validate sink first.
+        let (sink_lam, reduce_init): (&Expr, Option<&Expr>) = match sink_field {
+            "reduce" if sink_args.len() == 2 => (&sink_args[1].value, Some(&sink_args[0].value)),
+            "count" | "any" | "all" | "find" | "map" | "filter" | "forEach"
+                if sink_args.len() == 1 =>
+            {
+                (&sink_args[0].value, None)
+            }
+            _ => return None,
+        };
+        let sink_params_expected = if reduce_init.is_some() { 2 } else { 1 };
+        let Expr::Lambda {
+            params: sink_params,
+            ret: sink_ret_ann,
+            body: sink_body,
+            is_expr: sink_is_expr,
+            ..
+        } = sink_lam
+        else {
+            return None;
+        };
+        if !Self::pipe_lambda_is_pure(sink_lam, sink_params_expected, allow_div_mod, has_math_shadow) {
+            return None;
+        }
+        if sink_field != "forEach" && !*sink_is_expr {
+            return None;
+        }
+
+        // Validate all intermediate stages and compute element types before emitting any IR.
+        let mut stage_plans: Vec<(bool, &Expr, LTy, LTy)> = Vec::with_capacity(inter_stages.len());
+        let mut cur_ty = root_elem.clone();
+        for &(is_map, lam) in inter_stages {
+            if !Self::pipe_lambda_is_pure(lam, 1, allow_div_mod, has_math_shadow) {
+                return None;
+            }
+            let Expr::Lambda { params, ret, body, is_expr, .. } = lam else {
+                return None;
+            };
+            if !*is_expr {
+                return None;
+            }
+            let p_ty = params
+                .first()
+                .and_then(|p| p.ty.as_ref())
+                .map(|t| self.lty(t))
+                .unwrap_or_else(|| cur_ty.clone());
+            if !Self::is_pipe_copy_scalar(&p_ty) {
+                return None;
+            }
+            let out_ty = if is_map {
+                let ot = ret
+                    .as_ref()
+                    .map(|t| self.lty(t))
+                    .unwrap_or_else(|| self.infer_lambda_body_ret(params, &[p_ty.clone()], body, *is_expr));
+                if !Self::is_pipe_copy_scalar(&ot) {
+                    return None;
+                }
+                ot
+            } else {
+                let pt = ret
+                    .as_ref()
+                    .map(|t| self.lty(t))
+                    .unwrap_or_else(|| self.infer_lambda_body_ret(params, &[p_ty.clone()], body, *is_expr));
+                if pt != LTy::Bool {
+                    return None;
+                }
+                cur_ty.clone()
+            };
+            stage_plans.push((is_map, lam, p_ty, out_ty.clone()));
+            cur_ty = out_ty;
+        }
+
+        // Must have at least 2 total stages (inter_stages + sink).
+        if stage_plans.is_empty() {
+            return None;
+        }
+
+        let sink_p_ty = sink_params
+            .get(if reduce_init.is_some() { 1 } else { 0 })
+            .and_then(|p| p.ty.as_ref())
+            .map(|t| self.lty(t))
+            .unwrap_or_else(|| cur_ty.clone());
+        let acc_ty_opt = reduce_init.map(|init_e| self.infer_lty(init_e));
+        let sink_out_ty = match sink_field {
+            "reduce" => acc_ty_opt.clone().unwrap(),
+            "count" => LTy::Int,
+            "any" | "all" => {
+                let pt = sink_ret_ann
+                    .as_ref()
+                    .map(|t| self.lty(t))
+                    .unwrap_or_else(|| self.infer_lambda_body_ret(sink_params, &[sink_p_ty.clone()], sink_body, *sink_is_expr));
+                if pt != LTy::Bool {
+                    return None;
+                }
+                LTy::Bool
+            }
+            "find" => {
+                let pt = sink_ret_ann
+                    .as_ref()
+                    .map(|t| self.lty(t))
+                    .unwrap_or_else(|| self.infer_lambda_body_ret(sink_params, &[sink_p_ty.clone()], sink_body, *sink_is_expr));
+                if pt != LTy::Bool {
+                    return None;
+                }
+                LTy::Opt(Box::new(cur_ty.clone()))
+            }
+            "filter" => {
+                let pt = sink_ret_ann
+                    .as_ref()
+                    .map(|t| self.lty(t))
+                    .unwrap_or_else(|| self.infer_lambda_body_ret(sink_params, &[sink_p_ty.clone()], sink_body, *sink_is_expr));
+                if pt != LTy::Bool {
+                    return None;
+                }
+                LTy::Array(Box::new(cur_ty.clone()))
+            }
+            "map" => {
+                let ot = sink_ret_ann
+                    .as_ref()
+                    .map(|t| self.lty(t))
+                    .unwrap_or_else(|| self.infer_lambda_body_ret(sink_params, &[sink_p_ty.clone()], sink_body, *sink_is_expr));
+                LTy::Array(Box::new(ot))
+            }
+            "forEach" => LTy::Void,
+            _ => return None,
+        };
+
+        // ── All gates passed! Emit fused loop IR atomically. ──
+        let acc_p = if let (Some(init_e), Some(acc_ty)) = (reduce_init, &acc_ty_opt) {
+            let init_raw = self.emit_expr(init_e, Some(acc_ty));
+            let init_v = if matches!(init_e, Expr::Ident(_, _) | Expr::Field { .. } | Expr::Index { .. })
+                || Self::is_borrowed_class_expr(init_e)
+            {
+                self.emit_val_own_retain(&init_raw, acc_ty)
+            } else {
+                init_raw
+            };
+            let ap = self.reg();
+            let _ = writeln!(self.body, "  {ap} = alloca {}", acc_ty.ir_ty());
+            let _ = writeln!(self.body, "  store {} {init_v}, ptr {ap}", acc_ty.ir_ty());
+            Some(ap)
+        } else {
+            None
+        };
+
+        let obj_v = self.emit_expr(root_expr, None);
+        let is_fresh = Self::is_fresh_arr_expr(root_expr);
+        let guard_arr = if is_fresh {
+            obj_v
+        } else {
+            let c = self.reg();
+            let _ = writeln!(self.body, "  {c} = call ptr @cune_arr_clone(ptr {obj_v})");
+            c
+        };
+        let _ = writeln!(self.body, "  call void @cune_arr_iter_enter(ptr {guard_arr})");
+        self.active_iter_guards.push((
+            guard_arr.clone(),
+            "cune_arr_iter_exit",
+            "",
+            guard_arr.clone(),
+        ));
+
+        let out_arr = if let LTy::Array(ref out_elem) = sink_out_ty {
+            let oa = self.reg();
+            if matches!(out_elem.as_ref(), LTy::Class(_) | LTy::Fn { .. }) {
+                let _ = writeln!(self.body, "  {oa} = call ptr @cune_arr_new_obj()");
+            } else if matches!(out_elem.as_ref(), LTy::Array(_)) {
+                let _ = writeln!(self.body, "  {oa} = call ptr @cune_arr_new_arr()");
+            } else {
+                let _ = writeln!(self.body, "  {oa} = call ptr @cune_arr_new(i64 {})", out_elem.size_bytes());
+            }
+            Some(oa)
+        } else {
+            None
+        };
+        let scalar_res: Option<String> = match sink_field {
+            "any" => {
+                let rp = self.reg();
+                let _ = writeln!(self.body, "  {rp} = alloca i1");
+                let _ = writeln!(self.body, "  store i1 false, ptr {rp}");
+                Some(rp)
+            }
+            "all" => {
+                let rp = self.reg();
+                let _ = writeln!(self.body, "  {rp} = alloca i1");
+                let _ = writeln!(self.body, "  store i1 true, ptr {rp}");
+                Some(rp)
+            }
+            "count" => {
+                let rp = self.reg();
+                let _ = writeln!(self.body, "  {rp} = alloca i64");
+                let _ = writeln!(self.body, "  store i64 0, ptr {rp}");
+                Some(rp)
+            }
+            "find" => {
+                let rp = self.reg();
+                let _ = writeln!(self.body, "  {rp} = alloca {}", sink_out_ty.ir_ty());
+                let _ = writeln!(self.body, "  store {} zeroinitializer, ptr {rp}", sink_out_ty.ir_ty());
+                Some(rp)
+            }
+            _ => None,
+        };
+
+        let len = self.reg();
+        let data = self.reg();
+        let tb_elem = self.tbaa_arr_md(5);
+        let _ = writeln!(self.body, "  {len} = call i64 @cune_arr_len(ptr {guard_arr})");
+        let _ = writeln!(self.body, "  {data} = call ptr @cune_arr_data(ptr {guard_arr})");
+        let iptr = self.reg();
+        let _ = writeln!(self.body, "  {iptr} = alloca i64");
+        let _ = writeln!(self.body, "  store i64 0, ptr {iptr}");
+
+        let hdr = self.lbl("pf_cond");
+        let bd = self.lbl("pf_body");
+        let step = self.lbl("pf_step");
+        let end_l = self.lbl("pf_end");
+        let _ = writeln!(self.body, "  br label %{hdr}");
+        let _ = writeln!(self.body, "{hdr}:");
+        let cur = self.reg();
+        let cmp = self.reg();
+        let _ = writeln!(self.body, "  {cur} = load i64, ptr {iptr}");
+        let _ = writeln!(self.body, "  {cmp} = icmp slt i64 {cur}, {len}");
+        let _ = writeln!(self.body, "  br i1 {cmp}, label %{bd}, label %{end_l}");
+        let _ = writeln!(self.body, "{bd}:");
+        self.terminated = false;
+
+        let slot_ty = if *root_elem == LTy::Bool { "i8" } else { root_elem.ir_ty() };
+        let ep = self.reg();
+        let ev_raw = self.reg();
+        let _ = writeln!(self.body, "  {ep} = getelementptr inbounds {slot_ty}, ptr {data}, i64 {cur}");
+        let _ = writeln!(self.body, "  {ev_raw} = load {slot_ty}, ptr {ep}{tb_elem}");
+        let mut cur_val = if *root_elem == LTy::Bool {
+            let b = self.reg();
+            let _ = writeln!(self.body, "  {b} = trunc i8 {ev_raw} to i1");
+            b
+        } else {
+            ev_raw
+        };
+        let mut cur_ty = root_elem.clone();
+
+        for (is_map, lam, p_ty, out_ty) in stage_plans {
+            let Expr::Lambda { params, body, is_expr, .. } = lam else {
+                unreachable!();
+            };
+            let av = self.coerce_val_to_lty(cur_val.clone(), &cur_ty, &p_ty);
+            if is_map {
+                cur_val = self.emit_pipe_stage_body(params, &[(av, p_ty)], body, *is_expr, Some(&out_ty))?;
+                cur_ty = out_ty;
+            } else {
+                let pred = self.emit_pipe_stage_body(params, &[(av, p_ty)], body, *is_expr, Some(&LTy::Bool))?;
+                let keep_l = self.lbl("pf_keep");
+                let _ = writeln!(self.body, "  br i1 {pred}, label %{keep_l}, label %{step}");
+                let _ = writeln!(self.body, "{keep_l}:");
+                self.terminated = false;
+            }
+        }
+
+        // Emit sink.
+        match sink_field {
+            "reduce" => {
+                let acc_ty = acc_ty_opt.as_ref().unwrap();
+                let ap = acc_p.as_ref().unwrap();
+                let old_acc = self.reg();
+                let _ = writeln!(self.body, "  {old_acc} = load {}, ptr {ap}", acc_ty.ir_ty());
+                let el_av = self.coerce_val_to_lty(cur_val, &cur_ty, &sink_p_ty);
+                let new_acc = self.emit_pipe_stage_body(
+                    sink_params,
+                    &[(old_acc.clone(), acc_ty.clone()), (el_av, sink_p_ty)],
+                    sink_body,
+                    *sink_is_expr,
+                    Some(acc_ty),
+                )?;
+                self.emit_val_own_release(&old_acc, acc_ty);
+                let _ = writeln!(self.body, "  store {} {new_acc}, ptr {ap}", acc_ty.ir_ty());
+                let _ = writeln!(self.body, "  br label %{step}");
+            }
+            "count" => {
+                let srp = scalar_res.as_ref().unwrap();
+                let av = self.coerce_val_to_lty(cur_val, &cur_ty, &sink_p_ty);
+                let pred = self.emit_pipe_stage_body(sink_params, &[(av, sink_p_ty)], sink_body, *sink_is_expr, Some(&LTy::Bool))?;
+                let inc_l = self.lbl("pf_cnt");
+                let _ = writeln!(self.body, "  br i1 {pred}, label %{inc_l}, label %{step}");
+                let _ = writeln!(self.body, "{inc_l}:");
+                let c0 = self.reg();
+                let c1 = self.reg();
+                let _ = writeln!(self.body, "  {c0} = load i64, ptr {srp}");
+                let _ = writeln!(self.body, "  {c1} = add nsw i64 {c0}, 1");
+                let _ = writeln!(self.body, "  store i64 {c1}, ptr {srp}");
+                let _ = writeln!(self.body, "  br label %{step}");
+            }
+            "any" => {
+                let srp = scalar_res.as_ref().unwrap();
+                let av = self.coerce_val_to_lty(cur_val, &cur_ty, &sink_p_ty);
+                let pred = self.emit_pipe_stage_body(sink_params, &[(av, sink_p_ty)], sink_body, *sink_is_expr, Some(&LTy::Bool))?;
+                let hit = self.lbl("pf_any");
+                let _ = writeln!(self.body, "  br i1 {pred}, label %{hit}, label %{step}");
+                let _ = writeln!(self.body, "{hit}:");
+                let _ = writeln!(self.body, "  store i1 true, ptr {srp}");
+                let _ = writeln!(self.body, "  br label %{end_l}");
+            }
+            "all" => {
+                let srp = scalar_res.as_ref().unwrap();
+                let av = self.coerce_val_to_lty(cur_val, &cur_ty, &sink_p_ty);
+                let pred = self.emit_pipe_stage_body(sink_params, &[(av, sink_p_ty)], sink_body, *sink_is_expr, Some(&LTy::Bool))?;
+                let miss = self.lbl("pf_all");
+                let _ = writeln!(self.body, "  br i1 {pred}, label %{step}, label %{miss}");
+                let _ = writeln!(self.body, "{miss}:");
+                let _ = writeln!(self.body, "  store i1 false, ptr {srp}");
+                let _ = writeln!(self.body, "  br label %{end_l}");
+            }
+            "find" => {
+                let srp = scalar_res.as_ref().unwrap();
+                let av = self.coerce_val_to_lty(cur_val.clone(), &cur_ty, &sink_p_ty);
+                let pred = self.emit_pipe_stage_body(sink_params, &[(av, sink_p_ty)], sink_body, *sink_is_expr, Some(&LTy::Bool))?;
+                let hit = self.lbl("pf_find");
+                let _ = writeln!(self.body, "  br i1 {pred}, label %{hit}, label %{step}");
+                let _ = writeln!(self.body, "{hit}:");
+                let w1 = self.reg();
+                let w2 = self.reg();
+                let _ = writeln!(self.body, "  {w1} = insertvalue {} zeroinitializer, i1 true, 0", sink_out_ty.ir_ty());
+                let _ = writeln!(self.body, "  {w2} = insertvalue {} {w1}, {} {cur_val}, 1", sink_out_ty.ir_ty(), cur_ty.ir_ty());
+                let _ = writeln!(self.body, "  store {} {w2}, ptr {srp}", sink_out_ty.ir_ty());
+                let _ = writeln!(self.body, "  br label %{end_l}");
+            }
+            "filter" => {
+                let oa = out_arr.as_ref().unwrap();
+                let av = self.coerce_val_to_lty(cur_val.clone(), &cur_ty, &sink_p_ty);
+                let pred = self.emit_pipe_stage_body(sink_params, &[(av, sink_p_ty)], sink_body, *sink_is_expr, Some(&LTy::Bool))?;
+                let keep_l = self.lbl("pf_fkeep");
+                let _ = writeln!(self.body, "  br i1 {pred}, label %{keep_l}, label %{step}");
+                let _ = writeln!(self.body, "{keep_l}:");
+                if matches!(cur_ty, LTy::Int | LTy::Float | LTy::Bool) {
+                    self.emit_arr_push_fast(oa, &cur_val, &cur_ty);
+                } else {
+                    let tmp = self.reg();
+                    let _ = writeln!(self.body, "  {tmp} = alloca {}", cur_ty.ir_ty());
+                    let _ = writeln!(self.body, "  store {} {cur_val}, ptr {tmp}", cur_ty.ir_ty());
+                    let _ = writeln!(self.body, "  call void @cune_arr_push_raw(ptr {oa}, ptr {tmp})");
+                }
+                let _ = writeln!(self.body, "  br label %{step}");
+            }
+            "map" => {
+                let oa = out_arr.as_ref().unwrap();
+                let LTy::Array(ref out_elem) = sink_out_ty else {
+                    unreachable!();
+                };
+                let av = self.coerce_val_to_lty(cur_val, &cur_ty, &sink_p_ty);
+                let rv = self.emit_pipe_stage_body(sink_params, &[(av, sink_p_ty)], sink_body, *sink_is_expr, Some(out_elem))?;
+                if matches!(
+                    out_elem.as_ref(),
+                    LTy::Int | LTy::Float | LTy::Bool | LTy::Str | LTy::Path | LTy::File
+                ) {
+                    self.emit_arr_push_fast(oa, &rv, out_elem.as_ref());
+                } else {
+                    let tmp = self.reg();
+                    let _ = writeln!(self.body, "  {tmp} = alloca {}", out_elem.ir_ty());
+                    let _ = writeln!(self.body, "  store {} {rv}, ptr {tmp}", out_elem.ir_ty());
+                    let _ = writeln!(self.body, "  call void @cune_arr_push_raw(ptr {oa}, ptr {tmp})");
+                }
+                let _ = writeln!(self.body, "  br label %{step}");
+            }
+            "forEach" => {
+                let av = self.coerce_val_to_lty(cur_val, &cur_ty, &sink_p_ty);
+                let _ = self.emit_pipe_stage_body(sink_params, &[(av, sink_p_ty)], sink_body, *sink_is_expr, None);
+                let _ = writeln!(self.body, "  br label %{step}");
+            }
+            _ => unreachable!(),
+        }
+
+        let _ = writeln!(self.body, "{step}:");
+        let cur2 = self.reg();
+        let nxt = self.reg();
+        let _ = writeln!(self.body, "  {cur2} = load i64, ptr {iptr}");
+        let _ = writeln!(self.body, "  {nxt} = add nsw i64 {cur2}, 1");
+        let _ = writeln!(self.body, "  store i64 {nxt}, ptr {iptr}");
+        let _ = writeln!(self.body, "  br label %{hdr}");
+        let _ = writeln!(self.body, "{end_l}:");
+        self.active_iter_guards.pop();
+        let _ = writeln!(self.body, "  call void @cune_arr_iter_exit(ptr {guard_arr})");
+        let _ = writeln!(self.body, "  call void @cune_arr_free(ptr {guard_arr})");
+        self.terminated = false;
+
+        let res_v = if let Some(oa) = out_arr {
+            oa
+        } else if let Some(srp) = scalar_res {
+            let out = self.reg();
+            let _ = writeln!(self.body, "  {out} = load {}, ptr {srp}", sink_out_ty.ir_ty());
+            out
+        } else if let Some(ap) = acc_p {
+            let out = self.reg();
+            let _ = writeln!(self.body, "  {out} = load {}, ptr {ap}", sink_out_ty.ir_ty());
+            out
+        } else {
+            "0".into()
+        };
+        Some((res_v, sink_out_ty))
+    }
+
+    /// Try to fuse a nested `.map`/`.filter` chain ending in `field(args)`.
+    pub(super) fn try_emit_fused_pipeline_call(
+        &mut self,
+        object: &Expr,
+        field: &str,
+        args: &[CallArg],
+    ) -> Option<(String, LTy)> {
+        let (root_expr, stages) = Self::extract_pipe_stages(object);
+        if stages.is_empty() {
+            return None;
+        }
+        let LTy::Array(root_elem) = self.infer_lty(root_expr) else {
+            return None;
+        };
+        self.emit_fused_pipeline(root_expr, root_elem.as_ref(), &stages, field, args)
+    }
+
+    /// Try to fuse consecutive single-use immutable `let` pipeline bindings
+    /// (e.g. `let s1 = xs.map(...); let s2 = s1.filter(...); let acc = s2.reduce(...);`).
+    pub(super) fn try_emit_fused_pipeline_stmts(&mut self, stmts: &[Stmt]) -> Option<usize> {
+        if stmts.len() < 2 {
+            return None;
+        }
+        let Stmt::Let { is_var: false, name: first_name, ty: first_ty, init: first_init, .. } =
+            &stmts[0]
+        else {
+            return None;
+        };
+        let (root_expr, first_stages) = Self::extract_pipe_stages(first_init);
+        if first_stages.is_empty() {
+            return None;
+        }
+        let LTy::Array(root_elem) = self.infer_lty(root_expr) else {
+            return None;
+        };
+        if !Self::is_pipe_copy_scalar(&root_elem) {
+            return None;
+        }
+        if first_ty.is_some() {
+            return None;
+        }
+        if Self::count_ident_in_stmts(&stmts[1..], first_name) != 1 {
+            return None;
+        }
+        if Self::count_ident_in_expr(root_expr, first_name) != 0
+            || first_stages.iter().any(|(_, l)| Self::count_ident_in_expr(l, first_name) != 0)
+        {
+            return None;
+        }
+
+        let mut all_stages: Vec<(bool, &Expr)> = first_stages;
+        let mut prev_name: &str = first_name.as_str();
+        let mut j = 1usize;
+
+        while j < stmts.len() {
+            match &stmts[j] {
+                Stmt::Let { is_var, name, ty, init, .. } => {
+                    // Check if this statement is another intermediate `.map`/`.filter` stage
+                    // that is itself strictly single-use in the next statement.
+                    let (sub_root, sub_stages) = Self::extract_pipe_stages(init);
+                    if !is_var
+                        && ty.is_none()
+                        && !sub_stages.is_empty()
+                        && matches!(sub_root, Expr::Ident(n, _) if n == prev_name)
+                        && j + 1 < stmts.len()
+                        && Self::count_ident_in_stmts(&stmts[j + 1..], name) == 1
+                        && Self::count_ident_in_expr(root_expr, name) == 0
+                        && all_stages.iter().all(|(_, l)| Self::count_ident_in_expr(l, name) == 0)
+                        && sub_stages.iter().all(|(_, l)| Self::count_ident_in_expr(l, name) == 0)
+                    {
+                        // Check if the next statement actually consumes `name` as a pipeline receiver.
+                        let next_consumes = match &stmts[j + 1] {
+                            Stmt::Let { init: ni, .. } | Stmt::Expr(ni, _) => {
+                                if let Expr::Call { callee, .. } = ni {
+                                    if let Expr::Field { object, field, .. } = callee.as_ref() {
+                                        let (nr, _) = Self::extract_pipe_stages(object);
+                                        matches!(nr, Expr::Ident(nn, _) if nn == name)
+                                            && matches!(
+                                                field.as_str(),
+                                                "map"
+                                                    | "filter"
+                                                    | "reduce"
+                                                    | "count"
+                                                    | "any"
+                                                    | "all"
+                                                    | "find"
+                                                    | "forEach"
+                                            )
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => false,
+                        };
+                        if next_consumes {
+                            all_stages.extend(sub_stages);
+                            prev_name = name.as_str();
+                            j += 1;
+                            continue;
+                        }
+                    }
+
+                    // Otherwise try to treat `stmts[j]` as the final sink statement.
+                    let Expr::Call { callee, args, .. } = init else {
+                        return None;
+                    };
+                    let Expr::Field { object, field, .. } = callee.as_ref() else {
+                        return None;
+                    };
+                    if !matches!(
+                        field.as_str(),
+                        "reduce" | "count" | "any" | "all" | "find" | "map" | "filter" | "forEach"
+                    ) || field == "forEach"
+                    {
+                        return None;
+                    }
+                    let (sink_root, extra_stages) = Self::extract_pipe_stages(object);
+                    if !matches!(sink_root, Expr::Ident(n, _) if n == prev_name) {
+                        return None;
+                    }
+                    all_stages.extend(extra_stages);
+                    let (res_v, out_ty) = self.emit_fused_pipeline(
+                        root_expr,
+                        root_elem.as_ref(),
+                        &all_stages,
+                        field,
+                        args,
+                    )?;
+                    if let Some(t) = ty {
+                        // Type annotation mismatch shouldn't happen after sema, but guard anyway.
+                        let ann = self.lty(t);
+                        let coerced = self.coerce_val_to_lty(res_v, &out_ty, &ann);
+                        let ap = self.reg();
+                        let _ = writeln!(self.body, "  {ap} = alloca {}", ann.ir_ty());
+                        let _ = writeln!(self.body, "  store {} {coerced}, ptr {ap}", ann.ir_ty());
+                        self.bind_slot(name.clone(), ap, ann);
+                    } else {
+                        let ap = self.reg();
+                        let _ = writeln!(self.body, "  {ap} = alloca {}", out_ty.ir_ty());
+                        let _ = writeln!(self.body, "  store {} {res_v}, ptr {ap}", out_ty.ir_ty());
+                        self.bind_slot(name.clone(), ap, out_ty);
+                    }
+                    return Some(j + 1);
+                }
+                Stmt::Expr(e, _) => {
+                    let Expr::Call { callee, args, .. } = e else {
+                        return None;
+                    };
+                    let Expr::Field { object, field, .. } = callee.as_ref() else {
+                        return None;
+                    };
+                    if !matches!(
+                        field.as_str(),
+                        "reduce" | "count" | "any" | "all" | "find" | "map" | "filter" | "forEach"
+                    ) {
+                        return None;
+                    }
+                    let (sink_root, extra_stages) = Self::extract_pipe_stages(object);
+                    if !matches!(sink_root, Expr::Ident(n, _) if n == prev_name) {
+                        return None;
+                    }
+                    all_stages.extend(extra_stages);
+                    let (res_v, out_ty) = self.emit_fused_pipeline(
+                        root_expr,
+                        root_elem.as_ref(),
+                        &all_stages,
+                        field,
+                        args,
+                    )?;
+                    self.emit_val_own_release(&res_v, &out_ty);
+                    return Some(j + 1);
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 
 }

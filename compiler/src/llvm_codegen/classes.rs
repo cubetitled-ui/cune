@@ -35,6 +35,7 @@ impl LlvmCodegen {
             | LTy::Path
             | LTy::File
             | LTy::Error
+            | LTy::Bytes
             | LTy::Enum(_)
             | LTy::UnitRes
             | LTy::Void => false,
@@ -144,7 +145,7 @@ impl LlvmCodegen {
 
     pub(super) fn ty_has_mutable_container(ty: &LTy) -> bool {
         match ty {
-            LTy::Array(_) | LTy::Map(_, _) | LTy::Set(_) => true,
+            LTy::Array(_) | LTy::Bytes | LTy::Map(_, _) | LTy::Set(_) => true,
             LTy::Opt(inner) | LTy::Res(inner) => Self::ty_has_mutable_container(inner),
             _ => false,
         }
@@ -308,7 +309,7 @@ impl LlvmCodegen {
                     let _ = writeln!(d, "  br label %{nl}");
                     let _ = writeln!(d, "{nl}:");
                 }
-                LTy::Array(_) => {
+                LTy::Array(_) | LTy::Bytes => {
                     let fp = self.reg();
                     let ch = self.reg();
                     let _ = writeln!(d, "  {fp} = getelementptr inbounds %{cn}, ptr %obj, i32 0, i32 {idx}");
@@ -346,6 +347,39 @@ impl LlvmCodegen {
                     let _ = writeln!(d, "  {fp} = getelementptr inbounds %{cn}, ptr %obj, i32 0, i32 {idx}");
                     let _ = writeln!(d, "  {ch} = load ptr, ptr {fp}");
                     let _ = writeln!(d, "  call void @cune_chan_release(ptr {ch})");
+                }
+                LTy::Str | LTy::Path if is_send == "true" => {
+                    let fp = self.reg();
+                    let sv = self.reg();
+                    let _ = writeln!(d, "  {fp} = getelementptr inbounds %{cn}, ptr %obj, i32 0, i32 {idx}");
+                    let _ = writeln!(d, "  {sv} = load ptr, ptr {fp}");
+                    let _ = writeln!(d, "  call void @cune_str_free_owned(ptr {sv})");
+                }
+                LTy::Error if is_send == "true" => {
+                    let fp = self.reg();
+                    let ev = self.reg();
+                    let msg = self.reg();
+                    let _ = writeln!(d, "  {fp} = getelementptr inbounds %{cn}, ptr %obj, i32 0, i32 {idx}");
+                    let _ = writeln!(d, "  {ev} = load %CuneError, ptr {fp}");
+                    let _ = writeln!(d, "  {msg} = extractvalue %CuneError {ev}, 0");
+                    let _ = writeln!(d, "  call void @cune_str_free_owned(ptr {msg})");
+                }
+                LTy::Opt(ref inner) if is_send == "true" && matches!(inner.as_ref(), LTy::Str | LTy::Path) => {
+                    let fp = self.reg();
+                    let optv = self.reg();
+                    let has = self.reg();
+                    let sv = self.reg();
+                    let tl = self.lbl("drps_y");
+                    let nl = self.lbl("drps_n");
+                    let _ = writeln!(d, "  {fp} = getelementptr inbounds %{cn}, ptr %obj, i32 0, i32 {idx}");
+                    let _ = writeln!(d, "  {optv} = load %CuneOpt_ptr, ptr {fp}");
+                    let _ = writeln!(d, "  {has} = extractvalue %CuneOpt_ptr {optv}, 0");
+                    let _ = writeln!(d, "  {sv} = extractvalue %CuneOpt_ptr {optv}, 1");
+                    let _ = writeln!(d, "  br i1 {has}, label %{tl}, label %{nl}");
+                    let _ = writeln!(d, "{tl}:");
+                    let _ = writeln!(d, "  call void @cune_str_free_owned(ptr {sv})");
+                    let _ = writeln!(d, "  br label %{nl}");
+                    let _ = writeln!(d, "{nl}:");
                 }
                 _ => {}
             }
@@ -454,6 +488,9 @@ impl LlvmCodegen {
             }
             LTy::Array(elem_ty) => {
                 return self.fmt_seq_into(buf, val, elem_ty, "[", ", ", "]", debug);
+            }
+            LTy::Bytes => {
+                return self.fmt_seq_into(buf, val, &LTy::Bytes, "[", ", ", "]", debug);
             }
             LTy::Set(inner) => {
                 let kind = Self::set_kind(inner).0;
@@ -679,11 +716,20 @@ impl LlvmCodegen {
         let _ = writeln!(buf, "{sep_n}:");
         let data = self.reg();
         let ep = self.reg();
-        let ev = self.reg();
         let _ = writeln!(buf, "  {data} = call ptr @cune_arr_data(ptr {val})");
-        let _ = writeln!(buf, "  {ep} = getelementptr inbounds {}, ptr {data}, i64 {iv}", elem_ty.ir_ty());
-        let _ = writeln!(buf, "  {ev} = load {}, ptr {ep}", elem_ty.ir_ty());
-        let ef = self.fmt_value_into(buf, &ev, elem_ty, debug);
+        let ef = if *elem_ty == LTy::Bytes {
+            let bv = self.reg();
+            let ev = self.reg();
+            let _ = writeln!(buf, "  {ep} = getelementptr inbounds i8, ptr {data}, i64 {iv}");
+            let _ = writeln!(buf, "  {bv} = load i8, ptr {ep}");
+            let _ = writeln!(buf, "  {ev} = zext i8 {bv} to i64");
+            self.fmt_value_into(buf, &ev, &LTy::Int, debug)
+        } else {
+            let ev = self.reg();
+            let _ = writeln!(buf, "  {ep} = getelementptr inbounds {}, ptr {data}, i64 {iv}", elem_ty.ir_ty());
+            let _ = writeln!(buf, "  {ev} = load {}, ptr {ep}", elem_ty.ir_ty());
+            self.fmt_value_into(buf, &ev, elem_ty, debug)
+        };
         let a2 = self.reg();
         let a3 = self.reg();
         let _ = writeln!(buf, "  {a2} = load ptr, ptr {acc}");
@@ -826,6 +872,33 @@ impl LlvmCodegen {
                 let cloned = self.reg();
                 let _ = writeln!(s, "  {cloned} = call ptr @cune_chan_clone(ptr %p_{})", f.name);
                 let _ = writeln!(s, "  store ptr {cloned}, ptr {fp}");
+            } else if is_send && matches!(ty, LTy::Str | LTy::Path) {
+                let dup = self.reg();
+                let _ = writeln!(s, "  {dup} = call ptr @cune_str_dup_owned(ptr %p_{})", f.name);
+                let _ = writeln!(s, "  store ptr {dup}, ptr {fp}");
+            } else if is_send && matches!(ty, LTy::Error) {
+                let msg = self.reg();
+                let dup = self.reg();
+                let err = self.reg();
+                let _ = writeln!(s, "  {msg} = extractvalue %CuneError %p_{}, 0", f.name);
+                let _ = writeln!(s, "  {dup} = call ptr @cune_str_dup_owned(ptr {msg})");
+                let _ = writeln!(s, "  {err} = insertvalue %CuneError zeroinitializer, ptr {dup}, 0");
+                let _ = writeln!(s, "  store %CuneError {err}, ptr {fp}");
+            } else if is_send && matches!(&ty, LTy::Opt(inner) if matches!(inner.as_ref(), LTy::Str | LTy::Path)) {
+                let has = self.reg();
+                let raw = self.reg();
+                let sel = self.reg();
+                let dup = self.reg();
+                let has_p = self.reg();
+                let ptr_p = self.reg();
+                let _ = writeln!(s, "  {has} = extractvalue %CuneOpt_ptr %p_{}, 0", f.name);
+                let _ = writeln!(s, "  {raw} = extractvalue %CuneOpt_ptr %p_{}, 1", f.name);
+                let _ = writeln!(s, "  {sel} = select i1 {has}, ptr {raw}, ptr null");
+                let _ = writeln!(s, "  {dup} = call ptr @cune_str_dup_owned(ptr {sel})");
+                let _ = writeln!(s, "  {has_p} = getelementptr inbounds %CuneOpt_ptr, ptr {fp}, i32 0, i32 0");
+                let _ = writeln!(s, "  {ptr_p} = getelementptr inbounds %CuneOpt_ptr, ptr {fp}, i32 0, i32 1");
+                let _ = writeln!(s, "  store i1 {has}, ptr {has_p}");
+                let _ = writeln!(s, "  store ptr {dup}, ptr {ptr_p}");
             } else {
                 if let Some(af) = Self::col_heap_attach_fn(&ty) {
                     let _ = writeln!(s, "  call void @{af}(ptr %p_{})", f.name);
@@ -836,9 +909,50 @@ impl LlvmCodegen {
         for f in &c.body_fields {
             let (idx, ty) = self.class_field_idx[cn][&f.name].clone();
             if let Some(def) = &f.default {
+                // `cune_alloc_obj` zeroes the entire object payload, so null
+                // defaults for reference/optional fields are already initialized.
+                if !nogc_fast
+                    && matches!(def, Expr::Null(_))
+                    && matches!(ty, LTy::Class(_) | LTy::Trait(_) | LTy::Opt(_))
+                {
+                    continue;
+                }
                 let fp = self.reg();
                 let _ = writeln!(s, "  {fp} = getelementptr inbounds %{cn}, ptr {obj}, i32 0, i32 {idx}");
-                self.emit_default_value(&mut s, &fp, &ty, def);
+                if is_send && matches!(ty, LTy::Str | LTy::Path) {
+                    let v = self.emit_const_expr(def, &ty);
+                    let dup = self.reg();
+                    let _ = writeln!(s, "  {dup} = call ptr @cune_str_dup_owned(ptr {v})");
+                    let _ = writeln!(s, "  store ptr {dup}, ptr {fp}");
+                } else if is_send && matches!(ty, LTy::Error) {
+                    self.emit_default_value(&mut s, &fp, &ty, def);
+                    let ev = self.reg();
+                    let msg = self.reg();
+                    let dup = self.reg();
+                    let err = self.reg();
+                    let _ = writeln!(s, "  {ev} = load %CuneError, ptr {fp}");
+                    let _ = writeln!(s, "  {msg} = extractvalue %CuneError {ev}, 0");
+                    let _ = writeln!(s, "  {dup} = call ptr @cune_str_dup_owned(ptr {msg})");
+                    let _ = writeln!(s, "  {err} = insertvalue %CuneError zeroinitializer, ptr {dup}, 0");
+                    let _ = writeln!(s, "  store %CuneError {err}, ptr {fp}");
+                } else if is_send && matches!(&ty, LTy::Opt(inner) if matches!(inner.as_ref(), LTy::Str | LTy::Path)) {
+                    self.emit_default_value(&mut s, &fp, &ty, def);
+                    let optv = self.reg();
+                    let has = self.reg();
+                    let raw = self.reg();
+                    let sel = self.reg();
+                    let dup = self.reg();
+                    let ptr_p = self.reg();
+                    let _ = writeln!(s, "  {optv} = load %CuneOpt_ptr, ptr {fp}");
+                    let _ = writeln!(s, "  {has} = extractvalue %CuneOpt_ptr {optv}, 0");
+                    let _ = writeln!(s, "  {raw} = extractvalue %CuneOpt_ptr {optv}, 1");
+                    let _ = writeln!(s, "  {sel} = select i1 {has}, ptr {raw}, ptr null");
+                    let _ = writeln!(s, "  {dup} = call ptr @cune_str_dup_owned(ptr {sel})");
+                    let _ = writeln!(s, "  {ptr_p} = getelementptr inbounds %CuneOpt_ptr, ptr {fp}, i32 0, i32 1");
+                    let _ = writeln!(s, "  store ptr {dup}, ptr {ptr_p}");
+                } else {
+                    self.emit_default_value(&mut s, &fp, &ty, def);
+                }
             }
         }
         let _ = writeln!(s, "  ret ptr {obj}");

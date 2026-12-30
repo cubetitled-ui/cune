@@ -466,9 +466,11 @@ pub fn inject_tsan_chan_happens_before(ir: &str) -> String {
     for line in ir.lines() {
         let trimmed = line.trim();
         let is_send = trimmed.starts_with("call void @cune_chan_send_raw(ptr ")
-            || trimmed.starts_with("call void @cune_chan_send_str(ptr ");
+            || trimmed.starts_with("call void @cune_chan_send_str(ptr ")
+            || trimmed.starts_with("call void @cune_chan_send_i64(ptr ");
         let is_recv = trimmed.contains("= call i1 @cune_chan_recv_raw(ptr ")
-            || trimmed.contains("= call i1 @cune_chan_recv_str(ptr ");
+            || trimmed.contains("= call i1 @cune_chan_recv_str(ptr ")
+            || trimmed.contains("= call i64 @cune_chan_recv_i64(ptr ");
         if is_send {
             if let Some(after) = trimmed.split("(ptr ").nth(1) {
                 if let Some(ch_arg) = after.split(',').next() {
