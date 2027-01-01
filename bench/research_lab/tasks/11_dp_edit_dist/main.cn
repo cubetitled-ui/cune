@@ -1,0 +1,69 @@
+import core.sys;
+
+const MOD = 1000000007;
+
+fun nextLcg(seed: int) -> int {
+    return (seed * 48271) % 2147483647;
+}
+
+fun main() {
+    let args = sys.args();
+    var n = 1200;
+    if args.len() > 1 {
+        n = int(args[1]) or 1200;
+    }
+    if n < 1 {
+        n = 1;
+    }
+    let alpha = "abcdefgh";
+    var seed = 314159265;
+
+    var aParts: [str] = [];
+    var bParts: [str] = [];
+    aParts.reserve(n);
+    bParts.reserve(n);
+    for i in 0..n {
+        seed = nextLcg(seed);
+        aParts.append(alpha[seed % 8]);
+    }
+    for i in 0..n {
+        seed = nextLcg(seed);
+        bParts.append(alpha[seed % 8]);
+    }
+    let a = aParts.join("");
+    let b = bParts.join("");
+
+    var prev: [int] = [];
+    var cur: [int] = [];
+    prev.reserve(n + 1);
+    cur.reserve(n + 1);
+    for j in 0..=n {
+        prev.append(j);
+        cur.append(0);
+    }
+
+    for i in 1..=n {
+        cur[0] = i;
+        let ca = a.byteAt(i - 1);
+        for j in 1..=n {
+            let cost = if ca == b.byteAt(j - 1) { 0 } else { 1 };
+            let del = prev[j] + 1;
+            let ins = cur[j - 1] + 1;
+            let sub = prev[j - 1] + cost;
+            var best = if del < ins { del } else { ins };
+            if sub < best {
+                best = sub;
+            }
+            cur[j] = best;
+        }
+        let tmp = prev;
+        prev = cur;
+        cur = tmp;
+    }
+
+    var checksum = 0;
+    for j in 0..=n {
+        checksum = (checksum + prev[j] * ((j % 97) + 1)) % MOD;
+    }
+    print("n={n} dist={prev[n]} checksum={checksum}");
+}

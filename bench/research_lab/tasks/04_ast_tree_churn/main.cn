@@ -1,0 +1,205 @@
+import core.sys;
+
+const MOD = 1000000007;
+
+enum Op {
+    Lit,
+    Add,
+    Sub,
+    Mul,
+    Neg,
+}
+
+class Expr(
+    pub let op: Op,
+    pub let value: int,
+    pub let left: Expr?,
+    pub let right: Expr?,
+);
+
+fun norm(x: int) -> int {
+    let r = x % MOD;
+    if r < 0 {
+        return r + MOD;
+    }
+    return r;
+}
+
+fun nextLcg(s: int) -> int {
+    let r = (s * 48271) % 2147483647;
+    if r <= 0 {
+        return r + 2147483646;
+    }
+    return r;
+}
+
+fun mkLit(v: int) -> Expr {
+    let op: Op = .Lit;
+    return new Expr(op, norm(v), null, null);
+}
+
+fun mkUnary(op: Op, child: Expr) -> Expr {
+    return new Expr(op, 0, child, null);
+}
+
+fun mkBin(op: Op, l: Expr, r: Expr) -> Expr {
+    return new Expr(op, 0, l, r);
+}
+
+fun buildTree(seed: int, depth: int) -> Expr {
+    let s = nextLcg(seed);
+    if depth <= 0 || (depth <= 3 && s % 6 == 0) {
+        return mkLit(s % 97);
+    }
+    let ls = nextLcg((s % 1000000000) + 17);
+    let rs = nextLcg((s % 1000000000) + 7919);
+    let kind = s % 7;
+    if kind == 0 {
+        let opNeg: Op = .Neg;
+        return mkUnary(opNeg, buildTree(ls, depth - 1));
+    }
+    let l = buildTree(ls, depth - 1);
+    let r = buildTree(rs, depth - 1);
+    if kind <= 2 {
+        let opAdd: Op = .Add;
+        return mkBin(opAdd, l, r);
+    }
+    if kind <= 4 {
+        let opSub: Op = .Sub;
+        return mkBin(opSub, l, r);
+    }
+    let opMul: Op = .Mul;
+    return mkBin(opMul, l, r);
+}
+
+fun evalTree(e: Expr) -> int {
+    if e.op == .Lit {
+        return e.value;
+    }
+    if e.op == .Neg {
+        if let lc = e.left {
+            return norm(-evalTree(lc));
+        }
+        return 0;
+    }
+    var lv = 0;
+    var rv = 0;
+    if let lc = e.left {
+        lv = evalTree(lc);
+    }
+    if let rc = e.right {
+        rv = evalTree(rc);
+    }
+    if e.op == .Add {
+        return norm(lv + rv);
+    }
+    if e.op == .Sub {
+        return norm(lv - rv);
+    }
+    return norm(lv * rv);
+}
+
+fun countNodes(e: Expr?) -> int {
+    if let node = e {
+        return 1 + countNodes(node.left) + countNodes(node.right);
+    }
+    return 0;
+}
+
+fun countTree(e: Expr) -> int {
+    return 1 + countNodes(e.left) + countNodes(e.right);
+}
+
+fun foldChild(e: Expr?) -> Expr {
+    if let child = e {
+        return foldTree(child);
+    }
+    return mkLit(0);
+}
+
+fun foldTree(e: Expr) -> Expr {
+    if e.op == .Lit {
+        return mkLit(e.value);
+    }
+    if e.op == .Neg {
+        if let lc = e.left {
+            let fa = foldTree(lc);
+            if fa.op == .Lit {
+                return mkLit(norm(-fa.value));
+            }
+            let opNeg: Op = .Neg;
+            return mkUnary(opNeg, fa);
+        }
+        return mkLit(0);
+    }
+    let fa = foldChild(e.left);
+    let fb = foldChild(e.right);
+    if e.op == .Add {
+        if fa.op == .Lit && fb.op == .Lit {
+            return mkLit(norm(fa.value + fb.value));
+        }
+        if fa.op == .Lit && fa.value == 0 {
+            return fb;
+        }
+        if fb.op == .Lit && fb.value == 0 {
+            return fa;
+        }
+        let opAdd: Op = .Add;
+        return mkBin(opAdd, fa, fb);
+    }
+    if e.op == .Sub {
+        if fa.op == .Lit && fb.op == .Lit {
+            return mkLit(norm(fa.value - fb.value));
+        }
+        if fb.op == .Lit && fb.value == 0 {
+            return fa;
+        }
+        let opSub: Op = .Sub;
+        return mkBin(opSub, fa, fb);
+    }
+    if fa.op == .Lit && fb.op == .Lit {
+        return mkLit(norm(fa.value * fb.value));
+    }
+    if (fa.op == .Lit && fa.value == 0) || (fb.op == .Lit && fb.value == 0) {
+        return mkLit(0);
+    }
+    if fa.op == .Lit && fa.value == 1 {
+        return fb;
+    }
+    if fb.op == .Lit && fb.value == 1 {
+        return fa;
+    }
+    let opMul: Op = .Mul;
+    return mkBin(opMul, fa, fb);
+}
+
+fun main() {
+    let args = sys.args();
+    var iters = 400;
+    if args.len() > 1 {
+        iters = int(args[1]) or 400;
+    }
+    const depth = 11;
+    var seed = 424242;
+
+    var evalSum = 0;
+    var origNodes = 0;
+    var foldedNodes = 0;
+    var mismatches = 0;
+
+    for i in 0..iters {
+        seed = nextLcg(seed);
+        let tree = buildTree(seed, depth);
+        let v1 = evalTree(tree);
+        origNodes += countTree(tree);
+        let folded = foldTree(tree);
+        let v2 = evalTree(folded);
+        foldedNodes += countTree(folded);
+        if v1 != v2 {
+            mismatches += 1;
+        }
+        evalSum = norm(evalSum + v2);
+    }
+
+    print("iters={iters} orig_nodes={origNodes} folded_nodes={foldedNodes} mismatches={mismatches} eval_sum={evalSum}");
+}

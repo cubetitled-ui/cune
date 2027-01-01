@@ -1,0 +1,93 @@
+import core.sys;
+
+const MOD = 1000000007;
+
+fun nextLcg(seed: int) -> int {
+    return (seed * 48271) % 2147483647;
+}
+
+fun main() {
+    let args = sys.args();
+    var n = 200000;
+    if args.len() > 1 {
+        n = int(args[1]) or 200000;
+    }
+    if n < 4 {
+        n = 4;
+    }
+
+    var seed = 1234567;
+    var offsets: [int] = [];
+    var edges: [int] = [];
+    offsets.reserve(n + 1);
+
+    for u in 0..n {
+        offsets.append(edges.len());
+        seed = nextLcg(seed);
+        let deg = 4 + (seed % 5);
+        for k in 0..deg {
+            seed = nextLcg(seed);
+            edges.append(seed % n);
+        }
+    }
+    offsets.append(edges.len());
+
+    var dist: [int] = [];
+    dist.reserve(n);
+    for i in 0..n {
+        dist.append(-1);
+    }
+    var queue: [int] = [];
+    let sources = [0, n / 4, n / 2, (3 * n) / 4];
+
+    var totalReached = 0;
+    var totalDist = 0;
+    var maxDistAll = 0;
+    var weighted = 0;
+
+    for src in sources {
+        for i in 0..n {
+            dist[i] = -1;
+        }
+        queue.clear();
+        dist[src] = 0;
+        queue.append(src);
+
+        var head = 0;
+        for head < queue.len() {
+            let u = queue[head];
+            head += 1;
+            let du = dist[u];
+            let start = offsets[u];
+            let end = offsets[u + 1];
+            for e in start..end {
+                let v = edges[e];
+                if dist[v] == -1 {
+                    dist[v] = du + 1;
+                    queue.append(v);
+                }
+            }
+        }
+
+        let reached = queue.len();
+        var maxD = 0;
+        var sumD = 0;
+        for i in 0..n {
+            let d = dist[i];
+            if d >= 0 {
+                sumD += d;
+                if d > maxD {
+                    maxD = d;
+                }
+                weighted = (weighted + (i % 997) * d) % MOD;
+            }
+        }
+        totalReached += reached;
+        totalDist += sumD;
+        if maxD > maxDistAll {
+            maxDistAll = maxD;
+        }
+    }
+
+    print("nodes={n} edges={edges.len()} reached={totalReached} max_dist={maxDistAll} dist_sum={totalDist} weighted={weighted}");
+}

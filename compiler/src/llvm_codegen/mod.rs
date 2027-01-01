@@ -251,6 +251,8 @@ pub struct LlvmCodegen {
     /// Active loop bodies' STR_POOL marks (aligned with `loop_stack`), so
     /// `break`/`continue` can reset the pool for the iteration being left.
     loop_pool_marks: Vec<Option<String>>,
+    /// Env depths of loops that reset the temporary string arena.
+    str_persist_scopes: Vec<usize>,
     /// Heap closure object created for the most recent raw C callback (passed as `ctx`).
     raw_cb_ctx: Option<String>,
     extra_types: std::cell::RefCell<Vec<(String, LTy)>>,
@@ -313,6 +315,7 @@ declare ptr @cune_fmt_str_debug(ptr)
 declare void @cune_assert(i1 zeroext, ptr)
 declare i64 @cune_str_pool_len() nounwind willreturn
 declare ptr @cune_str_cat(ptr, ptr)
+declare ptr @cune_str_persist(ptr)
 declare ptr @cune_str_cat_unique(ptr, ptr)
 declare ptr @cune_str_cat_unique_lit_int(ptr, ptr, i64)
 declare ptr @cune_str_cat_unique_int_lit(ptr, i64, ptr)
@@ -760,6 +763,7 @@ impl LlvmCodegen {
             cur_fn_ro_params: Vec::new(),
             use_scratch_split: false,
             loop_pool_marks: Vec::new(),
+            str_persist_scopes: Vec::new(),
             raw_cb_ctx: None,
             extra_types: std::cell::RefCell::new(Vec::new()),
             lambda_ret_stack: Vec::new(),
@@ -1875,14 +1879,7 @@ impl LlvmCodegen {
 
         let mut out = String::new();
         out.push_str(RT_DECLS);
-        out.push_str("\n@.cune_ascii_chars = private unnamed_addr constant [256 x i16] [");
-        for b in 0..256usize {
-            if b > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(&format!("i16 {b}"));
-        }
-        out.push_str("]\n");
+        out.push_str("\n@CUNE_ASCII_CHARS = external constant [256 x [2 x i8]]\n");
         let lp = self.likely_prof_meta();
         let _ = writeln!(
             out,

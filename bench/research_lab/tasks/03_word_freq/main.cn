@@ -1,0 +1,90 @@
+import core.sys;
+
+class WordCount(pub let word: str, pub let count: int);
+
+fun nextLcg(seed: int) -> int {
+    return (seed * 48271) % 2147483647;
+}
+
+fun cmpWordCount(a: WordCount, b: WordCount) -> int {
+    if a.count != b.count {
+        return b.count - a.count;
+    }
+    if a.word < b.word {
+        return -1;
+    }
+    if a.word > b.word {
+        return 1;
+    }
+    return 0;
+}
+
+fun main() {
+    let args = sys.args();
+    var numLines = 10000;
+    if args.len() > 1 {
+        numLines = int(args[1]) or 10000;
+    }
+    const vocabSize = 2000;
+    const wordsPerLine = 20;
+    let alpha = "abcdefghijklmnopqrstuvwxyz";
+    var seed = 987654321;
+
+    var vocab: [str] = [];
+    vocab.reserve(vocabSize);
+    for i in 0..vocabSize {
+        seed = nextLcg(seed);
+        let wlen = 3 + (seed % 8);
+        var w = "";
+        for j in 0..wlen {
+            seed = nextLcg(seed);
+            w = w + alpha[seed % 26];
+        }
+        vocab.append(w);
+    }
+
+    var lines: [str] = [];
+    lines.reserve(numLines);
+    for i in 0..numLines {
+        var parts: [str] = [];
+        for j in 0..wordsPerLine {
+            seed = nextLcg(seed);
+            let bucket = seed % 10;
+            var idx = 0;
+            seed = nextLcg(seed);
+            if bucket < 7 {
+                idx = seed % 100;
+            } else if bucket < 9 {
+                idx = 100 + (seed % 400);
+            } else {
+                idx = 500 + (seed % 1500);
+            }
+            parts.append(vocab[idx]);
+        }
+        lines.append(parts.join(" "));
+    }
+
+    var counts: Map<str, int> = Map.new();
+    var totalWords = 0;
+    for line in lines {
+        let toks = line.split(" ");
+        for w in toks {
+            counts.set(w, (counts.get(w) or 0) + 1);
+            totalWords += 1;
+        }
+    }
+
+    var entries: [WordCount] = [];
+    for k, v in counts {
+        entries.append(new WordCount(k, v));
+    }
+    entries.sort((a: WordCount, b: WordCount) => cmpWordCount(a, b));
+
+    let topK = if entries.len() < 10 { entries.len() } else { 10 };
+    var topParts: [str] = [];
+    for i in 0..topK {
+        let e = entries[i];
+        topParts.append("{e.word}:{e.count}");
+    }
+    print("unique={entries.len()} total={totalWords} top={topParts.join(",")}");
+}

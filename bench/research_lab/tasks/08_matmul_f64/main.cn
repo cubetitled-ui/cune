@@ -1,0 +1,61 @@
+import core.sys;
+
+fun nextLcg(seed: int) -> int {
+    return (seed * 48271) % 2147483647;
+}
+
+fun main() {
+    let args = sys.args();
+    var n = 384;
+    if args.len() > 1 {
+        n = int(args[1]) or 384;
+    }
+    if n < 1 {
+        n = 1;
+    }
+    let totalElems = n * n;
+    var seed = 13579135;
+
+    var a: [float] = [];
+    var b: [float] = [];
+    var c: [float] = [];
+    a.reserve(totalElems);
+    b.reserve(totalElems);
+    c.reserve(totalElems);
+
+    for i in 0..totalElems {
+        seed = nextLcg(seed);
+        a.append(float(seed % 10000) / 10000.0);
+    }
+    for i in 0..totalElems {
+        seed = nextLcg(seed);
+        b.append(float(seed % 10000) / 10000.0);
+    }
+    for i in 0..totalElems {
+        c.append(0.0);
+    }
+
+    // Cache-friendly i-k-j order preserves left-to-right k summation order.
+    for i in 0..n {
+        let rowA = i * n;
+        for k in 0..n {
+            let aik = a[rowA + k];
+            let rowB = k * n;
+            for j in 0..n {
+                c[rowA + j] = c[rowA + j] + aik * b[rowB + j];
+            }
+        }
+    }
+
+    var trace = 0.0;
+    for i in 0..n {
+        trace += c[i * n + i];
+    }
+    var sum = 0.0;
+    for i in 0..totalElems {
+        sum += c[i];
+    }
+    let corner = c[(n - 1) * n + (n - 1)];
+
+    print("n={n} trace={trace.toFixed(4)} sum={sum.toFixed(4)} corner={corner.toFixed(4)}");
+}

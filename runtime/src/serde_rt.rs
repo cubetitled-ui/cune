@@ -1,7 +1,8 @@
 //! Pure-Rust JSON/TOML/CSV field parsing helpers for LLVM-generated serializers.
 
 use std::ffi::{c_char, c_void};
-use crate::{cstr_to_str, track_cstr_bytes, track_string, CuneArr, cune_arr_new_cap, cune_arr_push_ptr};
+use crate::string::{cstr_to_str, track_cstr_bytes, track_string};
+use crate::collections::{CuneArr, cune_arr_new_cap, cune_arr_push_ptr};
 
 pub struct CuneParser {
     bytes: Vec<u8>,

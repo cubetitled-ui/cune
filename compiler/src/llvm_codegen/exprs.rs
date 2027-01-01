@@ -502,7 +502,7 @@ impl LlvmCodegen {
                         let _ = writeln!(self.body, "  {bp} = getelementptr inbounds i8, ptr {arr_p}, i64 {idx_v}");
                         let _ = writeln!(self.body, "  {bv} = load i8, ptr {bp}");
                         let _ = writeln!(self.body, "  {bi} = zext i8 {bv} to i64");
-                        let _ = writeln!(self.body, "  {cp} = getelementptr inbounds [256 x i16], ptr @.cune_ascii_chars, i64 0, i64 {bi}");
+                        let _ = writeln!(self.body, "  {cp} = getelementptr inbounds [256 x [2 x i8]], ptr @CUNE_ASCII_CHARS, i64 0, i64 {bi}, i64 0");
                         let _ = writeln!(self.body, "  br label %{done_l}");
                         let _ = writeln!(self.body, "{slow_l}:");
                         let sp = self.reg();

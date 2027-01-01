@@ -661,7 +661,7 @@ pub fn load_project(explicit_manifest: Option<&Path>, cwd: &Path) -> Result<Load
             p
         }
         None => find_manifest(cwd).ok_or_else(|| {
-            "could not find `cune.toml` in this directory or any parent directory (run `cune init` or `cune new <name>`)".to_string()
+            "could not find `cune.toml` in this directory or any parent directory (run `cune init` or `cune new <path>`)".to_string()
         })?,
     };
     let root = manifest_path

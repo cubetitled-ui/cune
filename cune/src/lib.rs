@@ -23,79 +23,107 @@ use config::{find_manifest, load_project, render_manifest, DepSpec, LoadedProjec
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub const HELP: &str = "\
-cune — package manager & build tool for the cune language
+cune — project tool for the cune language
 
 USAGE:
     cune <command> [options] [-- args...]
+    cune help <command>       Show focused help for one command
+
+GETTING STARTED:
+    cune new hello            Create a project
+    cd hello && cune run      Build and run it
+    cune test                 Run tests/*.cn programs
+    cune fmt --check          Check formatting without writing
 
 COMMANDS:
-    new <name> [--lib]  Create a new cune binary (or library) project in <name>/
-    init [--lib]        Initialize a cune project in the current directory
+    new <path> [--lib]  Create a binary or library project
+    init [--lib]        Initialize a project in the current directory
     build               Compile the project
     run [-- args...]    Build and run the project
-    check [file.cn]     Type-check / compile to IR without linking (--json for compact JSON)
-    outline [file.cn]   Print a compact API outline (signatures & line numbers)
-    emit-ll [file.cn]   Print LLVM IR for the project (or a single file)
-    repl                Start an interactive cune REPL session
-    fmt [file.cn]       Format .cn files (use --check to verify without writing)
-    test [filter]       Build and run every tests/*.cn program (files starting with '_' are helpers)
-    add <name> [opts]   Add a dependency (--path <dir> | @<ver> | --version <v> | --git <url>)
-    remove <name>       Remove a dependency from cune.toml and update cune.lock
-    install             Resolve/fetch all dependencies and refresh cune.lock
-    list                List project dependencies and local registry packages
-    publish             Publish this package into the local registry ($CUNE_HOME/registry)
+    check [file.cn]     Check types / generate LLVM IR without linking
+    outline [file.cn]   Print a compact API outline
+    emit-ll [file.cn]   Print generated LLVM IR
+    repl                Start an interactive cune REPL
+    fmt [file.cn]       Format .cn files (--check verifies without writing)
+    test [filter]       Run tests/*.cn programs ('_' files are helpers)
+    add <name> [opts]   Add a dependency
+    remove <name>       Remove a dependency and update cune.lock
+    install             Resolve dependencies and refresh cune.lock
+    list                List project dependencies and registry packages
+    publish             Publish to the local registry ($CUNE_HOME/registry)
     clean               Remove the target directory
     info                Show the resolved project manifest
-    doctor              Verify the toolchain (opt-21, llc-21, clang-21, runtime lib)
-    doc                 Show the full manual (commands, manifest, troubleshooting)
-    help                Show this help
+    doctor              Verify the compiler toolchain and runtime
+    doc                 Show the full manual
+    help [command]      Show general or command-specific help
     version             Show version
 
-OPTIONS:
-    --release              Use the release profile
-    --native               Enable host CPU SIMD (-mcpu=native: AVX2/FMA/AVX-VNNI)
-    --fast-math            Enable fast FP reduction/FMA flags for SIMD loops
-    --lib                  For `new`/`init`: create a library package (src/lib.cn)
-    --path <dir>           For `add`: local path dependency
-    --version <ver>        For `add`: registry package version
-    --git <url>            For `add`: git repository dependency
-    --rev <sha>            For `add --git`: checkout commit
-    --tag <tag>            For `add --git`: checkout tag
-    --branch <name>        For `add --git`: checkout branch
-    --check                For `fmt`: exit non-zero if any file needs formatting
-    --json                 For `check`: print compact JSON diagnostics
-    -q, --quiet            Suppress progress output
-    -f, --force            Ignore the build cache (or overwrite on `publish`)
-    --manifest-path <path> Path to cune.toml (default: search upward from cwd)
-    --name <name>          Package name for `init`
-    -h, --help             Show help
-    -V, --version          Show version
-
-MANIFEST (cune.toml):
-    [package]
-    name = \"myapp\"            # default: directory name
-    version = \"0.1.0\"
-    entry = \"src/main.cn\"
-    # kind = \"lib\"            # optional; \"bin\" by default
-
-    [build]
-    debug_opt_level = \"O0\"
-    release_opt_level = \"O3\"
-
-    [run]
-    args = [\"--flag\"]         # default args when `cune run` gets none after `--`
-
-    [run.env]
-    KEY = \"value\"             # extra environment variables for `cune run`
-
-    [test]
-    dir = \"tests\"
-
-    [dependencies]
-    # math_ext = { path = \"../math_ext\" }
-    # foo = \"0.1.0\"
-    # bar = { git = \"https://example.com/bar.git\", tag = \"v0.1.0\" }
+Run `cune help <command>` for options and examples.
 ";
+
+const COMMAND_HELP: &[(&str, &str)] = &[
+    ("new", "Usage: cune new <path> [--lib]\n\nCreate a project directory at <path> (a name, a relative path or an absolute path) with cune.toml, src/main.cn or src/lib.cn, and .gitignore.\n"),
+    ("init", "Usage: cune init [--lib] [--name <name>]\n\nInitialize a project in the current directory without overwriting cune.toml.\n"),
+    ("build", "Usage: cune build [--release] [--native] [--fast-math] [--force]\n\nCompile the project entry point into target/<profile>/<name>. Use --force to bypass the cache.\n"),
+    ("run", "Usage: cune run [--release] [-- args...]\n\nBuild and run the project. Arguments after -- override [run] args from cune.toml.\n"),
+    ("check", "Usage: cune check [file.cn] [--json]\n\nCheck a file or the project entry point without linking. --json emits compact diagnostics.\n"),
+    ("outline", "Usage: cune outline [file.cn]\n\nPrint public declarations and signatures with line numbers.\n"),
+    ("emit-ll", "Usage: cune emit-ll [file.cn]\n\nPrint LLVM IR for a file or the project entry point.\n"),
+    ("repl", "Usage: cune repl\n\nStart the interactive REPL. Use :help, :list, :ir, :reset and :quit.\n"),
+    ("fmt", "Usage: cune fmt [file-or-directory ...] [--check]\n\nFormat .cn files with canonical indentation. --check exits 1 if changes are needed.\n"),
+    ("test", "Usage: cune test [filter] [--release]\n\nBuild and run tests/*.cn programs. Files starting with _ are helpers.\n"),
+    ("add", "Usage: cune add <name>[@<version>] (--path <dir> | --version <ver> | --git <url>)\n\nAdd or replace a dependency in cune.toml and refresh cune.lock.\n"),
+    ("remove", "Usage: cune remove <name>\n\nRemove a dependency from cune.toml and refresh cune.lock.\n"),
+    ("install", "Usage: cune install\n\nResolve project dependencies and refresh cune.lock.\n"),
+    ("list", "Usage: cune list\n\nList project dependencies and packages in the local registry.\n"),
+    ("publish", "Usage: cune publish [--force]\n\nPublish this package to $CUNE_HOME/registry. --force overwrites an existing package.\n"),
+    ("clean", "Usage: cune clean\n\nRemove the project target directory.\n"),
+    ("info", "Usage: cune info\n\nShow resolved paths and manifest settings. Environment variable names are shown, never values.\n"),
+    ("doctor", "Usage: cune doctor\n\nCheck opt-21, llc-21, clang-21 and the cune runtime library.\n"),
+    ("doc", "Usage: cune doc\n\nShow the full command, manifest and troubleshooting manual.\n"),
+    ("help", "Usage: cune help [command]\n\nShow general help or focused help for one command.\n"),
+    ("version", "Usage: cune version\n\nShow the cune tool version and language edition.\n"),
+];
+
+fn command_names() -> Vec<&'static str> {
+    COMMAND_HELP.iter().map(|(name, _)| *name).collect()
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let mut previous: Vec<usize> = (0..=b.chars().count()).collect();
+    let mut current = vec![0; previous.len()];
+    for (i, ca) in a.chars().enumerate() {
+        current[0] = i + 1;
+        for (j, cb) in b.chars().enumerate() {
+            current[j + 1] = (previous[j + 1] + 1)
+                .min(current[j] + 1)
+                .min(previous[j] + usize::from(ca != cb));
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[b.chars().count()]
+}
+
+fn suggest_command(command: &str) -> Option<&'static str> {
+    command_names()
+        .into_iter()
+        .map(|name| (edit_distance(command, name), name))
+        .min_by_key(|(distance, _)| *distance)
+        .and_then(|(distance, name)| (distance <= 3).then_some(name))
+}
+
+fn command_help(name: &str) -> Option<&'static str> {
+    let canonical = match name {
+        "rm" => "remove",
+        "ls" => "list",
+        "docs" => "doc",
+        other => other,
+    };
+    COMMAND_HELP
+        .iter()
+        .find(|(candidate, _)| *candidate == canonical)
+        .map(|(_, help)| *help)
+}
 
 pub const DOC: &str = "\
 cune manual
@@ -146,7 +174,7 @@ Unknown sections/keys and malformed values are rejected with line numbers.
 
 COMMANDS
 --------
-    new <name> [--lib]    Create a binary (or library) project directory
+    new <path> [--lib]    Create a binary (or library) project directory
     init [--lib] [--name <n>]  Create a project in the current directory
     build [--release]     Compile the entry file into target/<profile>/<name>
     run [--release] [-- args...]   Build, then run with args/env from the manifest
@@ -253,6 +281,11 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             "-q" | "--quiet" => opts.quiet = true,
             "-f" | "--force" => opts.force = true,
             "-h" | "--help" => {
+                if let Some(current) = command.take() {
+                    if current != "help" {
+                        opts.positionals.insert(0, current);
+                    }
+                }
                 command = Some("help".to_string());
                 break;
             }
@@ -424,24 +457,26 @@ fn create_skeleton(dir: &Path, name: &str, manifest: &Manifest, overwrite_manife
 }
 
 fn cmd_new(opts: &Opts, cwd: &Path) -> Result<i32, String> {
-    let name = opts
+    let raw = opts
         .positionals
         .first()
-        .ok_or_else(|| "usage: cune new <name>".to_string())?;
-    if !valid_pkg_name(name) {
+        .ok_or_else(|| "usage: cune new <path>".to_string())?;
+    let dir = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        cwd.join(raw)
+    };
+    // The package name comes from the last path component, so
+    // `cune new /tmp/demo`, `cune new apps/demo` and `cune new demo` all work.
+    let dir_name = match Path::new(raw).components().next_back() {
+        Some(std::path::Component::Normal(part)) => part.to_string_lossy().into_owned(),
+        _ => String::new(),
+    };
+    if !valid_pkg_name(&dir_name) {
         return Err(format!(
-            "invalid project name '{name}' (use letters, digits, '_' or '-')"
+            "invalid project name '{raw}' (the last path component must use letters, digits, '_' or '-')"
         ));
     }
-    let dir = if Path::new(name).is_absolute() {
-        PathBuf::from(name)
-    } else {
-        cwd.join(name)
-    };
-    let dir_name = dir
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| name.clone());
     let manifest = if opts.lib {
         Manifest::defaults_lib(&dir_name)
     } else {
@@ -450,6 +485,7 @@ fn cmd_new(opts: &Opts, cwd: &Path) -> Result<i32, String> {
     create_skeleton(&dir, &dir_name, &manifest, false)?;
     if !opts.quiet {
         println!("Created cune project `{dir_name}` at {}", dir.display());
+        println!("Next: cd {raw} && cune run");
     }
     Ok(0)
 }
@@ -1044,7 +1080,12 @@ fn cmd_info(opts: &Opts, cwd: &Path) -> Result<i32, String> {
     println!("profiles : debug({}) release({})", m.build.debug_opt_level, m.build.release_opt_level);
     println!("target   : {}", project.root.join("target").display());
     println!("run.args : {:?}", m.run.args);
-    println!("run.env  : {:?}", m.run.env);
+    if m.run.env.is_empty() {
+        println!("run.env  : (none)");
+    } else {
+        let names = m.run.env.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>().join(", ");
+        println!("run.env  : {names} (values hidden)");
+    }
     println!("test.dir : {}", m.test.dir);
     println!(
         "runtime  : {} ({})",
@@ -1228,7 +1269,19 @@ pub fn run_cli(args: &[String], cwd: &Path) -> Result<i32, String> {
     let parsed = parse_args(args)?;
     match parsed.command.as_str() {
         "help" => {
-            print!("{HELP}");
+            if let Some(topic) = parsed.opts.positionals.first() {
+                match command_help(topic) {
+                    Some(help) => print!("{help}"),
+                    None => {
+                        let suggestion = suggest_command(topic)
+                            .map(|name| format!(" Did you mean '{name}'?"))
+                            .unwrap_or_default();
+                        return Err(format!("unknown help topic '{topic}'.{suggestion}"));
+                    }
+                }
+            } else {
+                print!("{HELP}");
+            }
             Ok(0)
         }
         "version" => {
@@ -1257,9 +1310,14 @@ pub fn run_cli(args: &[String], cwd: &Path) -> Result<i32, String> {
         "clean" => cmd_clean(&parsed.opts, cwd),
         "info" => cmd_info(&parsed.opts, cwd),
         "doctor" => cmd_doctor(),
-        other => Err(format!(
-            "unknown command '{other}' (run `cune help` for the list of commands)"
-        )),
+        other => {
+            let suggestion = suggest_command(other)
+                .map(|name| format!(" Did you mean '{name}'?"))
+                .unwrap_or_default();
+            Err(format!(
+                "unknown command '{other}'.{suggestion} Run `cune help` for the list of commands"
+            ))
+        }
     }
 }
 

@@ -15,9 +15,27 @@ All notable changes to cune are recorded here. Versions use
   returns.
 - `Channel<int>` codegen now calls `cune_chan_send_i64` /
   `cune_chan_recv_i64` instead of the generic raw path.
+- Bounded-cursor bounds-check elimination now accepts fresh loop-local derived
+  variables (for example `let child = 2 * root + 1` in heapsort), removing
+  repeated bounds checks from loops like `siftDown`.
+- String indexing `s[i]` in loops now uses the hoisted ASCII fast path, and
+  the compiler and runtime share one `CUNE_ASCII_CHARS` table so lengths of
+  one-byte strings stay O(1).
+- Array `join` copies short elements with the inline copy path (special-casing
+  one-byte strings).
+- Short-lived object arrays are pooled in the runtime, including empty arrays,
+  with bounded retention.
+- Strings appended from a string-pool-resetting loop into an outer `[str]` are
+  copied into a persistent arena, so temporary strings in the rest of the loop
+  can still be reclaimed.
 - Permanent `Bytes` integration test (`e2e_bytes_type_asan`); fallible values
   in string interpolation now print as `ok: ...` / `error: ...` instead of
   producing invalid LLVM IR.
+- New ASan regression tests for string-pool escaping, bounded-cursor derived
+  variables, object-array pooling with aliases, deterministic random graph
+  collection, integer overflow/division errors, closure collection capture,
+  local `const` / `format` formatting, and string escape paths (array, Set,
+  Map, class field, outer variable).
 - Local `const` inside functions as an immutable local binding.
 - `print`, `eprint`, `format("%s")` and `str()` for printable `Optional` and
   `Fallible` values (`null`, `ok: <value>`, `error: <message>`).
@@ -40,9 +58,16 @@ All notable changes to cune are recorded here. Versions use
 - Minimal syntax highlighting for VS Code, Neovim and Vim in `editors/`.
 - AI policy in `CONTRIBUTING.md` and `AGENTS.md`: AI tools are allowed, but a
   human must review every line and run all checks before a pull request.
+- `cune help <command>` and `cune <command> --help` focused help, and
+  "Did you mean ...?" suggestions for misspelled commands and help topics.
+- `cune info` lists `[run.env]` variable names only and never prints their values.
+- `cune new` accepts a name, a relative path or an absolute path (the package name is
+  the last path component) and prints `Next: cd <path> && cune run` after creating a project.
 
 ### Fixed
 
+- Integer division and remainder by zero, and `MIN / -1`, now print a clear
+  `panic:` message and exit with code 101 instead of triggering LLVM UB.
 - TSan annotations around shared-object reference-count release, removing the
   intermittent data-race report in `e2e_channel_shared_immutable_class_tsan`.
 

@@ -1,0 +1,60 @@
+import core.sys;
+
+const MOD = 1000000007;
+
+class Item(pub let id: int, pub let score: int, pub let tag: int);
+
+fun nextLcg(seed: int) -> int {
+    return (seed * 48271) % 2147483647;
+}
+
+fun cmpItem(a: Item, b: Item) -> int {
+    if a.score != b.score {
+        return b.score - a.score;
+    }
+    return a.id - b.id;
+}
+
+fun main() {
+    let args = sys.args();
+    var n = 100000;
+    if args.len() > 1 {
+        n = int(args[1]) or 100000;
+    }
+    if n < 1 {
+        n = 1;
+    }
+    var seed = 777888999;
+
+    var items: [Item] = [];
+    items.reserve(n);
+    for i in 0..n {
+        seed = nextLcg(seed);
+        let score = seed % 10000;
+        seed = nextLcg(seed);
+        let tag = seed % 1000;
+        items.append(new Item(i, score, tag));
+    }
+
+    items.sort((a: Item, b: Item) => cmpItem(a, b));
+
+    var violations = 0;
+    var hash = 0;
+    for i in 0..items.len() {
+        if i > 0 {
+            let prev = items[i - 1];
+            let cur = items[i];
+            if prev.score < cur.score || (prev.score == cur.score && prev.id > cur.id) {
+                violations += 1;
+            }
+        }
+        let it = items[i];
+        let val = it.id * 3 + it.score * 7 + it.tag * 13;
+        hash = (hash + val * ((i % 97) + 1)) % MOD;
+    }
+
+    let first = items[0];
+    let mid = items[items.len() / 2];
+    let last = items[items.len() - 1];
+    print("n={n} violations={violations} hash={hash} first={first.score}:{first.id} mid={mid.score}:{mid.id} last={last.score}:{last.id}");
+}

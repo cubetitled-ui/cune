@@ -465,6 +465,91 @@ fn git_dependency_and_repl_smoke() {
 }
 
 #[test]
+fn focused_help_suggestions_and_safe_info() {
+    let tmp = fresh_dir("ux");
+
+    let help = run_in(&tmp, &["help", "run"]);
+    assert_ok(&help, "cune help run");
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("Usage: cune run"), "{help_text}");
+    assert!(!help_text.contains("COMMANDS:"), "{help_text}");
+
+    let command_help = run_in(&tmp, &["fmt", "--help"]);
+    assert_ok(&command_help, "cune fmt --help");
+    assert!(String::from_utf8_lossy(&command_help.stdout).contains("Usage: cune fmt"));
+
+    let typo = run_in(&tmp, &["buidl"]);
+    assert!(!typo.status.success());
+    assert!(String::from_utf8_lossy(&typo.stderr).contains("Did you mean 'build'?"));
+
+    let unknown_help = run_in(&tmp, &["help", "buidl"]);
+    assert!(!unknown_help.status.success());
+    assert!(String::from_utf8_lossy(&unknown_help.stderr).contains("Did you mean 'build'?"));
+
+    let project = tmp.join("safe_info");
+    assert_ok(&run_in(&tmp, &["new", "safe_info"]), "cune new");
+    fs::write(
+        project.join("cune.toml"),
+        r#"[package]
+name = "safe_info"
+version = "0.1.0"
+entry = "src/main.cn"
+
+[run.env]
+API_TOKEN = "do-not-print-this"
+"#,
+    )
+    .unwrap();
+    let info = run_in(&project, &["info"]);
+    assert_ok(&info, "cune info");
+    let info_text = String::from_utf8_lossy(&info.stdout);
+    assert!(info_text.contains("API_TOKEN (values hidden)"), "{info_text}");
+    assert!(!info_text.contains("do-not-print-this"), "{info_text}");
+
+    let created = run_in(&tmp, &["new", "next_steps"]);
+    assert_ok(&created, "cune new next_steps");
+    assert!(String::from_utf8_lossy(&created.stdout).contains("Next: cd next_steps && cune run"));
+
+    // `cune new` accepts relative and absolute paths; the package name is the
+    // last path component.
+    let nested = run_in(&tmp, &["new", "apps/nested_app"]);
+    assert_ok(&nested, "cune new apps/nested_app");
+    let nested_out = String::from_utf8_lossy(&nested.stdout).into_owned();
+    assert!(nested_out.contains("Created cune project `nested_app`"), "{nested_out}");
+    assert!(nested_out.contains("Next: cd apps/nested_app && cune run"), "{nested_out}");
+    assert!(tmp.join("apps/nested_app/cune.toml").is_file());
+    assert!(tmp.join("apps/nested_app/src/main.cn").is_file());
+
+    let abs_dir = tmp.join("abs_app");
+    let abs_arg = abs_dir.to_string_lossy().into_owned();
+    let abs = run_in(&tmp, &["new", &abs_arg]);
+    assert_ok(&abs, "cune new <absolute path>");
+    let abs_out = String::from_utf8_lossy(&abs.stdout).into_owned();
+    assert!(abs_out.contains("Created cune project `abs_app`"), "{abs_out}");
+    assert!(abs_out.contains(&format!("Next: cd {abs_arg} && cune run")), "{abs_out}");
+    assert!(abs_dir.join("cune.toml").is_file());
+    let manifest = fs::read_to_string(abs_dir.join("cune.toml")).unwrap();
+    assert!(manifest.contains("name = \"abs_app\""), "{manifest}");
+
+    let bad = run_in(&tmp, &["new", "bad name"]);
+    assert!(!bad.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("invalid project name 'bad name'"),
+        "{}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    // `--help` after a command with positional arguments shows that command's help.
+    let help_after_arg = run_in(&tmp, &["fmt", "some.cn", "--help"]);
+    assert_ok(&help_after_arg, "cune fmt some.cn --help");
+    let help_after_arg_text = String::from_utf8_lossy(&help_after_arg.stdout).into_owned();
+    assert!(help_after_arg_text.contains("Usage: cune fmt"), "{help_after_arg_text}");
+    assert!(!help_after_arg_text.contains("COMMANDS:"), "{help_after_arg_text}");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn version_reports_language_edition() {
     let tmp = fresh_dir("version");
     let out = run_in(&tmp, &["--version"]);

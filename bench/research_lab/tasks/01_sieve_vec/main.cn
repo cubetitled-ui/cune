@@ -1,0 +1,46 @@
+import core.sys;
+
+fun main() {
+    let args = sys.args();
+    var n = 5000000;
+    if args.len() > 1 {
+        n = int(args[1]) or 5000000;
+    }
+    if n < 2 {
+        print("count=0 last=0 sum=0");
+        return;
+    }
+
+    var isPrime: [bool] = [];
+    for _ in 0..=n {
+        isPrime.append(true);
+    }
+    isPrime[0] = false;
+    isPrime[1] = false;
+
+    var p = 2;
+    for p * p <= n {
+        if isPrime[p] {
+            var m = p * p;
+            for m <= n {
+                isPrime[m] = false;
+                m += p;
+            }
+        }
+        p += 1;
+    }
+
+    var primes: [int] = [];
+    for i in 2..=n {
+        if isPrime[i] {
+            primes.append(i);
+        }
+    }
+
+    var sum = 0;
+    for i in 0..primes.len() {
+        sum += primes[i];
+    }
+    let last = if primes.len() > 0 { primes[primes.len() - 1] } else { 0 };
+    print("count={primes.len()} last={last} sum={sum}");
+}

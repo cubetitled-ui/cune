@@ -1,0 +1,85 @@
+import core.sys;
+
+const MOD = 1000000007;
+
+fun nextLcg(seed: int) -> int {
+    return (seed * 48271) % 2147483647;
+}
+
+fun norm(x: int) -> int {
+    let r = x % MOD;
+    if r < 0 {
+        return r + MOD;
+    }
+    return r;
+}
+
+fun siftDown(a: [int], start: int, end: int) {
+    var root = start;
+    for true {
+        let child = 2 * root + 1;
+        if child >= end {
+            break;
+        }
+        var swapIdx = root;
+        if a[swapIdx] < a[child] {
+            swapIdx = child;
+        }
+        let right = child + 1;
+        if right < end && a[swapIdx] < a[right] {
+            swapIdx = right;
+        }
+        if swapIdx == root {
+            break;
+        }
+        let tmp = a[root];
+        a[root] = a[swapIdx];
+        a[swapIdx] = tmp;
+        root = swapIdx;
+    }
+}
+
+fun main() {
+    let args = sys.args();
+    var n = 200000;
+    if args.len() > 1 {
+        n = int(args[1]) or 200000;
+    }
+    if n < 1 {
+        n = 1;
+    }
+    var seed = 112233445;
+
+    var a: [int] = [];
+    a.reserve(n);
+    for i in 0..n {
+        seed = nextLcg(seed);
+        let val = ((seed * 1000003) % MOD) - 500000003;
+        a.append(val);
+    }
+
+    var start = n / 2;
+    for start > 0 {
+        start -= 1;
+        siftDown(a, start, n);
+    }
+    var end = n - 1;
+    for end > 0 {
+        let tmp = a[0];
+        a[0] = a[end];
+        a[end] = tmp;
+        siftDown(a, 0, end);
+        end -= 1;
+    }
+
+    var violations = 0;
+    var hash = 0;
+    for i in 0..n {
+        if i > 0 && a[i - 1] > a[i] {
+            violations += 1;
+        }
+        hash = norm(hash + norm(a[i]) * ((i % 97) + 1));
+    }
+
+    print("n={n} violations={violations} hash={hash} first={a[0]} mid={a[n / 2]} last={a[n - 1]}");
+}

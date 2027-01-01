@@ -1,0 +1,91 @@
+import core.sys;
+
+const MOD = 1000000007;
+
+fun norm(x: int) -> int {
+    let r = x % MOD;
+    if r < 0 {
+        return r + MOD;
+    }
+    return r;
+}
+
+fun nextLcg(seed: int) -> int {
+    return (seed * 48271) % 2147483647;
+}
+
+fun main() {
+    let args = sys.args();
+    var numLines = 60000;
+    if args.len() > 1 {
+        numLines = int(args[1]) or 60000;
+    }
+    const numKeys = 300;
+    var seed = 555666777;
+
+    var keyNames: [str] = [];
+    keyNames.reserve(numKeys);
+    for k in 0..numKeys {
+        keyNames.append("key_{k}");
+    }
+
+    var lines: [str] = [];
+    lines.reserve(numLines);
+    for i in 0..numLines {
+        var parts: [str] = [];
+        for j in 0..3 {
+            seed = nextLcg(seed);
+            let k = keyNames[seed % numKeys];
+            seed = nextLcg(seed);
+            let v = (seed % 20000) - 5000;
+            if j == 0 {
+                parts.append("  {k} , {v} ");
+            } else if j == 1 {
+                parts.append(" {k}  ,  {v} ");
+            } else {
+                parts.append(" {k},{v}  ");
+            }
+        }
+        lines.append(parts.join(";"));
+    }
+
+    var sums: Map<str, int> = Map.new();
+    var counts: Map<str, int> = Map.new();
+    var records = 0;
+    var grandSum = 0;
+
+    for line in lines {
+        let parts = line.split(";");
+        for part in parts {
+            let kv = part.split(",");
+            if kv.len() == 2 {
+                let k = kv[0].trim();
+                let v = int(kv[1].trim()) or 0;
+                sums.set(k, (sums.get(k) or 0) + v);
+                counts.set(k, (counts.get(k) or 0) + 1);
+                records += 1;
+                grandSum += v;
+            }
+        }
+    }
+
+    var keys = sums.keys();
+    keys.sort();
+
+    var h = 0;
+    for k in keys {
+        let sv = sums.get(k) or 0;
+        let cv = counts.get(k) or 0;
+        let term = norm(sv + cv * 7);
+        h = (h * 31 + term) % MOD;
+    }
+
+    if keys.len() > 0 {
+        let k0 = keys[0];
+        let s0 = sums.get(k0) or 0;
+        let c0 = counts.get(k0) or 0;
+        print("records={records} unique={keys.len()} grand_sum={grandSum} hash={h} first={k0}:{s0}:{c0}");
+    } else {
+        print("records=0 unique=0 grand_sum=0 hash=0 first=none");
+    }
+}

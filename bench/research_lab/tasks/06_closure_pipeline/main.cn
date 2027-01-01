@@ -1,0 +1,43 @@
+import core.sys;
+
+const MOD = 1000000007;
+
+fun nextLcg(seed: int) -> int {
+    return (seed * 48271) % 2147483647;
+}
+
+fun main() {
+    let args = sys.args();
+    var rounds = 30;
+    if args.len() > 1 {
+        rounds = int(args[1]) or 30;
+    }
+    const n = 100000;
+    var seed = 20261229;
+
+    var xs: [int] = [];
+    xs.reserve(n);
+    for i in 0..n {
+        seed = nextLcg(seed);
+        xs.append((seed % 100000) + 1);
+    }
+
+    var total = 0;
+    for r in 0..rounds {
+        let scale = 3 + (r % 7);
+        let offset = 11 + ((r * 13) % 97);
+        let modulus = 10007 + (r % 5) * 100;
+        let thresh = 2500 + ((r * 211) % 5000);
+        let bias = 5 + (r % 19);
+        let factor = 2 + (r % 5);
+
+        let s1 = xs.map(x => ((x * scale + offset) % modulus) + bias);
+        let s2 = s1.filter(x => (x % 2 == 0) || (x > thresh));
+        let s3 = s2.map(x => (x * (scale + 1) + bias) % 100003);
+        let acc = s3.reduce(0, (a, x) => (a + x * factor) % MOD);
+
+        total = (total + acc) % MOD;
+    }
+
+    print("n={n} rounds={rounds} total={total}");
+}

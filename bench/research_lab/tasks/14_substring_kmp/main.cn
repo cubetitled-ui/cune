@@ -1,0 +1,113 @@
+import core.sys;
+
+const MOD = 1000000007;
+
+fun nextLcg(seed: int) -> int {
+    return (seed * 48271) % 2147483647;
+}
+
+fun buildLps(pat: str) -> [int] {
+    let m = pat.byteLen();
+    var lps: [int] = [];
+    lps.reserve(m);
+    for _ in 0..m {
+        lps.append(0);
+    }
+    var len = 0;
+    var i = 1;
+    for i < m {
+        if pat.byteAt(i) == pat.byteAt(len) {
+            len += 1;
+            lps[i] = len;
+            i += 1;
+        } else if len != 0 {
+            len = lps[len - 1];
+        } else {
+            lps[i] = 0;
+            i += 1;
+        }
+    }
+    return lps;
+}
+
+fun kmpCount(text: str, pat: str) -> [int] {
+    let n = text.byteLen();
+    let m = pat.byteLen();
+    let lps = buildLps(pat);
+    var i = 0;
+    var j = 0;
+    var count = 0;
+    var firstIdx = -1;
+    for i < n {
+        if text.byteAt(i) == pat.byteAt(j) {
+            i += 1;
+            j += 1;
+            if j == m {
+                if firstIdx < 0 {
+                    firstIdx = i - j;
+                }
+                count += 1;
+                j = lps[j - 1];
+            }
+        } else if j != 0 {
+            j = lps[j - 1];
+        } else {
+            i += 1;
+        }
+    }
+    return [count, firstIdx];
+}
+
+fun main() {
+    let args = sys.args();
+    var n = 2000000;
+    if args.len() > 1 {
+        n = int(args[1]) or 2000000;
+    }
+    if n < 1 {
+        n = 1;
+    }
+    let alpha = "abcd";
+    var seed = 998877665;
+
+    const chunkSize = 1000;
+    var chunks: [str] = [];
+    var remaining = n;
+    for remaining > 0 {
+        let take = if remaining < chunkSize { remaining } else { chunkSize };
+        var parts: [str] = [];
+        parts.reserve(take);
+        for _ in 0..take {
+            seed = nextLcg(seed);
+            parts.append(alpha[seed % 4]);
+        }
+        chunks.append(parts.join(""));
+        remaining -= take;
+    }
+    let text = chunks.join("");
+
+    let patterns: [str] = [
+        "abacaba",
+        "ababa",
+        "abcab",
+        "aabaab",
+        "bcda",
+        "dcba"
+    ];
+
+    var total = 0;
+    var firstSum = 0;
+    var hash = 0;
+    for pat in patterns {
+        let res = kmpCount(text, pat);
+        let cnt = res[0];
+        let firstIdx = res[1];
+        total += cnt;
+        if firstIdx >= 0 {
+            firstSum += firstIdx;
+        }
+        hash = (hash * 31 + cnt * 7 + (firstIdx + 1)) % MOD;
+    }
+
+    print("n={n} total={total} first_sum={firstSum} hash={hash}");
+}

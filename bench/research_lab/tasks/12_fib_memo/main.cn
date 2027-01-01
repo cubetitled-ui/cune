@@ -1,0 +1,45 @@
+import core.sys;
+
+const MOD = 1000000007;
+
+fun nextLcg(seed: int) -> int {
+    return (seed * 48271) % 2147483647;
+}
+
+fun rec(k: int, memo: Map<int, int>) -> int {
+    if k <= 2 {
+        return k;
+    }
+    let cached = memo.get(k) or -1;
+    if cached >= 0 {
+        return cached;
+    }
+    let a = rec(k / 2, memo);
+    let b = rec(k / 3, memo);
+    let c = rec((k * 2) / 3, memo);
+    let val = (a + b + c + (k % 97)) % MOD;
+    memo.set(k, val);
+    return val;
+}
+
+fun main() {
+    let args = sys.args();
+    var queries = 20000;
+    if args.len() > 1 {
+        queries = int(args[1]) or 20000;
+    }
+    if queries < 1 {
+        queries = 1;
+    }
+    var seed = 246813579;
+    var memo: Map<int, int> = Map.new();
+    var total = 0;
+
+    for i in 0..queries {
+        seed = nextLcg(seed);
+        let k = 1 + (seed % 10000000);
+        total = (total + rec(k, memo)) % MOD;
+    }
+
+    print("queries={queries} unique={memo.len()} sum={total}");
+}

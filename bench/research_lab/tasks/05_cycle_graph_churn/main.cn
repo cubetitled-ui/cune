@@ -1,0 +1,75 @@
+import core.sys;
+
+const MOD = 1000000007;
+
+class Node(pub let id: int, pub var weight: int) {
+    pub var next: Node? = null;
+    pub var peer: Node? = null;
+    pub var extra: [Node] = [];
+}
+
+fun nextLcg(seed: int) -> int {
+    return (seed * 48271) % 2147483647;
+}
+
+fun main() {
+    let args = sys.args();
+    var rounds = 400;
+    if args.len() > 1 {
+        rounds = int(args[1]) or 400;
+    }
+    const ringSize = 500;
+    var seed = 31415926;
+    var checksum = 0;
+
+    for r in 0..rounds {
+        var nodes: [Node] = [];
+        nodes.reserve(ringSize);
+        for i in 0..ringSize {
+            seed = nextLcg(seed);
+            let w = seed % 10000;
+            nodes.append(new Node(r * ringSize + i, w));
+        }
+
+        for i in 0..ringSize {
+            var curNode = nodes[i];
+            curNode.next = nodes[(i + 1) % ringSize];
+            seed = nextLcg(seed);
+            let stride = 1 + (seed % (ringSize - 1));
+            curNode.peer = nodes[(i + stride) % ringSize];
+            if i % 4 == 0 {
+                curNode.extra.append(nodes[(i + 17) % ringSize]);
+                curNode.extra.append(nodes[(i + 73) % ringSize]);
+            }
+        }
+
+        var acc = 0;
+        var cur = nodes[0];
+        let steps = ringSize * 2;
+        for s in 0..steps {
+            var pw = 0;
+            if let p = cur.peer {
+                pw = p.weight % 97;
+            }
+            var ew = 0;
+            if cur.extra.len() > 0 {
+                ew = cur.extra[0].weight % 31;
+            }
+            acc = (acc + cur.weight + pw + ew) % MOD;
+            if s % 3 == 0 {
+                if let p = cur.peer {
+                    cur = p;
+                }
+            } else {
+                if let nx = cur.next {
+                    cur = nx;
+                }
+            }
+        }
+
+        // No manual cycle breaking in cune: rely on the incremental cycle collector.
+        checksum = (checksum + acc) % MOD;
+    }
+
+    print("rounds={rounds} nodes={rounds * ringSize} checksum={checksum}");
+}

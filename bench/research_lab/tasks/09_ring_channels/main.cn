@@ -1,0 +1,89 @@
+import core.sys;
+
+fun worker(rx: Channel<int>, tx: Channel<int>) {
+    for true {
+        let v = rx.recv() or break;
+        if v < 0 {
+            tx.send(-1);
+            break;
+        }
+        tx.send(v + 1);
+    }
+}
+
+fun main() {
+    let args = sys.args();
+    var totalMsgs = 200000;
+    if args.len() > 1 {
+        totalMsgs = int(args[1]) or 200000;
+    }
+    if totalMsgs < 0 {
+        totalMsgs = 0;
+    }
+    let rounds = totalMsgs / 16;
+
+    // 16-node ring: main + 15 relay worker threads = 16 threads.
+    let c0: Channel<int> = Channel.new();
+    let c1: Channel<int> = Channel.new();
+    let c2: Channel<int> = Channel.new();
+    let c3: Channel<int> = Channel.new();
+    let c4: Channel<int> = Channel.new();
+    let c5: Channel<int> = Channel.new();
+    let c6: Channel<int> = Channel.new();
+    let c7: Channel<int> = Channel.new();
+    let c8: Channel<int> = Channel.new();
+    let c9: Channel<int> = Channel.new();
+    let c10: Channel<int> = Channel.new();
+    let c11: Channel<int> = Channel.new();
+    let c12: Channel<int> = Channel.new();
+    let c13: Channel<int> = Channel.new();
+    let c14: Channel<int> = Channel.new();
+    let c15: Channel<int> = Channel.new();
+
+    let t0 = spawn(worker, c0, c1);
+    let t1 = spawn(worker, c1, c2);
+    let t2 = spawn(worker, c2, c3);
+    let t3 = spawn(worker, c3, c4);
+    let t4 = spawn(worker, c4, c5);
+    let t5 = spawn(worker, c5, c6);
+    let t6 = spawn(worker, c6, c7);
+    let t7 = spawn(worker, c7, c8);
+    let t8 = spawn(worker, c8, c9);
+    let t9 = spawn(worker, c9, c10);
+    let t10 = spawn(worker, c10, c11);
+    let t11 = spawn(worker, c11, c12);
+    let t12 = spawn(worker, c12, c13);
+    let t13 = spawn(worker, c13, c14);
+    let t14 = spawn(worker, c14, c15);
+
+    var token = 0;
+    for r in 0..rounds {
+        c0.send(token);
+        let got = c15.recv() or -1;
+        token = got + 1;
+    }
+    c0.send(-1);
+    let stop = c15.recv() or -1;
+    c0.close();
+
+    join(t0);
+    join(t1);
+    join(t2);
+    join(t3);
+    join(t4);
+    join(t5);
+    join(t6);
+    join(t7);
+    join(t8);
+    join(t9);
+    join(t10);
+    join(t11);
+    join(t12);
+    join(t13);
+    join(t14);
+
+    if stop != -1 {
+        print("unexpected stop token {stop}");
+    }
+    print("hops={token} rounds={rounds} threads=16");
+}
